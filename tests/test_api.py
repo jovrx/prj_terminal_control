@@ -1,0 +1,102 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from terminal_agent.api import create_app
+from terminal_agent.config import Settings
+from terminal_agent.service import Manager
+from terminal_agent.storage import Store
+
+from .helpers import FakeWindows
+
+
+@pytest.fixture
+def client(tmp_path):
+    settings = Settings(database_path=str(tmp_path / "api.db"), api_token="local-test-token")
+    store = Store(settings.database_path)
+    backend = FakeWindows()
+    manager = Manager(settings, store, backend)
+    manager.refresh()
+    app = create_app(settings, store=store, manager=manager, background=False)
+    with TestClient(app) as session:
+        yield session, store, manager
+    store.close()
+
+
+AUTH = {"Authorization": "Bearer local-test-token"}
+
+
+def test_management_data_and_input_require_bearer(client):
+    session, _, _ = client
+    assert session.get("/health").status_code == 200
+    assert session.get("/api/terminals").status_code == 401
+    assert session.get("/api/tasks").status_code == 401
+    assert session.post("/api/tasks", json={}).status_code == 401
+
+
+def test_submit_inspect_cancel_and_explicit_release(client):
+    session, store, manager = client
+    terminal_id = session.get("/api/terminals", headers=AUTH).json()[0]["terminal_id"]
+    body = {"agent": "codex", "terminal_id": terminal_id, "instruction": "修复\n测试"}
+    response = session.post("/api/tasks", json=body, headers=AUTH)
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+    assert session.post("/api/tasks", json=body, headers=AUTH).status_code == 409
+    assert (
+        session.get(f"/api/tasks/{task_id}/history", headers=AUTH).json()[0]["status"] == "RECEIVED"
+    )
+    assert (
+        session.post(
+            f"/api/tasks/{task_id}/release",
+            json={"confirmed_idle": True, "reason": "checked"},
+            headers=AUTH,
+        ).status_code
+        == 409
+    )
+    assert session.post(f"/api/tasks/{task_id}/cancel", headers=AUTH).status_code == 200
+    assert (
+        session.post(
+            f"/api/tasks/{task_id}/release",
+            json={"confirmed_idle": False, "reason": "checked"},
+            headers=AUTH,
+        ).status_code
+        == 422
+    )
+    assert (
+        session.post(
+            f"/api/tasks/{task_id}/release",
+            json={"confirmed_idle": True, "reason": "checked terminal"},
+            headers=AUTH,
+        ).status_code
+        == 200
+    )
+    manager.tick()
+    assert session.post("/api/tasks", json=body, headers=AUTH).status_code == 201
+    assert session.get("/api/logs", params={"task_id": task_id}, headers=AUTH).json()
+
+
+def test_invalid_task_and_missing_task(client):
+    session, _, _ = client
+    assert (
+        session.post(
+            "/api/tasks", headers=AUTH, json={"agent": "shell", "instruction": "run"}
+        ).status_code
+        == 422
+    )
+    assert session.get("/api/tasks/missing", headers=AUTH).status_code == 404
+    assert session.post("/feishu/events", content=b"{}").status_code == 503
+
+
+def test_startup_recovery_keeps_reservation_and_never_sends(client):
+    session, store, manager = client
+    terminal_id = store.list_terminals()[0]["terminal_id"]
+    response = session.post(
+        "/api/tasks",
+        headers=AUTH,
+        json={"agent": "codex", "terminal_id": terminal_id, "instruction": "work"},
+    )
+    task_id = response.json()["task_id"]
+    restarted = create_app(manager.settings, store=store, manager=manager, background=False)
+    with TestClient(restarted):
+        manager.tick()
+        assert store.get_task(task_id)["status"] == "NEEDS_MANUAL_CHECK"
+        assert manager.backend.sent == []

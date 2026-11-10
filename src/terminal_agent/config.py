@@ -1,0 +1,87 @@
+import os
+import re
+import tomllib
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .detector import DEFAULT_RULES
+
+
+class FeishuSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    app_id: str = ""
+    app_secret: str = Field(default="", repr=False)
+    verification_token: str = Field(default="", repr=False)
+    encrypt_key: str = Field(default="", repr=False)
+    webhook_url: str = Field(default="", repr=False)
+    webhook_secret: str = Field(default="", repr=False)
+    allowed_users: list[str] = Field(default_factory=list)
+    allowed_chats: list[str] = Field(default_factory=list)
+    receive_id: str = ""
+    receive_id_type: str = "chat_id"
+    signature_max_age_seconds: int = Field(default=300, ge=30, le=3600)
+
+    @model_validator(mode="after")
+    def valid_notification_target(self):
+        if self.webhook_url and not self.webhook_url.startswith(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/"
+        ):
+            raise ValueError("webhook_url must be a Feishu HTTPS bot webhook")
+        if self.receive_id_type not in {"chat_id", "open_id", "user_id", "union_id"}:
+            raise ValueError("invalid receive_id_type")
+        return self
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    database_path: str = "data/terminal-agent.db"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8765, ge=1, le=65535)
+    api_token: str = Field(default="", repr=False)
+    poll_seconds: float = Field(default=2, ge=0.1, le=60)
+    timeout_seconds: int = Field(default=1800, ge=1, le=86400)
+    startup_seconds: int = Field(default=45, ge=1, le=300)
+    unknown_seconds: int = Field(default=30, ge=1, le=600)
+    stable_samples: int = Field(default=2, ge=2, le=10)
+    minimum_confidence: float = Field(default=0.9, ge=0.9, le=1)
+    uia_timeout_seconds: float = Field(default=5, ge=1, le=30)
+    paste_settle_seconds: float = Field(default=0.5, ge=0.2, le=5)
+    codex_command: str = "codex"
+    claude_command: str = "claude"
+    detector_rules: dict[str, str] = Field(default_factory=dict)
+    feishu: FeishuSettings = Field(default_factory=FeishuSettings)
+
+    @model_validator(mode="after")
+    def valid_commands_and_rules(self):
+        for command in (self.codex_command, self.claude_command):
+            if not command.strip() or any(ord(c) < 32 for c in command):
+                raise ValueError("CLI command must be a single nonempty line")
+        for key, expression in self.detector_rules.items():
+            if key not in DEFAULT_RULES:
+                raise ValueError(f"unknown detector rule: {key}")
+            re.compile(expression)
+        if self.host not in {"127.0.0.1", "::1", "localhost"}:
+            raise ValueError("MVP management service must bind to loopback")
+        return self
+
+
+def load_settings(path: str | Path | None = None) -> Settings:
+    data = {}
+    if path is not None:
+        with Path(path).open("rb") as stream:
+            data = tomllib.load(stream)
+    if token := os.environ.get("TERMINAL_AGENT_API_TOKEN"):
+        data["api_token"] = token
+    feishu = data.setdefault("feishu", {})
+    for key in (
+        "app_id",
+        "app_secret",
+        "verification_token",
+        "encrypt_key",
+        "webhook_url",
+        "webhook_secret",
+    ):
+        if value := os.environ.get(f"FEISHU_{key.upper()}"):
+            feishu[key] = value
+    return Settings.model_validate(data)

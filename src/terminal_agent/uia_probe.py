@@ -1,0 +1,91 @@
+"""Short-lived, read-only UIA helper; stdout is a single UTF-8 JSON object."""
+
+import json
+import sys
+
+from .models import Screen
+
+
+def terminal_elements(wrapper):
+    # Tab captions also implement TextPattern. Only WT TermControl is a console pane.
+    return [
+        element
+        for element in wrapper.descendants()
+        if element.element_info.class_name == "TermControl"
+        and element.element_info.control_type in {"Document", "Text"}
+        and element.is_visible()
+    ]
+
+
+def probe(hwnd, pid, process_created, window_token):
+    import psutil
+    import win32gui
+    import win32process
+    from pywinauto import Desktop
+
+    from .windows import read_window_token
+
+    _, actual_pid = win32process.GetWindowThreadProcessId(hwnd)
+    if (
+        actual_pid != pid
+        or psutil.Process(pid).create_time() != process_created
+        or read_window_token(hwnd) != window_token
+    ):
+        return Screen(readable=False)
+    wrapper = Desktop(backend="uia").window(handle=hwnd).wrapper_object()
+    tabs = wrapper.descendants(control_type="TabItem")
+    # WT terminal controls expose TextPattern; Edit controls may be search/input overlays.
+    documents = []
+    elements = terminal_elements(wrapper)
+    blocked = any(
+        element.is_visible()
+        and (
+            element.element_info.control_type in {"Edit", "Window", "Menu"}
+            or element.element_info.class_name in {"ContentDialog", "Popup", "MenuFlyout"}
+        )
+        for element in wrapper.descendants()
+    )
+    for element in elements:
+        try:
+            pattern = element.iface_text
+            # Read only the tail, avoiding dumping arbitrarily large scrollback to stdout.
+            end = pattern.DocumentRange.Clone()
+            end.MoveEndpointByRange(0, end, 1)  # Start -> End (TextPatternRangeEndpoint).
+            end.MoveEndpointByUnit(0, 0, -24000)  # Start backwards in characters.
+            text = end.GetText(24000)
+            documents.append(text)
+        except Exception:
+            continue
+    if len(documents) != 1 or len(elements) != 1:
+        return Screen(
+            title=win32gui.GetWindowText(hwnd), readable=False, tabs=len(tabs), panes=len(elements)
+        )
+    return Screen(
+        text=documents[0],
+        title=win32gui.GetWindowText(hwnd),
+        tabs=len(tabs),
+        panes=len(documents),
+        focused=elements[0].has_keyboard_focus(),
+        blocked=blocked,
+    )
+
+
+def main():
+    import pythoncom
+
+    sys.stdout.reconfigure(encoding="utf-8")
+    pythoncom.CoInitialize()
+    try:
+        try:
+            screen = probe(int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]))
+        except Exception:
+            screen = Screen(readable=False)
+        from dataclasses import asdict
+
+        print(json.dumps(asdict(screen), ensure_ascii=True))
+    finally:
+        pythoncom.CoUninitialize()
+
+
+if __name__ == "__main__":
+    main()

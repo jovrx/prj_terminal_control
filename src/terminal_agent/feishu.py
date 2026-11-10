@@ -1,0 +1,247 @@
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import re
+import time
+
+import httpx
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from pydantic import ValidationError
+
+from .config import FeishuSettings
+from .models import TaskRequest
+
+log = logging.getLogger(__name__)
+API_ROOT = "https://open.feishu.cn/open-apis"
+
+
+class EventError(ValueError):
+    def __init__(self, message, status_code=403):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def parse_command(text: str) -> TaskRequest:
+    text = re.sub(r"^(?:@_user_\d+\s*)+", "", text.strip())
+    if text.startswith("{"):
+        return TaskRequest.model_validate_json(text)
+    fields, current = {}, None
+    names = {"任务": "instruction", "agent": "agent", "terminal": "terminal_id"}
+    for line in text.splitlines():
+        match = re.fullmatch(r"\s*(任务|Agent|Terminal)\s*[:：]\s*(.*)", line, flags=re.I)
+        if match:
+            current = names[match[1].lower()]
+            if current in fields:
+                raise ValueError("duplicate command field")
+            fields[current] = match[2].strip()
+        elif current == "instruction":
+            fields[current] += "\n" + line
+        elif line.strip():
+            raise ValueError("text outside task instruction")
+    return TaskRequest.model_validate(fields)
+
+
+class FeishuIngress:
+    def __init__(self, settings: FeishuSettings, store, *, clock=time.time):
+        self.settings, self.store, self.clock = settings, store, clock
+
+    def _verify(self, body, headers):
+        settings = self.settings
+        if not settings.encrypt_key or not settings.verification_token:
+            raise EventError("Feishu event verification is not configured", 503)
+        headers = {key.lower(): value for key, value in headers.items()}
+        timestamp = headers.get("x-lark-request-timestamp", "")
+        nonce = headers.get("x-lark-request-nonce", "")
+        signature = headers.get("x-lark-signature", "")
+        try:
+            valid_time = abs(self.clock() - int(timestamp)) <= settings.signature_max_age_seconds
+        except ValueError:
+            valid_time = False
+        if not valid_time or not nonce or len(nonce) > 256:
+            raise EventError("invalid event timestamp or nonce")
+        expected = hashlib.sha256(
+            timestamp.encode() + nonce.encode() + settings.encrypt_key.encode() + body
+        ).hexdigest()
+        if not hmac.compare_digest(expected.encode(), signature.encode()):
+            raise EventError("invalid Feishu event signature")
+
+    def _decode(self, body):
+        try:
+            payload = json.loads(body)
+            if not isinstance(payload, dict):
+                raise ValueError("object required")
+            if "encrypt" in payload:
+                encrypted = base64.b64decode(payload["encrypt"], validate=True)
+                if len(encrypted) < 32 or len(encrypted) % 16:
+                    raise ValueError("invalid ciphertext")
+                key = hashlib.sha256(self.settings.encrypt_key.encode()).digest()
+                decryptor = Cipher(algorithms.AES(key), modes.CBC(encrypted[:16])).decryptor()
+                padded = decryptor.update(encrypted[16:]) + decryptor.finalize()
+                unpadder = padding.PKCS7(128).unpadder()
+                payload = json.loads(unpadder.update(padded) + unpadder.finalize())
+            if not isinstance(payload, dict):
+                raise ValueError("object required")
+            return payload
+        except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+            raise EventError("invalid event encoding", 400) from exc
+
+    def handle(self, body: bytes, headers):
+        if len(body) > 262144:
+            raise EventError("event body too large", 413)
+        self._verify(body, headers)
+        payload = self._decode(body)
+        header = payload.get("header", {})
+        if not isinstance(header, dict):
+            raise EventError("invalid event header", 400)
+        token = (
+            payload.get("token")
+            if payload.get("type") == "url_verification"
+            else header.get("token")
+        )
+        if not isinstance(token, str) or not hmac.compare_digest(
+            token.encode(), self.settings.verification_token.encode()
+        ):
+            raise EventError("invalid verification token")
+        if payload.get("type") == "url_verification":
+            challenge = payload.get("challenge")
+            if not isinstance(challenge, str) or not challenge or len(challenge) > 1024:
+                raise EventError("invalid challenge", 400)
+            return {"challenge": challenge}
+        if self.settings.app_id and header.get("app_id") != self.settings.app_id:
+            raise EventError("event belongs to another app")
+        if payload.get("schema") != "2.0" or header.get("event_type") != "im.message.receive_v1":
+            return {"ignored": True}
+        try:
+            event = payload["event"]
+            sender, message = event["sender"], event["message"]
+            if sender.get("sender_type") != "user" or message.get("message_type") != "text":
+                return {"ignored": True}
+            user_id, chat_id = sender["sender_id"]["open_id"], message["chat_id"]
+            if not self.settings.allowed_users or user_id not in self.settings.allowed_users:
+                raise EventError("sender is not allowed")
+            if self.settings.allowed_chats and chat_id not in self.settings.allowed_chats:
+                raise EventError("chat is not allowed")
+            event_id, message_id = header["event_id"], message["message_id"]
+            if not all(
+                isinstance(value, str) and 0 < len(value) <= 200 for value in (event_id, message_id)
+            ):
+                raise EventError("invalid event identifiers", 400)
+            content = json.loads(message["content"])
+            text = content["text"]
+            if not isinstance(text, str):
+                raise ValueError("text required")
+            request = parse_command(text)
+        except EventError:
+            raise
+        except (KeyError, TypeError, ValueError, ValidationError) as exc:
+            raise EventError("invalid task command; provide task, Agent and Terminal", 400) from exc
+        task, created = self.store.create_task(request, event_id=event_id, message_id=message_id)
+        return {"task_id": task["task_id"], "duplicate": not created}
+
+
+class Notifier:
+    def __init__(self, settings: FeishuSettings, store, *, client=None, clock=time.time):
+        self.settings, self.store, self.clock = settings, store, clock
+        self.client = client or httpx.Client(timeout=httpx.Timeout(8, connect=3), trust_env=False)
+        self.owns_client = client is None
+        self.token, self.token_expiry = "", 0
+
+    @property
+    def configured(self):
+        return bool(
+            self.settings.webhook_url
+            or (self.settings.app_id and self.settings.app_secret and self.settings.receive_id)
+        )
+
+    def close(self):
+        if self.owns_client:
+            self.client.close()
+
+    @staticmethod
+    def _check(response):
+        response.raise_for_status()
+        data = response.json()
+        code = data.get("code", data.get("StatusCode"))
+        if code != 0:
+            # Do not log the response body: it may echo secrets or task content.
+            raise RuntimeError("Feishu returned an unsuccessful application code")
+        return data
+
+    @staticmethod
+    def _text(payload):
+        duration = payload["duration_seconds"] if payload["duration_seconds"] is not None else "-"
+        return "\n".join(
+            [
+                "Terminal Agent 任务状态",
+                f"任务 ID：{payload['task_id']}",
+                f"Agent：{payload['agent']} | Terminal：{payload['terminal_id']}",
+                f"状态：{payload['status']}",
+                f"发送：{payload['sent_at'] or '-'}",
+                f"开始：{payload['started_at'] or '-'}（{payload['time_basis'] or '-'}）",
+                f"结束：{payload['completed_at'] or '-'}",
+                f"总耗时（自发送）：{duration} 秒",
+                f"摘要：{payload['summary'] or 'task accepted'}",
+            ]
+        )
+
+    def _deliver(self, row):
+        text = self._text(json.loads(row["payload"]))
+        settings = self.settings
+        if settings.webhook_url:
+            body = {"msg_type": "text", "content": {"text": text}}
+            if settings.webhook_secret:
+                timestamp = str(int(self.clock()))
+                signing_key = f"{timestamp}\n{settings.webhook_secret}".encode()
+                body.update(
+                    timestamp=timestamp,
+                    sign=base64.b64encode(
+                        hmac.new(signing_key, b"", hashlib.sha256).digest()
+                    ).decode(),
+                )
+            self._check(self.client.post(settings.webhook_url, json=body))
+            return
+        if not self.token or self.clock() >= self.token_expiry:
+            data = self._check(
+                self.client.post(
+                    f"{API_ROOT}/auth/v3/tenant_access_token/internal",
+                    json={"app_id": settings.app_id, "app_secret": settings.app_secret},
+                )
+            )
+            self.token = data["tenant_access_token"]
+            self.token_expiry = self.clock() + max(1, data["expire"] - 60)
+        response = self.client.post(
+            f"{API_ROOT}/im/v1/messages",
+            params={"receive_id_type": settings.receive_id_type},
+            headers={"Authorization": f"Bearer {self.token}"},
+            json={
+                "receive_id": settings.receive_id,
+                "msg_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+                "uuid": hashlib.sha256(f"{row['task_id']}:{row['id']}".encode()).hexdigest()[:32],
+            },
+        )
+        try:
+            self._check(response)
+        except Exception:
+            if response.status_code == 401 or response.json().get("code") in {99991663, 99991668}:
+                self.token, self.token_expiry = "", 0
+            raise
+
+    def flush(self):
+        if not self.configured:
+            return  # Keep durable notifications for later configuration.
+        for row in self.store.pending_notifications(self.clock()):
+            try:
+                self._deliver(row)
+            except Exception as exc:
+                self.store.notification_result(
+                    row["id"],
+                    error=f"notification failed ({type(exc).__name__})",
+                    retry_at=self.clock() + min(3600, 2 ** min(row["attempts"] + 1, 11)),
+                )
+                log.warning("Notification %s queued for retry", row["id"])
+            else:
+                self.store.notification_result(row["id"])

@@ -1,0 +1,32 @@
+# Copy to config.local.toml; keep credentials in environment variables.
+database_path = "data/terminal-agent.db"
+host = "127.0.0.1"
+port = 8765
+poll_seconds = 2
+timeout_seconds = 1800
+startup_seconds = 45
+unknown_seconds = 30
+stable_samples = 2
+minimum_confidence = 0.9
+uia_timeout_seconds = 5
+paste_settle_seconds = 0.5
+
+# Single-line commands, using the same PATH as the target shell.
+codex_command = "codex"
+claude_command = "claude"
+
+[feishu]
+allowed_users = [] # open_id; empty means deny all tasks
+allowed_chats = [] # chat_id; empty means no extra chat restriction
+app_id = ""
+# Application API notification target (ignored when FEISHU_WEBHOOK_URL is set).
+receive_id = ""
+receive_id_type = "chat_id"
+signature_max_age_seconds = 300
+
+# CLI versions/themes differ. Override only after validating real UIA text.
+# TOML literal strings preserve regex backslashes.
+[detector_rules]
+# codex_identity = '(?i)(?:OpenAI\s+Codex|Codex\s+(?:CLI|v\d))'
+# codex_ready = '^\s*›\s*$'
+# claude_ready = '^\s*❯\s*$'
