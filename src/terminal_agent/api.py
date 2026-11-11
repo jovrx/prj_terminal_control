@@ -2,16 +2,26 @@ import hmac
 import logging
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
+from queue import Empty, Full, Queue
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import Settings
+from .console import SettingsPatch, apply_overrides, public_settings, update_settings
 from .feishu import EventError, FeishuIngress, Notifier
+from .feishu_cards import FeishuCards
+from .feishu_chat import FeishuChat
+from .feishu_settings import FeishuPatch, restore_feishu, update_feishu
+from .feishu_ws import FeishuWebsocket
 from .models import Status, TaskRequest
+from .scheduler import run_worker
 from .service import Manager
 from .storage import Conflict, NotFound, Store
 from .windows import WindowsBackend
@@ -27,21 +37,59 @@ class ReleaseRequest(BaseModel):
 def create_app(settings: Settings, *, store=None, manager=None, background=True):
     owns_store = store is None
     store = store or Store(settings.database_path)
+    apply_overrides(settings, store.get_runtime_settings())
+    restore_feishu(settings, store)
     manager = manager or Manager(
         settings, store, WindowsBackend(settings.uia_timeout_seconds, settings.paste_settle_seconds)
     )
-    ingress = FeishuIngress(settings.feishu, store)
     notifier = Notifier(settings.feishu, store)
+    replies = Queue(maxsize=100)
+    reply_failed = False
+
+    def enqueue_reply(feishu, message_id, text):
+        nonlocal reply_failed
+        try:
+            replies.put_nowait((feishu, message_id, text))
+        except Full:
+            reply_failed = True
+
+    chat = FeishuChat(store, enqueue_reply, lambda: settings.minimum_confidence)
+    cards = FeishuCards(chat, enqueue_reply)
+    chat.cards = cards
+    ingress = FeishuIngress(settings.feishu, store, chat=chat)
+    feishu_lock = threading.RLock()
+    feishu_ws = FeishuWebsocket(ingress, feishu_lock)
+    notification_lock = threading.RLock()
+
+    def flush_notifications():
+        nonlocal reply_failed
+        with notification_lock:
+            try:
+                config, message_id, text = replies.get_nowait()
+            except Empty:
+                pass
+            else:
+                if config is notifier.settings:
+                    try:
+                        if isinstance(text, dict) and "force_release" in text:
+                            cards.deliver_force_release(config, text, notifier, manager)
+                        elif isinstance(text, dict) and "screenshot" in text:
+                            cards.deliver_screenshot(config, text, notifier, manager.backend)
+                        elif isinstance(text, dict) and "chat_id" in text:
+                            notifier.send_card(text["chat_id"], text["card"], uuid=text["uuid"])
+                        else:
+                            notifier.reply(message_id, text)
+                        reply_failed = False
+                    except Exception:
+                        reply_failed = True
+                        log.warning("Feishu conversation reply failed")
+            notifier.flush(limit=1)
+            delivered = cards.flush_results(settings.feishu, notifier)
+            if delivered is not None:
+                reply_failed = not delivered
+
     stop = threading.Event()
     workers = []
-
-    def worker(operation, interval):
-        while not stop.is_set():
-            try:
-                operation()
-            except Exception as exc:
-                log.error("Background cycle failed (%s)", type(exc).__name__)
-            stop.wait(interval)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -56,8 +104,14 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             instance_lock.__enter__()
         store.recover()
         if background:
-            for operation, interval in ((manager.tick, settings.poll_seconds), (notifier.flush, 1)):
-                thread = threading.Thread(target=worker, args=(operation, interval), daemon=True)
+            for operation, interval in (
+                (manager.tick, lambda: settings.poll_seconds),
+                (flush_notifications, lambda: 1),
+                (feishu_ws.tick, lambda: 0.5),
+            ):
+                thread = threading.Thread(
+                    target=run_worker, args=(operation, interval, stop), daemon=True
+                )
                 thread.start()
                 workers.append(thread)
         try:
@@ -69,6 +123,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
             for thread in workers:
                 await asyncio.to_thread(thread.join)
+            await asyncio.to_thread(feishu_ws.close)
             notifier.close()
             if owns_store:
                 store.close()
@@ -77,6 +132,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     app = FastAPI(title="Windows Terminal AI Agent", version="0.1.0", lifespan=lifespan)
     app.state.manager, app.state.store = manager, store
+    app.state.notifier = notifier
     bearer = HTTPBearer(auto_error=False)
 
     def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -107,6 +163,40 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     protected = [Depends(authorize)]
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request, exc):
+        # Secret fields and unknown inputs must never be echoed in validation errors.
+        errors = [{key: entry[key] for key in ("type", "loc", "msg")} for entry in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+    @app.get("/api/settings", dependencies=protected)
+    def get_settings():
+        return public_settings(settings)
+
+    @app.patch("/api/settings", dependencies=protected)
+    def patch_settings(body: SettingsPatch):
+        return update_settings(settings, manager, store, body)
+
+    @app.patch("/api/settings/feishu", dependencies=protected)
+    def patch_feishu(body: FeishuPatch):
+        with notification_lock, feishu_lock:
+            update_feishu(settings, store, ingress, notifier, body)
+            return public_settings(settings)
+
+    @app.post("/api/settings/feishu/pairing", dependencies=protected)
+    def issue_feishu_pairing():
+        with feishu_lock:
+            code = chat.issue_code(settings.feishu)
+        return JSONResponse({"command": f"绑定 {code}"}, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/settings/feishu/pairing", dependencies=protected)
+    def revoke_feishu_pairing():
+        with notification_lock, feishu_lock:
+            chat.revoke(settings.feishu)
+            while not replies.empty():
+                replies.get_nowait()
+        return {"revoked": True}
+
     @app.get("/api/status", dependencies=protected)
     def status():
         return {
@@ -114,6 +204,11 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             "last_error": manager.last_error,
             "notifications_configured": notifier.configured,
             "notifications": store.notification_stats(),
+            "feishu_connection": {
+                **feishu_ws.status(),
+                "paired_count": store.feishu_binding_count(settings.feishu.app_id),
+                "reply_failed": reply_failed,
+            },
         }
 
     @app.get("/api/terminals", dependencies=protected)
@@ -144,6 +239,14 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     def history(task_id: str):
         return store.history(task_id)
 
+    @app.get("/api/tasks/{task_id}/screenshot", dependencies=protected)
+    def screenshot(task_id: str):
+        return Response(
+            store.task_screenshot(task_id),
+            media_type="image/png",
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.post("/api/tasks/{task_id}/cancel", dependencies=protected)
     def cancel(task_id: str):
         return manager.cancel(task_id)
@@ -171,6 +274,25 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         # SQLite work runs off the event loop. No UIA, focus, or network work in this handler.
         from starlette.concurrency import run_in_threadpool
 
-        return await run_in_threadpool(ingress.handle, bytes(body), request.headers)
+        def handle_event():
+            with feishu_lock:
+                return ingress.handle(bytes(body), request.headers)
 
+        return await run_in_threadpool(handle_event)
+
+    web_root = Path(__file__).parent / "web"
+
+    @app.get("/", include_in_schema=False)
+    def console_page():
+        if not (web_root / "index.html").is_file():
+            raise HTTPException(
+                503, "控制台尚未构建，请在 frontend 目录运行 npm install 和 npm run build"
+            )
+        return FileResponse(web_root / "index.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/favicon.svg", include_in_schema=False)
+    def favicon():
+        return FileResponse(web_root / "favicon.svg")
+
+    app.mount("/assets", StaticFiles(directory=web_root / "assets", check_dir=False), name="assets")
     return app

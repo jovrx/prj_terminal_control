@@ -8,7 +8,7 @@ startup_seconds = 45
 unknown_seconds = 30
 stable_samples = 2
 minimum_confidence = 0.9
-uia_timeout_seconds = 5
+uia_timeout_seconds = 10
 paste_settle_seconds = 0.5
 
 # Single-line commands, using the same PATH as the target shell.
@@ -16,6 +16,9 @@ codex_command = "codex"
 claude_command = "claude"
 
 [feishu]
+event_transport = "webhook" # Set "websocket" to receive using App ID + FEISHU_APP_SECRET.
+# Also configurable in Settings → 飞书任务配置; UI saves override startup settings.
+event_callback_url = "" # Your HTTPS URL ending in /feishu/events; does not create a tunnel.
 allowed_users = [] # open_id; empty means deny all tasks
 allowed_chats = [] # chat_id; empty means no extra chat restriction
 app_id = ""
@@ -29,4 +32,5 @@ signature_max_age_seconds = 300
 [detector_rules]
 # codex_identity = '(?i)(?:OpenAI\s+Codex|Codex\s+(?:CLI|v\d))'
 # codex_ready = '^\s*›\s*$'
+# codex_complete uses the built-in Worked for duration rule, with optional timestamp.
 # claude_ready = '^\s*❯\s*$'

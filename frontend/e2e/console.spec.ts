@@ -1,0 +1,616 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const terminal = {
+  terminal_id: 'terminal-codex',
+  hwnd: 10,
+  pid: 100,
+  title: 'Login API · Codex',
+  process_name: 'WindowsTerminal.exe',
+  visible: 1,
+  present: 1,
+  agent: 'codex',
+  screen_state: 'ready',
+  confidence: 0.97,
+  reason: 'empty input prompt',
+  updated_at: new Date().toISOString(),
+  last_seen: new Date().toISOString(),
+  current_task_id: null,
+}
+const preferences = {
+  editable: {
+    poll_seconds: 2,
+    stable_samples: 2,
+    uia_timeout_seconds: 5,
+    timeout_seconds: 1800,
+    startup_seconds: 45,
+    unknown_seconds: 30,
+    codex_command: 'codex',
+    claude_command: 'claude',
+    detector_rules: {},
+  },
+  service: {
+    host: '127.0.0.1',
+    port: 8765,
+    poll_seconds: 2,
+    stable_samples: 2,
+    minimum_confidence: 0.9,
+    uia_timeout_seconds: 5,
+  },
+  feishu: {
+    event_transport: 'webhook',
+    app_id: '',
+    event_callback_url: '',
+    allowed_users: [] as string[],
+    allowed_chats: [] as string[],
+    receive_id_type: 'chat_id',
+    app_secret_configured: false,
+    verification_token_configured: false,
+    encrypt_key_configured: false,
+    webhook_configured: false,
+    webhook_secret_configured: false,
+    receive_id: '',
+    allowed_user_count: 0,
+    allowed_chat_count: 0,
+    events_configured: false,
+    quick_tasks: [{ label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
+  },
+}
+
+async function backend(
+  page: Page,
+  options: {
+    empty?: boolean
+    unknown?: boolean
+    reason?: string
+    stale?: boolean
+    minimumConfidence?: number
+    shell?: boolean
+    screenshot?: boolean
+    screenshotFailed?: boolean
+    notificationDraft?: boolean
+  } = {},
+) {
+  const currentTerminal = {
+    ...terminal,
+    updated_at: new Date(Date.now() - (options.stale ? 120000 : 0)).toISOString(),
+    agent: options.shell ? 'shell' : terminal.agent,
+  }
+  const tasks: Record<string, unknown>[] = []
+  let offline = false
+  let unauthorized = false
+  const changes: Record<string, unknown>[] = []
+  const imageRequests: string[] = []
+  let feishu = {
+    ...preferences.feishu,
+    app_secret_configured: !!options.notificationDraft,
+    receive_id: options.notificationDraft ? 'oc_team' : '',
+  }
+  await page.route('**/api/**', async (route) => {
+    if (offline) return route.abort('connectionrefused')
+    if (unauthorized || route.request().headers().authorization !== 'Bearer browser-test-token')
+      return route.fulfill({ status: 401, json: { detail: 'Bearer token required' } })
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/settings/feishu/pairing' && route.request().method() === 'POST')
+      return route.fulfill({ json: { command: '绑定 0123456789AB' } })
+    if (path === '/api/settings/feishu') {
+      const change = route.request().postDataJSON()
+      changes.push(change)
+      feishu = {
+        ...feishu,
+        ...Object.fromEntries(
+          Object.entries(change).filter(
+            ([key]) =>
+              ![
+                'verification_token',
+                'encrypt_key',
+                'app_secret',
+                'webhook_url',
+                'webhook_secret',
+              ].includes(key),
+          ),
+        ),
+        verification_token_configured:
+          change.verification_token === undefined
+            ? feishu.verification_token_configured
+            : !!change.verification_token,
+        app_secret_configured:
+          change.app_secret === undefined ? feishu.app_secret_configured : !!change.app_secret,
+        encrypt_key_configured:
+          change.encrypt_key === undefined ? feishu.encrypt_key_configured : !!change.encrypt_key,
+        allowed_user_count: change.allowed_users?.length ?? feishu.allowed_user_count,
+        allowed_chat_count: change.allowed_chats?.length ?? feishu.allowed_chat_count,
+      }
+      feishu.events_configured = !!(
+        feishu.app_id &&
+        feishu.allowed_user_count &&
+        (feishu.event_transport === 'websocket'
+          ? feishu.app_secret_configured
+          : feishu.verification_token_configured && feishu.encrypt_key_configured)
+      )
+      return route.fulfill({ json: { ...preferences, feishu } })
+    }
+    if (path.endsWith('/screenshot')) {
+      imageRequests.push(route.request().headers().authorization || '')
+      return route.fulfill({
+        contentType: 'image/png',
+        body: Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRZkAAAAASUVORK5CYII=',
+          'base64',
+        ),
+      })
+    }
+    if (path === '/api/status')
+      return route.fulfill({
+        json: {
+          last_tick_at: new Date().toISOString(),
+          feishu_connection: {
+            state:
+              feishu.event_transport === 'websocket' && feishu.app_secret_configured
+                ? 'connected'
+                : 'disabled',
+            last_event: '',
+          },
+          last_error: '',
+          notifications_configured: false,
+          notifications: { pending: 0, retrying: 0 },
+        },
+      })
+    if (path === '/api/settings') {
+      if (route.request().method() === 'PATCH') {
+        const change = route.request().postDataJSON()
+        changes.push(change)
+        return route.fulfill({
+          json: { ...preferences, editable: { ...preferences.editable, ...change } },
+        })
+      }
+      return route.fulfill({
+        json: {
+          ...preferences,
+          feishu,
+          service: { ...preferences.service, minimum_confidence: options.minimumConfidence ?? 0.9 },
+        },
+      })
+    }
+    if (path.startsWith('/api/terminals'))
+      return route.fulfill({
+        json: options.empty
+          ? []
+          : [
+              options.unknown
+                ? {
+                    ...terminal,
+                    updated_at: new Date().toISOString(),
+                    agent: 'unknown',
+                    screen_state: 'unknown',
+                    confidence: 0.2,
+                    reason: options.reason || 'agent identity not established from UIA',
+                  }
+                : currentTerminal,
+            ],
+      })
+    if (path === '/api/tasks' && route.request().method() === 'POST') {
+      const task = {
+        ...route.request().postDataJSON(),
+        task_id: 'task-test',
+        status: 'RECEIVED',
+        reserved: 1,
+        created_at: '2026-11-10T20:00:00+08:00',
+        updated_at: '2026-11-10T20:00:00+08:00',
+        sent_at: null,
+        started_at: null,
+        completed_at: null,
+        duration_seconds: null,
+        time_basis: null,
+        summary: '',
+        result_summary: '',
+        screenshot_status: options.screenshot
+          ? 'captured'
+          : options.screenshotFailed
+            ? 'failed'
+            : 'not_captured',
+        screenshot_at: options.screenshot ? new Date().toISOString() : null,
+        screenshot_error: options.screenshotFailed ? 'window screenshot unavailable' : '',
+        error: '',
+      }
+      tasks.unshift(task)
+      return route.fulfill({ status: 201, json: task })
+    }
+    if (path === '/api/tasks') return route.fulfill({ json: tasks })
+    if (path.endsWith('/history'))
+      return route.fulfill({
+        json: [
+          {
+            id: 1,
+            task_id: 'task-test',
+            status: 'RECEIVED',
+            at: '2026-11-10T20:00:00+08:00',
+            reason: 'task accepted',
+          },
+        ],
+      })
+    if (path === '/api/logs') return route.fulfill({ json: [] })
+    if (path.endsWith('/cancel')) {
+      tasks[0] = { ...tasks[0], status: 'CANCELLED', reserved: 1 }
+      return route.fulfill({ json: tasks[0] })
+    }
+    if (path.endsWith('/release')) {
+      const body = route.request().postDataJSON()
+      expect(body.confirmed_idle).toBe(true)
+      expect(body.reason.trim().length).toBeGreaterThan(0)
+      tasks[0] = { ...tasks[0], reserved: 0 }
+      return route.fulfill({ json: tasks[0] })
+    }
+    if (path === '/api/tasks/task-test') return route.fulfill({ json: tasks[0] })
+    return route.fulfill({ status: 404, json: { detail: 'not found' } })
+  })
+  return {
+    tasks,
+    changes,
+    imageRequests,
+    changeAgent: (agent: string) => {
+      currentTerminal.agent = agent
+    },
+    goOffline: () => {
+      offline = true
+    },
+    expire: () => {
+      unauthorized = true
+    },
+  }
+}
+
+async function login(page: Page) {
+  await page.goto('/')
+  await page.getByLabel('访问令牌').fill('browser-test-token')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
+}
+
+test('login, real terminal card and navigation', async ({ page }, testInfo) => {
+  await backend(page)
+  await login(page)
+  await expect(page.getByText('Login API · Codex', { exact: true })).toBeVisible()
+  await expect(page.getByText('97%', { exact: false })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('overview-desktop.png'), fullPage: true })
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  )
+  await page.screenshot({ path: testInfo.outputPath('overview-mobile.png'), fullPage: true })
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await expect(page.getByLabel('默认任务超时（秒）')).toBeVisible()
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.getByRole('button', { name: '终端管理' }).click()
+  await expect(page.getByRole('heading', { name: '终端管理' })).toBeVisible()
+  await page.getByRole('button', { name: '退出登录' }).click()
+  await expect(page.getByLabel('访问令牌')).toBeVisible()
+})
+
+test('submit Chinese multiline task, inspect, cancel and explicitly release', async ({ page }) => {
+  const api = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '新建任务' }).first().click()
+  const dialog = page.getByRole('dialog', { name: '新建任务' })
+  await dialog.getByLabel('任务内容').fill('修复登录问题\n增加回归测试')
+  await dialog.getByRole('button', { name: '提交任务' }).click()
+  const drawer = page.getByRole('dialog', { name: '任务详情' })
+  await expect(drawer).toBeVisible()
+  expect(api.tasks[0].instruction).toBe('修复登录问题\n增加回归测试')
+  await expect(drawer.locator('.instruction-text')).toHaveText('修复登录问题\n增加回归测试')
+  await drawer.getByRole('button', { name: '取消跟踪' }).click()
+  await page.getByRole('button', { name: '确认取消' }).click()
+  await expect(drawer.getByText('已取消', { exact: true }).first()).toBeVisible()
+  await drawer.getByRole('button', { name: '释放窗口' }).click()
+  const release = page.getByRole('dialog', { name: '释放窗口预留' })
+  await expect(release.getByRole('button', { name: '确认释放' })).toBeDisabled()
+  await release.getByLabel('检查说明').fill('已在本机检查，Agent 空闲')
+  await release.getByText('我已确认实际终端空闲', { exact: true }).click()
+  await expect(release.getByRole('checkbox')).toBeChecked()
+  await release.getByRole('button', { name: '确认释放' }).click()
+  await expect(drawer.locator('.reservation-label')).toHaveText('已释放')
+  expect(api.tasks[0].reserved).toBe(0)
+})
+
+test('unknown terminal cannot receive a task', async ({ page }) => {
+  await backend(page, { unknown: true })
+  await login(page)
+  await expect(page.getByRole('button', { name: '新建任务' }).first()).toBeDisabled()
+  await expect(page.getByRole('button', { name: '发送任务' })).toBeDisabled()
+  await expect(page.getByText('无法可靠识别').first()).toBeVisible()
+})
+
+for (const scenario of [
+  { status: 'RUNNING', result: '', message: '任务尚未完成，确认完成后将在这里显示结果摘要。' },
+  {
+    status: 'COMMAND_SENT',
+    result: '',
+    message: '原生命令输入已发送。请在对应终端核对反馈；此状态不表示命令执行成功。',
+  },
+  {
+    status: 'NEEDS_MANUAL_CHECK',
+    result: '',
+    message: '任务已停止跟踪，未保存执行结果摘要。请到对应终端查看实际输出。',
+  },
+  {
+    status: 'COMPLETED',
+    result: '',
+    message: '任务已完成，但未提取到可展示的结果摘要。请到对应终端查看完整输出。',
+  },
+  { status: 'COMPLETED', result: '已修复登录问题，回归测试通过。', message: '' },
+]) {
+  test(`task result section explains missing output: ${scenario.status} ${!!scenario.result}`, async ({
+    page,
+  }) => {
+    const api = await backend(page)
+    api.tasks.push({
+      task_id: 'task-test',
+      agent: 'codex',
+      terminal_id: 'terminal-codex',
+      instruction: '修复登录问题',
+      timeout_seconds: 1800,
+      status: scenario.status,
+      reserved: ['COMPLETED', 'COMMAND_SENT'].includes(scenario.status) ? 0 : 1,
+      created_at: '2026-11-10T20:00:00+08:00',
+      updated_at: '2026-11-10T20:00:00+08:00',
+      sent_at: '2026-11-10T20:00:00+08:00',
+      started_at: '2026-11-10T20:00:00+08:00',
+      completed_at: scenario.status === 'RUNNING' ? null : '2026-11-10T20:01:00+08:00',
+      duration_seconds: scenario.status === 'RUNNING' ? null : 60,
+      time_basis: 'observed_running',
+      summary: '',
+      result_summary: scenario.result,
+      error: '',
+    })
+    await login(page)
+    await page.getByRole('button', { name: '查看任务详情' }).first().click()
+    const drawer = page.getByRole('dialog', { name: '任务详情' })
+    await expect(drawer.getByRole('heading', { name: '完成时的终端截图' })).toBeVisible()
+    if (scenario.result) {
+      await drawer.getByText('文字摘要（补充）', { exact: true }).click()
+      await expect(drawer.locator('.result-text')).toHaveText(scenario.result)
+    } else {
+      await expect(drawer.getByText(scenario.message, { exact: true })).toBeVisible()
+      await expect(drawer.locator('.result-text')).toHaveCount(0)
+    }
+  })
+}
+
+test('terminal card explains multiple tabs and how to resolve it', async ({ page }) => {
+  await backend(page, { unknown: true, reason: 'multiple terminal tabs detected: 2' })
+  await login(page)
+  await expect(page.getByText('检测到 2 个标签页，请将目标标签页移到独立窗口。')).toBeVisible()
+  await expect(page.getByRole('button', { name: '发送任务' })).toBeDisabled()
+})
+
+test('terminal card distinguishes sampling timeout from unknown agent', async ({ page }) => {
+  await backend(page, { unknown: true, reason: 'UIA capture timed out after 10s' })
+  await login(page)
+  await expect(
+    page.getByText('窗口读取超时（10 秒），请稍后重试；持续超时可增加采集超时配置。'),
+  ).toBeVisible()
+  await expect(page.getByRole('button', { name: '发送任务' })).toBeDisabled()
+})
+
+test('stale terminal observation cannot receive tasks despite fresh service heartbeat', async ({
+  page,
+}) => {
+  await backend(page, { stale: true })
+  await login(page)
+  await expect(page.getByRole('button', { name: '新建任务' }).first()).toBeDisabled()
+  await expect(page.getByRole('button', { name: '发送任务' })).toBeDisabled()
+  await expect(page.getByText('采样已过期').first()).toBeVisible()
+})
+
+test('configured confidence threshold controls terminal eligibility', async ({ page }) => {
+  await backend(page, { minimumConfidence: 1 })
+  await login(page)
+  await expect(page.getByRole('button', { name: '新建任务' }).first()).toBeDisabled()
+  await expect(page.getByRole('button', { name: '发送任务' })).toBeDisabled()
+})
+
+test('agent selection follows the same terminal when polling detects an agent change', async ({
+  page,
+}) => {
+  const api = await backend(page, { shell: true })
+  await login(page)
+  await page.getByRole('button', { name: '新建任务' }).first().click()
+  const dialog = page.getByRole('dialog', { name: '新建任务' })
+  await dialog.locator('.el-select').nth(1).click()
+  await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
+  api.changeAgent('codex')
+  await expect(dialog.locator('.target-preview')).toContainText('Codex', { timeout: 12000 })
+  await expect(dialog.locator('.el-select').nth(1)).toContainText('Codex')
+  await dialog.getByLabel('任务内容').fill('验证正确的 Agent')
+  await dialog.getByRole('button', { name: '提交任务' }).click()
+  await expect(page.getByRole('dialog', { name: '任务详情' })).toBeVisible()
+  expect(api.tasks[0].agent).toBe('codex')
+})
+
+test('empty state, settings persist request and narrow layout', async ({ page }) => {
+  const api = await backend(page, { empty: true })
+  await login(page)
+  await expect(page.getByText('还没有发现终端窗口')).toBeVisible()
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByLabel('默认任务超时（秒）').fill('120')
+  await page.getByLabel('检测间隔（秒）', { exact: true }).fill('1')
+  await page.getByLabel('完成确认次数', { exact: true }).fill('3')
+  await page.getByLabel('窗口读取超时（秒）', { exact: true }).fill('6')
+  await page.getByRole('button', { name: '保存设置' }).click()
+  await expect(page.getByText('设置已保存', { exact: true })).toBeVisible()
+  expect(api.changes[0].timeout_seconds).toBe(120)
+  expect(api.changes[0].poll_seconds).toBe(1)
+  expect(api.changes[0].stable_samples).toBe(3)
+  expect(api.changes[0].uia_timeout_seconds).toBe(6)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  )
+})
+
+test('offline data is marked stale and writes are disabled; 401 signs out', async ({ page }) => {
+  const api = await backend(page)
+  await login(page)
+  api.goOffline()
+  await expect(page.getByText('连接已中断', { exact: false }).first()).toBeVisible({
+    timeout: 12000,
+  })
+  await expect(page.getByRole('button', { name: '新建任务' }).first()).toBeDisabled()
+})
+
+test('expired credentials clear cached console data', async ({ page }) => {
+  const api = await backend(page)
+  await login(page)
+  api.expire()
+  await expect(page.getByLabel('访问令牌')).toBeVisible({ timeout: 12000 })
+  await expect(page.getByText('Login API · Codex', { exact: true })).toHaveCount(0)
+  expect(await page.evaluate(() => sessionStorage.getItem('terminal-agent-token'))).toBeNull()
+})
+
+test('task result shows authenticated terminal screenshot with preview and download', async ({
+  page,
+}) => {
+  const api = await backend(page, { screenshot: true })
+  await login(page)
+  await page.getByRole('button', { name: '新建任务' }).first().click()
+  await page.getByLabel('任务内容').fill('截图结果')
+  await page.getByRole('button', { name: '提交任务' }).click()
+  const drawer = page.getByRole('dialog', { name: '任务详情' })
+  await expect(drawer.getByRole('img', { name: '任务完成时的终端截图' })).toBeVisible()
+  const src = await drawer.getByRole('img', { name: '任务完成时的终端截图' }).getAttribute('src')
+  expect(src).toMatch(/^blob:/)
+  expect(api.imageRequests).toEqual(['Bearer browser-test-token'])
+  await expect(drawer.getByRole('link', { name: '下载截图' })).toHaveAttribute(
+    'download',
+    'terminal-task-test.png',
+  )
+  await drawer.getByRole('img', { name: '任务完成时的终端截图' }).click()
+  await expect(page.locator('.el-image-viewer__wrapper')).toBeVisible()
+})
+
+test('failed terminal screenshot has a clear fallback', async ({ page }) => {
+  await backend(page, { screenshotFailed: true })
+  await login(page)
+  await page.getByRole('button', { name: '新建任务' }).first().click()
+  await page.getByLabel('任务内容').fill('截图失败提示')
+  await page.getByRole('button', { name: '提交任务' }).click()
+  await expect(page.getByText('终端截图未能保存，请到对应终端查看实际输出。')).toBeVisible()
+})
+
+test('configure Feishu task reception, keep secrets blank and build terminal message', async ({
+  page,
+}) => {
+  const api = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByLabel('App ID', { exact: true }).fill('cli_test')
+  await page.getByLabel('Verification Token', { exact: true }).fill('browser-verify-secret')
+  await page.getByLabel('Encrypt Key', { exact: true }).fill('browser-encrypt-secret')
+  await page.getByLabel('授权用户 open_id').fill('ou_alice\nou_bob')
+  await page.getByLabel('授权群 chat_id').fill('oc_team')
+  await page.getByLabel('公网 HTTPS 回调地址').fill('https://agent.example.com/feishu/events')
+  await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
+  await expect(page.getByText('飞书配置已保存并生效', { exact: true })).toBeVisible()
+  expect(api.changes[0]).toMatchObject({
+    app_id: 'cli_test',
+    verification_token: 'browser-verify-secret',
+    encrypt_key: 'browser-encrypt-secret',
+    allowed_users: ['ou_alice', 'ou_bob'],
+    allowed_chats: ['oc_team'],
+  })
+  await expect(page.getByLabel('Verification Token', { exact: true })).toHaveValue('')
+  await expect(page.getByLabel('Verification Token', { exact: true })).toHaveAttribute(
+    'placeholder',
+    '已配置，留空保持不变',
+  )
+  await expect(page.locator('.feishu-command')).toContainText('Terminal：terminal-codex')
+  await expect(page.locator('.feishu-command')).toContainText('Agent：codex')
+  await expect(page.getByText('im.message.receive_v1', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
+  await expect.poll(() => api.changes.length).toBe(2)
+  expect(api.changes[1]).not.toHaveProperty('verification_token')
+  expect(api.changes[1]).not.toHaveProperty('encrypt_key')
+  await page.getByText('清空 Encrypt Key', { exact: true }).click()
+  await expect(page.getByRole('checkbox', { name: '清空 Encrypt Key', exact: true })).toBeChecked()
+  await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
+  await expect.poll(() => api.changes.length).toBe(3)
+  expect(api.changes[2]).toHaveProperty('encrypt_key', '')
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  )
+})
+
+test('notification draft without App ID is not marked configured', async ({ page }) => {
+  await backend(page, { notificationDraft: true })
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await expect(page.locator('.integration-row').filter({ hasText: '消息通知' })).toContainText(
+    '未配置',
+  )
+})
+
+test('select long connection and save without webhook credentials', async ({ page }) => {
+  const api = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('combobox', { name: '接收方式' }).press('Enter')
+  await page.getByRole('option', { name: '长连接（无需公网回调）' }).click()
+  await expect(page.getByLabel('公网 HTTPS 回调地址')).toHaveCount(0)
+  await expect(page.getByLabel('Verification Token', { exact: true })).toHaveCount(0)
+  await page.getByLabel('App ID', { exact: true }).fill('cli_test')
+  await page.getByLabel('App Secret', { exact: true }).fill('fixture-secret')
+  await page.getByLabel('授权用户 open_id').fill('ou_test')
+  await page.getByRole('button', { name: '保存飞书配置' }).click()
+  await expect(page.getByText('已连接飞书', { exact: true })).toBeVisible()
+  expect(api.changes[0]).toMatchObject({
+    event_transport: 'websocket',
+    app_id: 'cli_test',
+    app_secret: 'fixture-secret',
+    allowed_users: ['ou_test'],
+  })
+  expect(api.changes[0]).not.toHaveProperty('verification_token')
+  expect(api.changes[0]).not.toHaveProperty('encrypt_key')
+  await expect(page.getByLabel('App Secret', { exact: true })).toHaveValue('')
+  await page.getByRole('button', { name: '生成绑定码' }).click()
+  await expect(page.getByText('绑定 0123456789AB', { exact: true })).toBeVisible()
+  const command = page.getByText('绑定 0123456789AB', { exact: true })
+  await command.hover()
+  // Two polling cycles must not clear the code while the user copies it.
+  await page.waitForResponse((response) => response.url().endsWith('/api/status'))
+  await page.waitForResponse((response) => response.url().endsWith('/api/status'))
+  await expect(command).toBeVisible()
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (value: string) => sessionStorage.setItem('copied-pairing', value),
+      },
+    })
+  })
+  await page.getByRole('button', { name: '复制绑定命令' }).click()
+  expect(await page.evaluate(() => sessionStorage.getItem('copied-pairing'))).toBe(
+    '绑定 0123456789AB',
+  )
+  await expect(page.getByRole('button', { name: '已复制绑定命令' })).toBeVisible()
+})
+
+test('edit Feishu quick tasks and keep draft across polling', async ({ page }) => {
+  const api = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByLabel('快捷任务 1 名称').fill('检查修改')
+  await page.getByLabel('快捷任务 1 内容').fill('检查 Git 修改，汇报问题。')
+  await page.getByRole('button', { name: '添加快捷任务' }).click()
+  await page.getByLabel('快捷任务 2 名称').fill('构建项目')
+  await page.getByLabel('快捷任务 2 内容').fill('构建当前项目并汇报结果。')
+  await page.waitForResponse((response) => response.url().endsWith('/api/settings'))
+  await expect(page.getByLabel('快捷任务 1 名称')).toHaveValue('检查修改')
+  await page.getByRole('button', { name: '保存飞书配置' }).click()
+  expect(api.changes[0]).toMatchObject({
+    quick_tasks: [
+      { label: '检查修改', instruction: '检查 Git 修改，汇报问题。' },
+      { label: '构建项目', instruction: '构建当前项目并汇报结果。' },
+    ],
+  })
+})

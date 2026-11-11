@@ -1,0 +1,886 @@
+"""Private terminal cards. Callback work is local; capture and HTTP run in the outbox worker."""
+
+import logging
+import re
+import secrets
+import time
+
+from pydantic import ValidationError
+
+from .command_catalog import CATEGORIES, input_kind, resets_context, shortcut_catalog
+from .feishu_chat import AGENTS, Conversation
+from .models import TaskRequest
+from .service import raw_window
+from .storage import Conflict, NotFound
+
+log = logging.getLogger(__name__)
+PAGE_SIZE = 4
+STATES = {
+    "ready": "空闲",
+    "running": "执行中",
+    "busy": "执行中",
+    "approval": "等待确认",
+    "unknown": "待识别",
+    "error": "异常",
+}
+TASK_STATES = {
+    "COMMAND_SENT": "命令已发送",
+    "COMPLETED": "已完成",
+    "WAITING_APPROVAL": "等待人工确认",
+    "FAILED": "失败",
+    "TIMEOUT": "超时",
+    "NEEDS_MANUAL_CHECK": "需要检查终端",
+    "CANCELLED": "已停止跟踪",
+}
+
+
+def plain(text):
+    return {"tag": "plain_text", "content": str(text)}
+
+
+def text_block(text):
+    return {"tag": "div", "text": plain(text)}
+
+
+def card(title, elements, color="blue"):
+    return {
+        "schema": "2.0",
+        "config": {"update_multi": True, "enable_forward": False, "width_mode": "default"},
+        "header": {"title": plain(title), "template": color},
+        "body": {"direction": "vertical", "elements": elements},
+    }
+
+
+def button(label, token, action, **values):
+    return {
+        "tag": "button",
+        "text": plain(label),
+        "type": "default",
+        "width": "fill",
+        "behaviors": [{"type": "callback", "value": {"action": action, "token": token, **values}}],
+    }
+
+
+def row(*elements):
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "columns": [
+            {"tag": "column", "width": "weighted", "weight": 1, "elements": [element]}
+            for element in elements
+        ],
+    }
+
+
+def actions(*controls):
+    return [row(*controls[i : i + 2]) for i in range(0, len(controls), 2)]
+
+
+def form_button(label, token, operation="submit", suffix="", **values):
+    return {
+        "tag": "button",
+        "name": f"{operation}_{token}{suffix}",
+        "text": plain(label),
+        "form_action_type": "submit",
+        "type": "default",
+        "width": "fill",
+        **values,
+    }
+
+
+def select(name, label, options, initial=None):
+    result = {
+        "tag": "select_static",
+        "name": name,
+        "placeholder": plain(label),
+        "width": "fill",
+        "options": [{"text": plain(label), "value": value} for value, label in options],
+    }
+    if initial is not None:
+        result["initial_option"] = initial
+    return result
+
+
+def response(message, content=None, *, error=False):
+    result = {"toast": {"type": "error" if error else "success", "content": message}}
+    if content is not None:
+        result["card"] = {"type": "raw", "data": content}
+    return result
+
+
+class FeishuCards:
+    def __init__(self, chat, send, *, clock=time.time):
+        self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
+
+    def _context(self, settings, user_id, chat_id, **values):
+        token = secrets.token_hex(16)
+        context = {"app_id": settings.app_id, "user_id": user_id, "chat_id": chat_id, **values}
+        self.store.save_feishu_card(token, context, self.clock() + 600, self.clock())
+        return token
+
+    def _bound(self, settings, user_id, chat_id):
+        return self.store.feishu_bound(settings.app_id, user_id, chat_id)
+
+    def _listing(self, settings, user_id, chat_id, page=0):
+        rows = self.store.list_terminals()
+        session = self.chat.conversations.setdefault(
+            (settings.app_id, user_id, chat_id), Conversation()
+        )
+        session.targets = tuple(item["terminal_id"] for item in rows)
+        session.listed_at = self.chat.clock()
+        session.terminal_id = session.agent = ""
+        page = max(0, min(page, max(0, (len(rows) - 1) // PAGE_SIZE)))
+        shown = rows[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+        token = self._context(
+            settings,
+            user_id,
+            chat_id,
+            kind="list",
+            targets={r["terminal_id"]: r["agent"] for r in shown},
+        )
+        elements = []
+        for index, item in enumerate(shown, page * PAGE_SIZE + 1):
+            label = (
+                "已预留"
+                if item.get("current_task_id")
+                else STATES.get(item["screen_state"], "待识别")
+            )
+            elements.append(
+                row(
+                    text_block(
+                        f"{index}. {(item['title'] or item['terminal_id'])[:100]}\n"
+                        f"{AGENTS.get(item['agent'], '未识别')} · {label}"
+                    ),
+                    button("选择此终端", token, "select", terminal_id=item["terminal_id"]),
+                )
+            )
+        if not shown:
+            elements.append(text_block("当前没有可见终端，请在电脑上打开 Windows Terminal。"))
+        controls = [
+            button("刷新终端", token, "list", page=page),
+            button("最近任务", token, "tasks"),
+        ]
+        if page:
+            controls.append(button("上一页", token, "list", page=page - 1))
+        if (page + 1) * PAGE_SIZE < len(rows):
+            controls.append(button("下一页", token, "list", page=page + 1))
+        elements.extend(actions(*controls))
+        return card(f"终端控制台 · {page + 1} 页", elements)
+
+    def _recent(self, settings, user_id, chat_id):
+        tasks = self.store.recent_feishu_tasks(settings.app_id, user_id, chat_id)
+        elements = []
+        for task in tasks:
+            token = self._context(
+                settings,
+                user_id,
+                chat_id,
+                kind="result",
+                task_id=task["task_id"],
+                terminal_id=task["terminal_id"],
+                agent=task["agent"],
+            )
+            elements.append(
+                row(
+                    text_block(
+                        f"{task['task_id'][:12]} · "
+                        f"{TASK_STATES.get(task['status'], task['status'])}"
+                    ),
+                    button("查看任务", token, "status"),
+                )
+            )
+        if not tasks:
+            elements.append(text_block("此私聊还没有通过卡片提交的任务。"))
+        token = self._context(settings, user_id, chat_id, kind="list", targets={})
+        elements.append(row(button("刷新任务", token, "tasks"), button("选择终端", token, "list")))
+        return card("最近任务", elements)
+
+    def open(self, settings, user_id, chat_id, message_id):
+        if not self._bound(settings, user_id, chat_id):
+            return {"ignored": True}
+        self.send(settings, message_id, {"card": self._listing(settings, user_id, chat_id)})
+        return {"handled": True}
+
+    def _target(self, terminal_id, agent):
+        target = next(
+            (r for r in self.store.list_terminals() if r["terminal_id"] == terminal_id), None
+        )
+        if not target or not target["visible"] or target["agent"] != agent:
+            raise Conflict("终端已关闭或身份已变化，请重新选择终端。")
+        return target
+
+    def _release_allowed(self, settings, user_id, chat_id, task_id, terminal_id):
+        if not task_id:
+            return False
+        task = self.store.get_task(task_id)
+        route = self.store.feishu_task_route(task_id)
+        return task["terminal_id"] == terminal_id and (
+            (not route and not task["feishu_managed"])
+            or (
+                route is not None
+                and (route["app_id"], route["user_id"], route["chat_id"])
+                == (settings.app_id, user_id, chat_id)
+            )
+        )
+
+    def _release_control(self, settings, user_id, chat_id, task_id, terminal_id, token):
+        if self._release_allowed(settings, user_id, chat_id, task_id, terminal_id):
+            if self.store.get_task(task_id)["reserved"]:
+                control = button("强制释放占用", token, "force_release")
+                control["type"] = "danger"
+                return [row(control)]
+        return []
+
+    def _workspace(
+        self,
+        settings,
+        user_id,
+        chat_id,
+        target,
+        *,
+        default="",
+        task_id="",
+        category="native",
+        submission_token="",
+    ):
+        quick_tasks = [task.model_dump() for task in settings.quick_tasks]
+        catalog = shortcut_catalog(target["agent"], quick_tasks)
+        shortcuts = catalog[category]
+        token = self._context(
+            settings,
+            user_id,
+            chat_id,
+            kind="workspace",
+            terminal_id=target["terminal_id"],
+            agent=target["agent"],
+            task_id=task_id,
+            quick_tasks=quick_tasks,
+            release_task_id=target.get("current_task_id"),
+            shortcut_catalog=catalog,
+            shortcut_category=category,
+            draft=default,
+            submission_token=submission_token or secrets.token_hex(16),
+        )
+        blocked = self.chat.submit_block_reason(target, target["agent"])
+        available = not blocked
+        elements = [
+            text_block(
+                f"当前终端：{target['title'] or target['terminal_id']}\n"
+                f"{AGENTS.get(target['agent'], '未识别')} · "
+                f"{'可发送任务' if available else '暂不可发送：' + blocked}"
+            )
+        ]
+        if task_id:
+            task = self.store.get_task(task_id)
+            elements.append(
+                text_block(
+                    f"最近任务：{task_id}\n状态：{TASK_STATES.get(task['status'], task['status'])}"
+                )
+            )
+        controls = [
+            text_block("快捷分类：选择后点击「应用分类」，保留已编辑的任务内容。"),
+            row(
+                select("shortcut_category", "快捷分类", CATEGORIES.items(), category),
+                form_button("应用分类", token, "category"),
+            ),
+        ]
+        quick = [
+            form_button(item["label"], token, "shortcut", f"_{index}")
+            for index, item in enumerate(shortcuts)
+            if not item.get("more") and not item.get("reset")
+        ]
+        controls.extend(actions(*quick))
+        more = [
+            (str(index), item["label"]) for index, item in enumerate(shortcuts) if item.get("more")
+        ]
+        if more:
+            # Commands use their literal value; task templates use their pinned list index.
+            more = [
+                (shortcuts[int(index)]["instruction"] if category == "native" else index, label)
+                for index, label in more
+            ]
+            controls.append(
+                row(
+                    select(
+                        "more_command", "更多命令" if category == "native" else "更多任务", more
+                    ),
+                    form_button("填入所选命令", token, "more"),
+                )
+            )
+        for index, item in enumerate(shortcuts):
+            if item.get("reset"):
+                controls.append(
+                    row(form_button(item["label"], token, "shortcut", f"_{index}", type="danger"))
+                )
+        # Keep the existing form: every shortcut receives the current draft in form_value.
+        controls.extend(
+            [
+                {
+                    "tag": "input",
+                    "name": "instruction",
+                    "input_type": "multiline_text",
+                    "required": False,
+                    "max_length": 1000,
+                    "default_value": default,
+                    "label": plain("任务内容"),
+                    "placeholder": plain("点击快捷项预填，也可直接填写任务或原生命令"),
+                    "rows": 4,
+                },
+                form_button(
+                    "发送命令" if input_kind(target["agent"], default) == "command" else "发送任务",
+                    token,
+                    type="primary_filled",
+                    disabled=not available,
+                ),
+            ]
+        )
+        elements.append({"tag": "form", "name": "task_form", "elements": controls})
+        elements.extend(
+            actions(
+                button("查看状态", token, "status"),
+                button("查看截图", token, "screenshot"),
+                button("切换终端", token, "list"),
+            )
+        )
+        elements.extend(
+            self._release_control(
+                settings,
+                user_id,
+                chat_id,
+                target.get("current_task_id"),
+                target["terminal_id"],
+                token,
+            )
+        )
+        return card("终端操作", elements)
+
+    def _submit_task(
+        self,
+        settings,
+        user_id,
+        chat_id,
+        context,
+        token,
+        event_id,
+        instruction,
+        *,
+        reset_confirmed=False,
+    ):
+        submission = context.get("submission_token", token)
+        with self.store.lock:
+            existing = self.store.feishu_task(event_id, "card:" + submission)
+            if existing:
+                return response(
+                    "此卡片的任务已提交，请勿重复发送。",
+                    self.result_card(settings, user_id, chat_id, existing),
+                )
+            target = self._target(context["terminal_id"], context["agent"])
+            if blocked := self.chat.submit_block_reason(target, context["agent"]):
+                raise Conflict(blocked)
+            if not isinstance(instruction, str) or len(instruction) > 1000:
+                raise ValueError("invalid task content")
+            request = TaskRequest(
+                agent=context["agent"], terminal_id=context["terminal_id"], instruction=instruction
+            )
+            if resets_context(instruction) and not reset_confirmed:
+                confirmation = self._context(
+                    settings,
+                    user_id,
+                    chat_id,
+                    kind="clear_confirmation",
+                    terminal_id=context["terminal_id"],
+                    agent=context["agent"],
+                    instruction=instruction,
+                    submission_token=submission,
+                )
+                confirm = button(
+                    f"确认发送 {instruction.split()[0]}", confirmation, "confirm_clear"
+                )
+                confirm["type"] = "danger"
+                return response(
+                    "请确认新建会话",
+                    card(
+                        "确认清空当前会话",
+                        [
+                            text_block(
+                                f"终端：{target['title'] or target['terminal_id']}\n"
+                                f"命令：{instruction.strip()}"
+                            ),
+                            text_block(
+                                "此命令会重置当前对话上下文并开始新会话。确认后才会发送到所选终端。"
+                            ),
+                            row(confirm, button("返回终端列表", confirmation, "list")),
+                        ],
+                        "orange",
+                    ),
+                )
+            task, _ = self.store.create_task(
+                request,
+                event_id=event_id,
+                message_id="card:" + submission,
+                feishu_origin={k: context[k] for k in ("app_id", "user_id", "chat_id")},
+            )
+        session = self.chat.conversations.setdefault(
+            (settings.app_id, user_id, chat_id), Conversation()
+        )
+        session.last_task_id = task["task_id"]
+        return response(
+            "命令已提交" if task["input_kind"] == "command" else "任务已提交",
+            self.result_card(settings, user_id, chat_id, task["task_id"]),
+        )
+
+    def handle_action(self, settings, header, event):
+        try:
+            user_id = event["operator"]["open_id"]
+            chat_id = event["context"]["open_chat_id"]
+            if not isinstance(user_id, str) or not isinstance(chat_id, str):
+                raise ValueError("invalid actor")
+            action = event["action"]
+            if event.get("host") != "im_message" or action.get("tag") != "button":
+                return response("请点击卡片按钮。", error=True)
+            value = action.get("value") or {}
+            if not isinstance(value, dict):
+                raise ValueError("invalid action")
+            form_action = re.fullmatch(
+                r"(submit|category|more|shortcut)_([0-9a-f]{32})(?:_(\d+))?",
+                action.get("name", ""),
+            )
+            operation = form_action[1] if form_action else value.get("action")
+            token = form_action[2] if form_action else value.get("token")
+            if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+                raise ValueError("invalid token")
+            context = self.store.feishu_card(token, self.clock())
+            if (
+                not context
+                or (context["app_id"], context["user_id"], context["chat_id"])
+                != (settings.app_id, user_id, chat_id)
+                or not self._bound(settings, user_id, chat_id)
+            ):
+                return response("卡片已过期或此私聊未获授权，请发送「终端」重新打开。", error=True)
+            if operation == "list":
+                page = value.get("page", 0)
+                if not isinstance(page, int) or isinstance(page, bool):
+                    raise ValueError("invalid page")
+                return response("终端列表已刷新", self._listing(settings, user_id, chat_id, page))
+            if operation == "tasks":
+                return response("任务列表已刷新", self._recent(settings, user_id, chat_id))
+            if operation in {"force_release", "confirm_force_release"}:
+                expected = {"workspace", "result"} if operation == "force_release" else {"release"}
+                if context.get("kind") not in expected or not self._release_allowed(
+                    settings,
+                    user_id,
+                    chat_id,
+                    context.get("release_task_id"),
+                    context["terminal_id"],
+                ):
+                    raise Conflict("此卡片无权释放该任务，请刷新终端状态。")
+                task = self.store.get_task(context["release_task_id"])
+                if not task["reserved"]:
+                    raise Conflict("此任务的占用已解除，请刷新终端状态。")
+                if operation == "confirm_force_release":
+                    self.send(
+                        settings,
+                        event["context"]["open_message_id"],
+                        {"force_release": token},
+                    )
+                    return response("已请求强制释放，处理后将发送最新状态。")
+                terminal = self.store.get_terminal(context["terminal_id"])
+                confirmation = self._context(
+                    settings,
+                    user_id,
+                    chat_id,
+                    kind="release",
+                    terminal_id=context["terminal_id"],
+                    agent=context["agent"],
+                    release_task_id=task["task_id"],
+                )
+                confirm = button("确认强制释放", confirmation, "confirm_force_release")
+                confirm["type"] = "danger"
+                return response(
+                    "请确认要释放的占用任务",
+                    card(
+                        "确认强制释放",
+                        [
+                            text_block(
+                                f"终端：{terminal['title'] or task['terminal_id']}\n"
+                                f"任务：{task['task_id']}\n"
+                                f"状态：{TASK_STATES.get(task['status'], task['status'])}"
+                            ),
+                            text_block(
+                                "将停止此任务的跟踪并解除窗口占用。不会中断终端中的执行，"
+                                "也不会重发任务。终端仍忙时无法发送新任务。"
+                            ),
+                            row(confirm, button("返回终端列表", confirmation, "list")),
+                        ],
+                        "orange",
+                    ),
+                )
+            if operation == "select":
+                terminal_id = value.get("terminal_id")
+                agent = context.get("targets", {}).get(terminal_id)
+                if agent is None:
+                    raise ValueError("target outside card")
+                target = self._target(terminal_id, agent)
+                key = (settings.app_id, user_id, chat_id)
+                session = self.chat.conversations.setdefault(key, Conversation())
+                session.terminal_id, session.agent = terminal_id, agent
+                return response("已选择终端", self._workspace(settings, user_id, chat_id, target))
+            if operation == "confirm_clear":
+                if context.get("kind") != "clear_confirmation":
+                    raise ValueError("wrong confirmation context")
+                return self._submit_task(
+                    settings,
+                    user_id,
+                    chat_id,
+                    context,
+                    token,
+                    header["event_id"],
+                    context["instruction"],
+                    reset_confirmed=True,
+                )
+            if context.get("kind") not in {"workspace", "result"}:
+                raise ValueError("wrong card kind")
+            if operation == "submit":
+                if context["kind"] != "workspace":
+                    raise ValueError("wrong submit context")
+                return self._submit_task(
+                    settings,
+                    user_id,
+                    chat_id,
+                    context,
+                    token,
+                    header["event_id"],
+                    action.get("form_value", {}).get("instruction"),
+                )
+            if operation in {"category", "more", "shortcut"}:
+                if context["kind"] != "workspace":
+                    raise ValueError("wrong shortcut context")
+                fields = action.get("form_value") or {}
+                default = fields.get("instruction", context.get("draft", ""))
+                if not isinstance(default, str) or len(default) > 1000:
+                    raise ValueError("invalid draft")
+                category = context["shortcut_category"]
+                if operation == "category":
+                    category = fields.get("shortcut_category")
+                    if not isinstance(category, str) or category not in CATEGORIES:
+                        raise ValueError("invalid category")
+                else:
+                    shortcuts = context["shortcut_catalog"][category]
+                    if operation == "shortcut":
+                        if not form_action or form_action[3] is None:
+                            raise ValueError("invalid shortcut")
+                        index = int(form_action[3])
+                        if not 0 <= index < len(shortcuts) or shortcuts[index].get("more"):
+                            raise ValueError("shortcut outside card")
+                        default = shortcuts[index]["instruction"]
+                    else:
+                        option = fields.get("more_command")
+                        allowed = {
+                            (item["instruction"] if category == "native" else str(index)): item
+                            for index, item in enumerate(shortcuts)
+                            if item.get("more")
+                        }
+                        if not isinstance(option, str) or option not in allowed:
+                            raise ValueError("option outside card")
+                        default = allowed[option]["instruction"]
+                target = self._target(context["terminal_id"], context["agent"])
+                return response(
+                    "分类已切换，草稿已保留" if operation == "category" else "已预填，请确认后发送",
+                    self._workspace(
+                        settings,
+                        user_id,
+                        chat_id,
+                        target,
+                        default=default,
+                        category=category,
+                        task_id=context.get("task_id", ""),
+                        submission_token=context.get("submission_token", token),
+                    ),
+                )
+            if operation == "screenshot":
+                self.send(
+                    settings,
+                    event["context"]["open_message_id"],
+                    {"screenshot": context, "request_id": header["event_id"]},
+                )
+                return response("已请求截图，稍后发送到此私聊。")
+            if operation == "status" and context.get("task_id"):
+                return response(
+                    "状态已刷新", self.result_card(settings, user_id, chat_id, context["task_id"])
+                )
+            target = self._target(context["terminal_id"], context["agent"])
+            if operation in {"preset", "new_task", "status"}:
+                default = context.get("draft", "") if operation == "status" else ""
+                if operation == "preset":
+                    index = value.get("index")
+                    tasks = context.get("quick_tasks", [])
+                    if (
+                        not isinstance(index, int)
+                        or isinstance(index, bool)
+                        or not 0 <= index < len(tasks)
+                    ):
+                        raise ValueError("invalid preset")
+                    default = tasks[index]["instruction"]
+                return response(
+                    "请填写并确认任务" if default else "状态已刷新",
+                    self._workspace(
+                        settings,
+                        user_id,
+                        chat_id,
+                        target,
+                        default=default,
+                        task_id=context.get("task_id", ""),
+                        category=context.get("shortcut_category", "native"),
+                        submission_token=(
+                            ""
+                            if operation == "new_task"
+                            else context.get("submission_token", token)
+                        ),
+                    ),
+                )
+            raise ValueError("unknown action")
+        except Conflict as exc:
+            return response(str(exc), error=True)
+        except (KeyError, TypeError, ValueError, NotFound, ValidationError):
+            return response(
+                "卡片操作无效，请刷新卡片；任务正文不能为空或超过 1000 字。", error=True
+            )
+
+    def handle_menu(self, settings, header, event):
+        if event.get("event_key") not in {"terminal_console", "terminal_tasks"}:
+            return {"ignored": True}
+        try:
+            user_id = event["operator"]["operator_id"]["open_id"]
+            chat_id = self.store.feishu_private_chat(settings.app_id, user_id)
+            if not chat_id:
+                return {"ignored": True}
+            content = (
+                self._recent(settings, user_id, chat_id)
+                if event["event_key"] == "terminal_tasks"
+                else self._listing(settings, user_id, chat_id)
+            )
+            self.send(
+                settings,
+                "",
+                {
+                    "chat_id": chat_id,
+                    "card": content,
+                    "uuid": header["event_id"],
+                },
+            )
+            return {"handled": True}
+        except (KeyError, TypeError):
+            return {"ignored": True}
+
+    def result_card(self, settings, user_id, chat_id, task_id, image_key="", *, task_snapshot=None):
+        route = self.store.feishu_task_route(task_id)
+        if not route or (route["app_id"], route["user_id"], route["chat_id"]) != (
+            settings.app_id,
+            user_id,
+            chat_id,
+        ):
+            raise NotFound("task is outside this conversation")
+        task = task_snapshot if task_snapshot is not None else self.store.get_task(task_id)
+        image_key = image_key or route["image_key"]
+        terminal = self.store.get_terminal(task["terminal_id"])
+        token = self._context(
+            settings,
+            user_id,
+            chat_id,
+            kind="result",
+            terminal_id=task["terminal_id"],
+            agent=task["agent"],
+            task_id=task_id,
+            release_task_id=task_id,
+        )
+        elements = [
+            text_block(
+                f"目标：{terminal['title'] or task['terminal_id']} · "
+                f"{AGENTS.get(task['agent'], task['agent'])}"
+            ),
+            text_block(
+                f"任务：{task_id}\n"
+                f"状态：{TASK_STATES.get(task['status'], task['status'])}\n"
+                "耗时："
+                f"{task['duration_seconds'] if task['duration_seconds'] is not None else '-'} 秒"
+            ),
+        ]
+        if image_key:
+            elements.append(
+                {
+                    "tag": "img",
+                    "img_key": image_key,
+                    "alt": plain("终端执行结果截图"),
+                    "preview": True,
+                    "scale_type": "fit_horizontal",
+                }
+            )
+        elif task["status"] == "COMPLETED":
+            elements.append(text_block("任务已完成，点击「查看截图」获取保存的结果画面。"))
+        if task["input_kind"] == "command":
+            elements.append(
+                text_block(
+                    "原生命令只确认输入是否已发送，不代表命令执行成功。"
+                    "请点「查看截图」核对终端反馈；打开的菜单需在终端完成选择。"
+                )
+            )
+        elements.extend(
+            actions(
+                button("查看状态", token, "status"),
+                button("查看截图", token, "screenshot"),
+                button("新任务", token, "new_task"),
+                button("切换终端", token, "list"),
+            )
+        )
+        elements.extend(
+            self._release_control(settings, user_id, chat_id, task_id, task["terminal_id"], token)
+        )
+        return card(
+            "命令状态"
+            if task["input_kind"] == "command"
+            else "任务结果"
+            if task["status"] == "COMPLETED"
+            else "任务状态",
+            elements,
+            "green" if task["status"] == "COMPLETED" else "blue",
+        )
+
+    def deliver_force_release(self, settings, payload, notifier, manager):
+        # SDK callbacks only enqueue: wait for any in-flight input in this worker.
+        with manager.lock, self.store.lock:
+            context = self.store.feishu_card(payload["force_release"], self.clock())
+            if (
+                not context
+                or context.get("kind") != "release"
+                or context["app_id"] != settings.app_id
+                or not self._bound(settings, context["user_id"], context["chat_id"])
+                or not self._release_allowed(
+                    settings,
+                    context["user_id"],
+                    context["chat_id"],
+                    context.get("release_task_id"),
+                    context["terminal_id"],
+                )
+            ):
+                return
+            manager.force_release(
+                context["release_task_id"],
+                context["terminal_id"],
+                "Feishu user confirmed force release; tracking stopped; terminal not interrupted",
+            )
+            target = next(
+                (
+                    t
+                    for t in self.store.list_terminals()
+                    if t["terminal_id"] == context["terminal_id"]
+                ),
+                None,
+            )
+            content = (
+                self._workspace(settings, context["user_id"], context["chat_id"], target)
+                if target
+                else self._listing(settings, context["user_id"], context["chat_id"])
+            )
+            content["body"]["elements"].insert(
+                0,
+                text_block(
+                    f"任务 {context['release_task_id'][:12]} 的占用已解除。"
+                    "终端执行未中断；能否发送以最新识别状态为准。"
+                ),
+            )
+        notifier.send_card(context["chat_id"], content, uuid="release:" + payload["force_release"])
+
+    def deliver_screenshot(self, settings, payload, notifier, backend):
+        context = payload["screenshot"]
+        if context["app_id"] != settings.app_id or not self._bound(
+            settings, context["user_id"], context["chat_id"]
+        ):
+            return
+        try:
+            task_id = context.get("task_id")
+            saved_result = False
+            command_response = False
+            if task_id:
+                route = self.store.feishu_task_route(task_id)
+                if not route or any(
+                    route[k] != context[k] for k in ("app_id", "user_id", "chat_id")
+                ):
+                    return
+                task = self.store.get_task(task_id)
+                saved_result = task["status"] == "COMPLETED"
+                command_response = (
+                    task["status"] == "COMMAND_SENT" and task["input_kind"] == "command"
+                )
+            if saved_result:
+                screenshot = self.store.task_screenshot(task_id)
+            else:
+                if command_response:
+                    # Native input invalidates recognition; screenshot still validates the
+                    # exact stored window lifetime in the backend, including after /clear.
+                    target = self.store.get_terminal(context["terminal_id"])
+                    if not target["present"] or not target["visible"]:
+                        raise Conflict("目标窗口已关闭或不可见。")
+                else:
+                    target = self._target(context["terminal_id"], context["agent"])
+                screenshot = backend.screenshot(raw_window(target))
+            key = notifier.upload_image(screenshot)
+            content = card(
+                "终端截图",
+                [
+                    text_block("已保存的任务结果" if saved_result else "当前终端画面"),
+                    {
+                        "tag": "img",
+                        "img_key": key,
+                        "alt": plain("终端截图"),
+                        "preview": True,
+                        "scale_type": "fit_horizontal",
+                    },
+                ],
+            )
+            notifier.send_card(
+                context["chat_id"], content, uuid="screenshot:" + payload["request_id"]
+            )
+        except Exception:
+            notifier.send_text(
+                context["chat_id"],
+                "截图暂不可用，请检查目标窗口或应用的图片上传权限。",
+                uuid="screenshot-error:" + payload["request_id"],
+            )
+            raise
+
+    def flush_results(self, settings, notifier):
+        if not settings.app_id or not settings.app_secret:
+            return
+        for route in self.store.pending_feishu_results(settings.app_id, self.clock()):
+            try:
+                key = route["image_key"]
+                task = self.store.get_task(route["task_id"])
+                if task["status"] not in TASK_STATES:
+                    continue
+                if (
+                    task["status"] == "COMPLETED"
+                    and task["screenshot_status"] == "captured"
+                    and not key
+                ):
+                    key = notifier.upload_image(self.store.task_screenshot(task["task_id"]))
+                    self.store.feishu_result_image(task["task_id"], key)
+                content = self.result_card(
+                    settings,
+                    route["user_id"],
+                    route["chat_id"],
+                    route["task_id"],
+                    key,
+                    task_snapshot=task,
+                )
+                notifier.send_card(
+                    route["chat_id"], content, uuid=f"result:{route['task_id']}:{task['status']}"
+                )
+                self.store.feishu_result_attempt(route["task_id"], status=task["status"])
+                return True
+            except Exception:
+                self.store.feishu_result_attempt(
+                    route["task_id"],
+                    next_attempt=self.clock() + min(300, 2 ** min(route["attempts"] + 1, 8)),
+                )
+                log.warning("Feishu result delivery queued for retry")
+                return False

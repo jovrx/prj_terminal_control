@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from .command_catalog import input_kind
 from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
 
 
@@ -56,6 +57,19 @@ class Store:
                 event_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
                 task_id TEXT NOT NULL REFERENCES tasks, received_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS feishu_bindings (
+                app_id TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+                PRIMARY KEY(app_id, user_id, chat_id)
+            );
+            CREATE TABLE IF NOT EXISTS feishu_card_contexts (
+                token TEXT PRIMARY KEY, payload TEXT NOT NULL, expires REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS feishu_task_routes (
+                task_id TEXT PRIMARY KEY REFERENCES tasks,
+                app_id TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+                last_status TEXT NOT NULL DEFAULT '', image_key TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS audit (
                 id INTEGER PRIMARY KEY, at TEXT, task_id TEXT, terminal_id TEXT,
                 action TEXT, detail TEXT
@@ -64,6 +78,15 @@ class Store:
                 id INTEGER PRIMARY KEY, task_id TEXT REFERENCES tasks, payload TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
                 delivered_at TEXT, last_error TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS runtime_settings (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS task_screenshots (
+                task_id TEXT PRIMARY KEY REFERENCES tasks, png BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS feishu_settings (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), encrypted BLOB NOT NULL
             );
         """)
         if "window_token" not in {
@@ -75,6 +98,22 @@ class Store:
 
         if "result_summary" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
             self.db.execute("ALTER TABLE tasks ADD COLUMN result_summary TEXT NOT NULL DEFAULT ''")
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}
+        for name, definition in (
+            ("input_kind", "TEXT NOT NULL DEFAULT 'task'"),
+            ("feishu_managed", "INTEGER NOT NULL DEFAULT 0"),
+            ("screenshot_status", "TEXT NOT NULL DEFAULT 'not_captured'"),
+            ("screenshot_at", "TEXT"),
+            ("screenshot_error", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+        # Routing subscriptions can be revoked; provenance must survive their deletion.
+        self.db.execute(
+            "UPDATE tasks SET feishu_managed=1 WHERE feishu_managed=0 AND "
+            "(task_id IN (SELECT task_id FROM feishu_task_routes) "
+            "OR task_id IN (SELECT task_id FROM events))"
+        )
 
     @contextmanager
     def transaction(self):
@@ -177,7 +216,9 @@ class Store:
                 ),
             )
 
-    def create_task(self, request: TaskRequest, *, event_id=None, message_id=None):
+    def create_task(
+        self, request: TaskRequest, *, event_id=None, message_id=None, feishu_origin=None
+    ):
         with self.transaction():
             if event_id is not None:
                 if not message_id:
@@ -196,7 +237,8 @@ class Store:
             try:
                 self.db.execute(
                     "INSERT INTO tasks(task_id,terminal_id,agent,instruction,status,"
-                    "created_at,updated_at,timeout_seconds) VALUES(?,?,?,?,?,?,?,?)",
+                    "created_at,updated_at,timeout_seconds,feishu_managed,input_kind) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
                         task_id,
                         request.terminal_id,
@@ -206,6 +248,8 @@ class Store:
                         timestamp,
                         timestamp,
                         request.timeout_seconds,
+                        int(feishu_origin is not None or event_id is not None),
+                        input_kind(request.agent, request.instruction),
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -213,6 +257,17 @@ class Store:
             if event_id is not None:
                 self.db.execute(
                     "INSERT INTO events VALUES(?,?,?,?)", (event_id, message_id, task_id, timestamp)
+                )
+            if feishu_origin is not None:
+                self.db.execute(
+                    "INSERT INTO feishu_task_routes(task_id,app_id,user_id,chat_id) "
+                    "VALUES(?,?,?,?)",
+                    (
+                        task_id,
+                        feishu_origin["app_id"],
+                        feishu_origin["user_id"],
+                        feishu_origin["chat_id"],
+                    ),
                 )
             self._record(task_id, Status.RECEIVED, "task accepted", timestamp)
             return self.get_task(task_id), True
@@ -222,6 +277,105 @@ class Store:
         if not rows:
             raise NotFound("task not found")
         return rows[0]
+
+    def feishu_task(self, event_id, message_id):
+        rows = self._rows(
+            "SELECT task_id FROM events WHERE event_id=? OR message_id=?", (event_id, message_id)
+        )
+        return rows[0]["task_id"] if rows else None
+
+    def bind_feishu(self, app_id, user_id, chat_id):
+        with self.transaction():
+            self.db.execute(
+                "INSERT OR IGNORE INTO feishu_bindings VALUES(?,?,?)", (app_id, user_id, chat_id)
+            )
+
+    def feishu_bound(self, app_id, user_id, chat_id):
+        return bool(
+            self._rows(
+                "SELECT 1 FROM feishu_bindings WHERE app_id=? AND user_id=? AND chat_id=?",
+                (app_id, user_id, chat_id),
+            )
+        )
+
+    def feishu_binding_count(self, app_id):
+        return self._rows("SELECT COUNT(*) AS n FROM feishu_bindings WHERE app_id=?", (app_id,))[0][
+            "n"
+        ]
+
+    def feishu_private_chat(self, app_id, user_id):
+        rows = self._rows(
+            "SELECT chat_id FROM feishu_bindings WHERE app_id=? AND user_id=? LIMIT 2",
+            (app_id, user_id),
+        )
+        return rows[0]["chat_id"] if len(rows) == 1 else None
+
+    def save_feishu_card(self, token, payload, expires, now):
+        with self.transaction():
+            self.db.execute("DELETE FROM feishu_card_contexts WHERE expires<=?", (now,))
+            self.db.execute(
+                "INSERT INTO feishu_card_contexts VALUES(?,?,?)",
+                (token, json.dumps(payload), expires),
+            )
+
+    def feishu_card(self, token, now):
+        rows = self._rows(
+            "SELECT payload FROM feishu_card_contexts WHERE token=? AND expires>?", (token, now)
+        )
+        return json.loads(rows[0]["payload"]) if rows else None
+
+    def feishu_task_route(self, task_id):
+        rows = self._rows("SELECT * FROM feishu_task_routes WHERE task_id=?", (task_id,))
+        return rows[0] if rows else None
+
+    def recent_feishu_tasks(self, app_id, user_id, chat_id):
+        return self._rows(
+            "SELECT t.* FROM feishu_task_routes r JOIN tasks t USING(task_id) "
+            "WHERE r.app_id=? AND r.user_id=? AND r.chat_id=? ORDER BY t.created_at DESC LIMIT 4",
+            (app_id, user_id, chat_id),
+        )
+
+    def pending_feishu_results(self, app_id, now, limit=1):
+        return self._rows(
+            "SELECT r.*,t.status FROM feishu_task_routes r JOIN tasks t USING(task_id) "
+            "JOIN feishu_bindings b ON b.app_id=r.app_id AND b.user_id=r.user_id "
+            "AND b.chat_id=r.chat_id WHERE r.app_id=? AND r.next_attempt<=? "
+            "AND r.last_status!=t.status AND t.status IN "
+            "('COMPLETED','COMMAND_SENT','FAILED','TIMEOUT','NEEDS_MANUAL_CHECK',"
+            "'CANCELLED','WAITING_APPROVAL') "
+            "ORDER BY t.updated_at LIMIT ?",
+            (app_id, now, limit),
+        )
+
+    def feishu_result_image(self, task_id, image_key):
+        with self.lock:
+            self.db.execute(
+                "UPDATE feishu_task_routes SET image_key=? WHERE task_id=?", (image_key, task_id)
+            )
+
+    def feishu_result_attempt(self, task_id, *, status=None, next_attempt=0):
+        with self.lock:
+            if status is not None:
+                self.db.execute(
+                    "UPDATE feishu_task_routes SET last_status=?,attempts=0,next_attempt=0 "
+                    "WHERE task_id=?",
+                    (status, task_id),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE feishu_task_routes SET attempts=attempts+1,next_attempt=? "
+                    "WHERE task_id=?",
+                    (next_attempt, task_id),
+                )
+
+    def revoke_feishu_bindings(self, app_id):
+        with self.transaction():
+            self.db.execute("DELETE FROM feishu_bindings WHERE app_id=?", (app_id,))
+            self.db.execute(
+                "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",
+                (app_id,),
+            )
+            self.db.execute("DELETE FROM feishu_task_routes WHERE app_id=?", (app_id,))
 
     def list_tasks(self, *, status=None, terminal_id=None, limit=100):
         conditions, parameters = [], []
@@ -269,7 +423,16 @@ class Store:
             (task_id, json.dumps(payload, ensure_ascii=False)),
         )
 
-    def transition(self, task_id, status: Status, reason: str, *, result_summary=None):
+    def transition(
+        self,
+        task_id,
+        status: Status,
+        reason: str,
+        *,
+        result_summary=None,
+        screenshot=None,
+        screenshot_error="",
+    ):
         with self.transaction():
             task = self.get_task(task_id)
             old = Status(task["status"])
@@ -305,7 +468,7 @@ class Store:
                     duration,
                     reason,
                     reason if status in exceptional else "",
-                    0 if status == Status.COMPLETED else task["reserved"],
+                    0 if status in {Status.COMPLETED, Status.COMMAND_SENT} else task["reserved"],
                     task_id,
                 ),
             )
@@ -319,8 +482,38 @@ class Store:
                     "UPDATE tasks SET result_summary=? WHERE task_id=?",
                     (result_summary[:2000], task_id),
                 )
+            if screenshot is not None or screenshot_error:
+                if status != Status.COMPLETED:
+                    raise ValueError("result screenshot requires a completed task")
+                if screenshot is not None:
+                    if (
+                        not screenshot.startswith(b"\x89PNG\r\n\x1a\n")
+                        or len(screenshot) > 20_000_000
+                    ):
+                        raise ValueError("invalid result screenshot")
+                    self.db.execute(
+                        "INSERT INTO task_screenshots(task_id,png) VALUES(?,?)",
+                        (task_id, screenshot),
+                    )
+                self.db.execute(
+                    "UPDATE tasks SET screenshot_status=?,screenshot_at=?,screenshot_error=? "
+                    "WHERE task_id=?",
+                    (
+                        "captured" if screenshot is not None else "failed",
+                        timestamp if screenshot is not None else None,
+                        screenshot_error,
+                        task_id,
+                    ),
+                )
             self._record(task_id, status, reason, timestamp)
             return self.get_task(task_id)
+
+    def task_screenshot(self, task_id):
+        self.get_task(task_id)
+        rows = self._rows("SELECT png FROM task_screenshots WHERE task_id=?", (task_id,))
+        if not rows:
+            raise NotFound("task screenshot not available")
+        return rows[0]["png"]
 
     def mark_sent(self, task_id):
         with self.transaction():
@@ -353,6 +546,37 @@ class Store:
             )
             self.audit(task_id, task["terminal_id"], "reservation_released", reason)
         return self.get_task(task_id)
+
+    def force_release(self, task_id, terminal_id, reason):
+        """Atomically stop tracking and release only the confirmed reservation."""
+        with self.transaction():
+            task = self.get_task(task_id)
+            if task["terminal_id"] != terminal_id:
+                raise Conflict("confirmed task does not belong to this terminal")
+            if not task["reserved"]:
+                return task
+            timestamp = now_iso()
+            if Status(task["status"]) not in STOPPED:
+                duration = None
+                if task["sent_at"]:
+                    duration = max(
+                        0,
+                        (
+                            datetime.fromisoformat(timestamp)
+                            - datetime.fromisoformat(task["sent_at"])
+                        ).total_seconds(),
+                    )
+                self.db.execute(
+                    "UPDATE tasks SET status=?,updated_at=?,completed_at=?,duration_seconds=?,"
+                    "summary=?,error=? WHERE task_id=?",
+                    (Status.CANCELLED, timestamp, timestamp, duration, reason, reason, task_id),
+                )
+                self._record(task_id, Status.CANCELLED, reason, timestamp)
+            self.db.execute(
+                "UPDATE tasks SET reserved=0,updated_at=? WHERE task_id=?", (timestamp, task_id)
+            )
+            self.audit(task_id, terminal_id, "reservation_force_released", reason)
+            return self.get_task(task_id)
 
     def history(self, task_id):
         self.get_task(task_id)
@@ -400,3 +624,31 @@ class Store:
             "SELECT COUNT(*) AS pending, SUM(attempts>0) AS retrying "
             "FROM outbox WHERE delivered_at IS NULL"
         )[0]
+
+    def get_runtime_settings(self):
+        rows = self._rows("SELECT payload FROM runtime_settings WHERE singleton=1")
+        return json.loads(rows[0]["payload"]) if rows else {}
+
+    def get_feishu_settings(self):
+        rows = self._rows("SELECT encrypted FROM feishu_settings WHERE singleton=1")
+        return rows[0]["encrypted"] if rows else None
+
+    def save_feishu_settings(self, encrypted):
+        with self.transaction():
+            self.db.execute(
+                "INSERT INTO feishu_settings(singleton,encrypted) VALUES(1,?) "
+                "ON CONFLICT(singleton) DO UPDATE SET encrypted=excluded.encrypted",
+                (encrypted,),
+            )
+            self.audit(
+                None, None, "feishu_settings_updated", "local encrypted Feishu settings saved"
+            )
+
+    def save_runtime_settings(self, values):
+        with self.transaction():
+            self.db.execute(
+                "INSERT INTO runtime_settings(singleton,payload) VALUES(1,?) "
+                "ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload",
+                (json.dumps(values, ensure_ascii=False),),
+            )
+            self.audit(None, None, "settings_updated", "non-secret runtime settings saved")

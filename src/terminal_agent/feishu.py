@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from urllib.parse import quote
 
 import httpx
 from cryptography.hazmat.primitives import padding
@@ -45,8 +46,9 @@ def parse_command(text: str) -> TaskRequest:
 
 
 class FeishuIngress:
-    def __init__(self, settings: FeishuSettings, store, *, clock=time.time):
+    def __init__(self, settings: FeishuSettings, store, *, clock=time.time, chat=None):
         self.settings, self.store, self.clock = settings, store, clock
+        self.chat = chat
 
     def _verify(self, body, headers):
         settings = self.settings
@@ -89,6 +91,8 @@ class FeishuIngress:
             raise EventError("invalid event encoding", 400) from exc
 
     def handle(self, body: bytes, headers):
+        if self.settings.event_transport != "webhook":
+            raise EventError("HTTP event reception is disabled", 503)
         if len(body) > 262144:
             raise EventError("event body too large", 413)
         self._verify(body, headers)
@@ -110,8 +114,39 @@ class FeishuIngress:
             if not isinstance(challenge, str) or not challenge or len(challenge) > 1024:
                 raise EventError("invalid challenge", 400)
             return {"challenge": challenge}
+        return self._accept_message(payload, header)
+
+    def handle_websocket(self, payload):
+        """Called only for frames from the SDK's authenticated Feishu connection."""
+        if (
+            self.settings.event_transport != "websocket"
+            or not self.settings.app_id
+            or not self.settings.app_secret
+        ):
+            raise EventError("Feishu long connection is not configured", 503)
+        if not isinstance(payload, dict) or not isinstance(payload.get("header"), dict):
+            raise EventError("invalid event header", 400)
+        return self._accept_message(payload, payload["header"], self.chat)
+
+    def _accept_message(self, payload, header, chat=None):
         if self.settings.app_id and header.get("app_id") != self.settings.app_id:
             raise EventError("event belongs to another app")
+        cards = getattr(chat, "cards", None)
+        if cards and payload.get("schema") == "2.0":
+            kind = header.get("event_type")
+            if kind in {"card.action.trigger", "application.bot.menu_v6"}:
+                if not isinstance(payload.get("event"), dict) or not isinstance(
+                    header.get("event_id"), str
+                ):
+                    raise EventError("invalid card or menu event", 400)
+                if kind == "card.action.trigger":
+                    return {
+                        "handled": True,
+                        "callback_response": cards.handle_action(
+                            self.settings, header, payload["event"]
+                        ),
+                    }
+                return cards.handle_menu(self.settings, header, payload["event"])
         if payload.get("schema") != "2.0" or header.get("event_type") != "im.message.receive_v1":
             return {"ignored": True}
         try:
@@ -120,19 +155,33 @@ class FeishuIngress:
             if sender.get("sender_type") != "user" or message.get("message_type") != "text":
                 return {"ignored": True}
             user_id, chat_id = sender["sender_id"]["open_id"], message["chat_id"]
-            if not self.settings.allowed_users or user_id not in self.settings.allowed_users:
-                raise EventError("sender is not allowed")
-            if self.settings.allowed_chats and chat_id not in self.settings.allowed_chats:
-                raise EventError("chat is not allowed")
+            if chat is None:
+                if user_id not in self.settings.allowed_users:
+                    raise EventError("sender is not allowed")
+                if self.settings.allowed_chats and chat_id not in self.settings.allowed_chats:
+                    raise EventError("chat is not allowed")
             event_id, message_id = header["event_id"], message["message_id"]
             if not all(
-                isinstance(value, str) and 0 < len(value) <= 200 for value in (event_id, message_id)
+                isinstance(value, str) and 0 < len(value) <= 200
+                for value in (event_id, message_id, user_id, chat_id)
             ):
                 raise EventError("invalid event identifiers", 400)
             content = json.loads(message["content"])
             text = content["text"]
             if not isinstance(text, str):
                 raise ValueError("text required")
+            if chat is not None:
+                handled = chat.handle(
+                    self.settings,
+                    user_id,
+                    chat_id,
+                    message.get("chat_type"),
+                    event_id,
+                    message_id,
+                    text,
+                )
+                if handled is not None:
+                    return handled
             request = parse_command(text)
         except EventError:
             raise
@@ -203,15 +252,7 @@ class Notifier:
                 )
             self._check(self.client.post(settings.webhook_url, json=body))
             return
-        if not self.token or self.clock() >= self.token_expiry:
-            data = self._check(
-                self.client.post(
-                    f"{API_ROOT}/auth/v3/tenant_access_token/internal",
-                    json={"app_id": settings.app_id, "app_secret": settings.app_secret},
-                )
-            )
-            self.token = data["tenant_access_token"]
-            self.token_expiry = self.clock() + max(1, data["expire"] - 60)
+        self._ensure_token()
         response = self.client.post(
             f"{API_ROOT}/im/v1/messages",
             params={"receive_id_type": settings.receive_id_type},
@@ -223,17 +264,87 @@ class Notifier:
                 "uuid": hashlib.sha256(f"{row['task_id']}:{row['id']}".encode()).hexdigest()[:32],
             },
         )
+        self._check_token_response(response)
+
+    def _ensure_token(self):
+        settings = self.settings
+        if not self.token or self.clock() >= self.token_expiry:
+            data = self._check(
+                self.client.post(
+                    f"{API_ROOT}/auth/v3/tenant_access_token/internal",
+                    json={"app_id": settings.app_id, "app_secret": settings.app_secret},
+                )
+            )
+            self.token = data["tenant_access_token"]
+            self.token_expiry = self.clock() + max(1, data["expire"] - 60)
+
+    def reply(self, message_id, text):
+        self._ensure_token()
+        mid = quote(message_id, safe="")
+        is_card = isinstance(text, dict) and "card" in text
+        kind = "interactive" if is_card else "text"
+        content = text["card"] if is_card else {"text": text}
+        response = self.client.post(
+            f"{API_ROOT}/im/v1/messages/{mid}/reply",
+            headers={"Authorization": f"Bearer {self.token}"},
+            json={
+                "msg_type": kind,
+                "content": json.dumps(content, ensure_ascii=False),
+                "uuid": hashlib.sha256(f"reply:{message_id}:{kind}".encode()).hexdigest()[:32],
+            },
+        )
+        self._check_token_response(response)
+
+    def upload_image(self, png):
+        if not png or len(png) > 10_000_000:
+            raise ValueError("invalid screenshot size")
+        self._ensure_token()
+        response = self.client.post(
+            f"{API_ROOT}/im/v1/images",
+            headers={"Authorization": f"Bearer {self.token}"},
+            data={"image_type": "message"},
+            files={"image": ("terminal.png", png, "image/png")},
+        )
+        self._check_token_response(response)
+        return response.json()["data"]["image_key"]
+
+    def _send(self, chat_id, kind, content, uuid):
+        self._ensure_token()
+        response = self.client.post(
+            f"{API_ROOT}/im/v1/messages",
+            params={"receive_id_type": "chat_id"},
+            headers={"Authorization": f"Bearer {self.token}"},
+            json={
+                "receive_id": chat_id,
+                "msg_type": kind,
+                "content": json.dumps(content, ensure_ascii=False),
+                "uuid": hashlib.sha256(uuid.encode()).hexdigest()[:32],
+            },
+        )
+        self._check_token_response(response)
+
+    def send_card(self, chat_id, content, *, uuid):
+        self._send(chat_id, "interactive", content, uuid)
+
+    def send_text(self, chat_id, text, *, uuid):
+        self._send(chat_id, "text", {"text": text}, uuid)
+
+    def _check_token_response(self, response):
         try:
             self._check(response)
         except Exception:
-            if response.status_code == 401 or response.json().get("code") in {99991663, 99991668}:
+            try:
+                code = response.json().get("code")
+            except (ValueError, AttributeError):
+                code = None
+            if response.status_code == 401 or code in {99991663, 99991668}:
                 self.token, self.token_expiry = "", 0
             raise
 
-    def flush(self):
+    def flush(self, limit=20):
         if not self.configured:
             return  # Keep durable notifications for later configuration.
-        for row in self.store.pending_notifications(self.clock()):
+        for row in self.store.pending_notifications(self.clock(), limit=limit):
             try:
                 self._deliver(row)
             except Exception as exc:

@@ -5,8 +5,9 @@ from dataclasses import dataclass
 
 from .config import Settings
 from .detector import Detector
-from .models import Agent, RawWindow, ScreenState, Status
+from .models import Agent, Observation, RawWindow, ScreenState, Status
 from .storage import Store
+from .windows import InputError
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ class Manager:
         self.runtimes = {}
         self.last_error = ""
         self.last_tick_at = None
+        self.passive_cursor = 0
 
     def refresh(self):
         with self.lock:
@@ -63,31 +65,47 @@ class Manager:
                     )
                 return  # Enumeration failure must not mark every window as closed.
             self.last_error = ""
+            tasks = {task["terminal_id"]: task for task in self.store.active_tasks()}
+            present = {terminal["terminal_id"] for terminal in terminals}
+            for terminal_id, task in tasks.items():
+                if terminal_id not in present:
+                    self._advance_safely(task, {})
+            priority = [t for t in terminals if t["terminal_id"] in tasks]
+            passive = sorted(
+                (t for t in terminals if t["terminal_id"] not in tasks),
+                key=lambda terminal: terminal["terminal_id"],
+            )
+            if tasks and passive:
+                index = self.passive_cursor % len(passive)
+                self.passive_cursor = index + 1
+                passive = [passive[index]]
             observations = {}
-            for terminal in terminals:
+            for terminal in priority + passive:
                 try:
                     observation = self.detector.detect(self.backend.capture(raw_window(terminal)))
                     self.store.observation(terminal["terminal_id"], observation)
                     observations[terminal["terminal_id"]] = observation
                 except Exception:
                     log.warning("Window sampling failed: %s", terminal["terminal_id"])
-            for task in self.store.active_tasks():
-                task_id = task["task_id"]
-                runtime = self.runtimes.setdefault(task_id, Runtime(self.clock(), self.clock()))
-                try:
-                    self._advance(task, runtime, observations)
-                except Exception as exc:
-                    log.error("Task %s stopped: %s", task_id, type(exc).__name__)
-                    self.store.transition(
-                        task_id,
-                        Status.NEEDS_MANUAL_CHECK,
-                        "operation uncertain; inspect terminal; input will not be retried",
-                    )
+                if task := tasks.get(terminal["terminal_id"]):
+                    self._advance_safely(task, observations)
             active = {task["task_id"] for task in self.store.active_tasks()}
             self.runtimes = {key: value for key, value in self.runtimes.items() if key in active}
             from .models import now_iso
 
             self.last_tick_at = now_iso()
+
+    def _advance_safely(self, task, observations):
+        task_id = task["task_id"]
+        runtime = self.runtimes.setdefault(task_id, Runtime(self.clock(), self.clock()))
+        try:
+            self._advance(task, runtime, observations)
+        except Exception as exc:
+            log.error("Task %s stopped: %s", task_id, type(exc).__name__)
+            reason = "operation uncertain; inspect terminal; input will not be retried"
+            if isinstance(exc, InputError):
+                reason += f"; {exc}"
+            self.store.transition(task_id, Status.NEEDS_MANUAL_CHECK, reason)
 
     def _advance(self, task, runtime, observations):
         task_id, status = task["task_id"], Status(task["status"])
@@ -173,7 +191,21 @@ class Manager:
             runtime.reset()
             change(Status.RUNNING, "agent execution observed")
             return
-        if ready and desired and runtime.saw_running and observation.text != runtime.baseline:
+        completed_marker = (
+            ready
+            and desired
+            and runtime.sent is not None
+            and task["agent"] == Agent.CODEX
+            and self.detector.has_new_completion(
+                runtime.baseline, observation.text, task["instruction"]
+            )
+        )
+        if (
+            ready
+            and desired
+            and (runtime.saw_running or completed_marker)
+            and observation.text != runtime.baseline
+        ):
             if self.detector.has_new_error(runtime.baseline, observation.text):
                 change(
                     Status.FAILED,
@@ -182,13 +214,25 @@ class Manager:
                 return
             runtime.unknown_since = None
             if runtime.stable(observation.text) >= self.settings.stable_samples:
+                screenshot, screenshot_error = None, ""
+                try:
+                    screenshot = self.backend.screenshot(raw_window(terminal))
+                except Exception as exc:
+                    screenshot_error = f"window screenshot unavailable ({type(exc).__name__})"
+                    log.warning("Task %s screenshot failed (%s)", task_id, type(exc).__name__)
                 self.store.transition(
                     task_id,
                     Status.COMPLETED,
-                    "execution observed; changed output and stable agent prompt confirmed",
+                    (
+                        "new Codex Worked for marker and stable agent prompt confirmed"
+                        if completed_marker
+                        else "execution observed; changed output and stable agent prompt confirmed"
+                    ),
                     result_summary=self.detector.result_excerpt(
                         runtime.baseline, observation.text, task["instruction"]
                     ),
+                    screenshot=screenshot,
+                    screenshot_error=screenshot_error,
                 )
             return
         runtime.reset()
@@ -221,6 +265,21 @@ class Manager:
         runtime.sent = self.clock()
         runtime.unknown_since = self.clock()
         runtime.reset()
+        if task["input_kind"] == "command":
+            self.store.observation(
+                task["terminal_id"],
+                Observation(
+                    Agent.UNKNOWN,
+                    ScreenState.UNKNOWN,
+                    0,
+                    "native command sent; awaiting fresh terminal sample",
+                ),
+            )
+            self.store.transition(
+                task_id,
+                Status.COMMAND_SENT,
+                "native command input sent; terminal response is not an execution success check",
+            )
 
     def cancel(self, task_id):
         with self.lock:
@@ -231,3 +290,9 @@ class Manager:
     def release(self, task_id, reason):
         with self.lock:
             return self.store.release(task_id, reason)
+
+    def force_release(self, task_id, terminal_id, reason):
+        with self.lock:
+            task = self.store.force_release(task_id, terminal_id, reason)
+            self.runtimes.pop(task_id, None)
+            return task

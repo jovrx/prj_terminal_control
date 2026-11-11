@@ -13,6 +13,8 @@ dependencies = [
   "psutil>=7,<8", "cryptography>=44",
   "pywin32>=308; sys_platform == 'win32'",
   "pywinauto>=0.6.9,<0.7; sys_platform == 'win32'",
+  "Pillow>=11,<13",
+  "lark-oapi==1.7.5",
 ]
 
 [project.optional-dependencies]
@@ -23,6 +25,9 @@ terminal-agent = "terminal_agent.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+terminal_agent = ["web/*", "web/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

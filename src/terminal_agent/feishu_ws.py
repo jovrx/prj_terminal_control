@@ -1,0 +1,192 @@
+"""Supervise the Feishu SDK child and dispatch only events from the current session."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import psutil
+
+from .feishu import EventError
+from .storage import Conflict, NotFound
+
+
+class FeishuWebsocket:
+    def __init__(self, ingress, lock):
+        self.ingress = ingress
+        self.lock = lock
+        self.process = None
+        self.reader = None
+        self.session = None
+        self.state = "disabled"
+        self.last_event = ""
+        self.started = 0.0
+        self.retry_at = 0.0
+        self.failures = 0
+
+    def status(self):
+        with self.lock:
+            settings = self.ingress.settings
+            active = self.session is settings
+            if settings.event_transport != "websocket":
+                state = "disabled"
+            elif not settings.app_id or not settings.app_secret:
+                state = "missing_credentials"
+            else:
+                state = self.state if active else "connecting"
+            return {"state": state, "last_event": self.last_event if active else ""}
+
+    def _dispatch(self, process, settings, item):
+        with self.lock:
+            if self.process is not process or self.ingress.settings is not settings:
+                return False
+            state = item.get("state")
+            if state in ("connecting", "connected", "disconnected", "auth_error"):
+                if state == "connecting" and self.state == "initializing":
+                    self.started = time.monotonic()
+                self.state = state
+                if state == "connected":
+                    self.failures = 0
+                return True
+            if "event" not in item:
+                return True
+            result = "ok"
+            payload = item["event"]
+            event_header = payload.get("header") if isinstance(payload, dict) else None
+            callback = (
+                isinstance(event_header, dict)
+                and event_header.get("event_type") == "card.action.trigger"
+            )
+            callback_response = None
+            try:
+                accepted = self.ingress.handle_websocket(item["event"])
+                callback_response = accepted.get("callback_response")
+                if accepted.get("pairing_rejected"):
+                    self.last_event = "pairing_rejected"
+                elif accepted.get("pairing_required"):
+                    self.last_event = "pairing_required"
+                elif accepted.get("handled"):
+                    self.last_event = "handled"
+                elif not accepted.get("ignored"):
+                    self.last_event = "duplicate" if accepted["duplicate"] else "accepted"
+            except EventError as exc:
+                self.last_event = "unauthorized" if exc.status_code == 403 else "invalid"
+            except (Conflict, NotFound):
+                self.last_event = "target_unavailable"
+            except Exception:
+                self.last_event = "storage_error"
+                result = "retry"
+            if (callback or callback_response is not None) and result == "ok":
+                callback_response = callback_response or {
+                    "toast": {
+                        "type": "error",
+                        "content": "卡片操作未获授权或已失效，请重新打开终端控制台。",
+                    }
+                }
+                result = json.dumps({"ok": True, "response": callback_response})
+        # The SDK waits for this result before acknowledging the event.
+        process.stdin.write(result + "\n")
+        process.stdin.flush()
+        return True
+
+    def _read(self, process, settings):
+        try:
+            for line in iter(lambda: process.stdout.readline(2_000_000), ""):
+                item = json.loads(line)
+                if not isinstance(item, dict) or not self._dispatch(process, settings, item):
+                    break
+        except (OSError, ValueError):
+            pass
+
+    def _stop(self):
+        with self.lock:
+            process, self.process = self.process, None
+        if process is None:
+            return
+        if process.poll() is None:
+            # Windows virtual environments may launch the interpreter through a shim.
+            try:
+                for child in reversed(psutil.Process(process.pid).children(recursive=True)):
+                    try:
+                        child.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+            except psutil.NoSuchProcess:
+                pass
+            process.kill()
+        process.wait(timeout=5)
+        # Closing the pipes also wakes a child waiting for an event acknowledgement.
+        process.stdin.close()
+        self.reader.join(timeout=1)
+        process.stdout.close()
+
+    def tick(self):
+        with self.lock:
+            settings = self.ingress.settings
+            enabled = (
+                settings.event_transport == "websocket" and settings.app_id and settings.app_secret
+            )
+            changed = settings is not self.session
+            state = self.state
+        now = time.monotonic()
+        if changed or not enabled:
+            self._stop()
+            with self.lock:
+                self.session = settings
+                self.state, self.last_event = "connecting", ""
+                self.retry_at, self.failures = 0, 0
+        if not enabled:
+            return
+        if self.process is not None:
+            if (
+                self.process.poll() is None
+                and self.reader.is_alive()
+                and (
+                    state == "connected"
+                    or now - self.started < (120 if state == "initializing" else 30)
+                )
+            ):
+                return
+            self._stop()
+            self._schedule_retry(now)
+        if now < self.retry_at:
+            return
+        process = None
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "terminal_agent.feishu_ws_worker", str(os.getpid())],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            process.stdin.write(
+                json.dumps({"app_id": settings.app_id, "app_secret": settings.app_secret}) + "\n"
+            )
+            process.stdin.flush()
+            reader = threading.Thread(target=self._read, args=(process, settings), daemon=True)
+            with self.lock:
+                self.process, self.reader = process, reader
+                # Importing the SDK eagerly loads thousands of API classes on Windows.
+                # Give that phase its own deadline before timing the network connection.
+                self.state, self.started = "initializing", now
+            reader.start()
+        except OSError:
+            if process is not None:
+                process.kill()
+                process.communicate(timeout=5)
+            self._schedule_retry(now)
+
+    def _schedule_retry(self, now):
+        with self.lock:
+            if self.state != "auth_error":
+                self.state = "disconnected"
+            self.failures += 1
+            self.retry_at = now + min(60, 2 ** min(self.failures, 6))
+
+    def close(self):
+        self._stop()

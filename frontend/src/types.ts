@@ -1,0 +1,130 @@
+export type Agent = 'codex' | 'claude' | 'shell' | 'unknown'
+export type TaskStatus =
+  | 'RECEIVED'
+  | 'QUEUED'
+  | 'LOCATING'
+  | 'STARTING_AGENT'
+  | 'READY'
+  | 'SENDING'
+  | 'RUNNING'
+  | 'WAITING_APPROVAL'
+  | 'COMPLETED'
+  | 'COMMAND_SENT'
+  | 'FAILED'
+  | 'TIMEOUT'
+  | 'NEEDS_MANUAL_CHECK'
+  | 'CANCELLED'
+export interface Terminal {
+  terminal_id: string
+  hwnd: number
+  pid: number
+  title: string
+  process_name: string
+  visible: number
+  present: number
+  agent: Agent
+  screen_state: string
+  confidence: number
+  reason: string
+  updated_at: string
+  last_seen: string
+  current_task_id: string | null
+}
+export interface Task {
+  task_id: string
+  terminal_id: string
+  agent: 'codex' | 'claude'
+  instruction: string
+  status: TaskStatus
+  reserved: number
+  created_at: string
+  updated_at: string
+  sent_at: string | null
+  started_at: string | null
+  completed_at: string | null
+  duration_seconds: number | null
+  time_basis: string | null
+  timeout_seconds: number | null
+  summary: string
+  result_summary: string
+  screenshot_status: 'not_captured' | 'captured' | 'failed'
+  screenshot_at: string | null
+  screenshot_error: string
+  error: string
+}
+export interface History {
+  id: number
+  task_id: string
+  status: TaskStatus
+  at: string
+  reason: string
+}
+export interface Audit {
+  id: number
+  at: string
+  action: string
+  detail: string
+}
+export interface RuntimeStatus {
+  feishu_connection?: {
+    state: string
+    last_event: string
+    paired_count?: number
+    reply_failed?: boolean
+  }
+  last_tick_at: string | null
+  last_error: string
+  notifications_configured: boolean
+  notifications: { pending: number; retrying: number | null }
+}
+export interface EditableSettings {
+  poll_seconds: number
+  stable_samples: number
+  uia_timeout_seconds: number
+  timeout_seconds: number
+  startup_seconds: number
+  unknown_seconds: number
+  codex_command: string
+  claude_command: string
+  detector_rules: Record<string, string>
+}
+export interface Preferences {
+  editable: EditableSettings
+  service: {
+    host: string
+    port: number
+    poll_seconds: number
+    stable_samples: number
+    minimum_confidence: number
+    uia_timeout_seconds: number
+  }
+  feishu: {
+    event_transport?: 'webhook' | 'websocket'
+    app_id: string
+    event_callback_url: string
+    allowed_users: string[]
+    allowed_chats: string[]
+    app_secret_configured: boolean
+    verification_token_configured: boolean
+    encrypt_key_configured: boolean
+    webhook_configured: boolean
+    webhook_secret_configured: boolean
+    receive_id: string
+    receive_id_type: string
+    allowed_user_count: number
+    allowed_chat_count: number
+    events_configured: boolean
+    quick_tasks?: { label: string; instruction: string }[]
+  }
+}
+export interface TaskInput {
+  terminal_id: string
+  agent: 'codex' | 'claude'
+  instruction: string
+  timeout_seconds: number
+}
+export type RequestApi = <T>(
+  path: string,
+  options?: RequestInit,
+  responseType?: 'json' | 'blob',
+) => Promise<T>

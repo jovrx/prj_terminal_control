@@ -1,0 +1,119 @@
+"""Isolate the SDK's event loop and keep credentials and events off the command line."""
+
+import base64
+import json
+import logging
+import os
+import sys
+import threading
+import time
+
+MAX_EVENT = 262144
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=True, separators=(",", ":")), flush=True)
+
+
+class PipeDispatcher:
+    # SDK 1.7.5 calls this before sending its acknowledgement to Feishu.
+    def _do_without_validation(self, payload):
+        if len(payload) > MAX_EVENT:
+            return
+        try:
+            event = json.loads(payload)
+        except (ValueError, UnicodeError):
+            return
+        emit({"event": event})
+        acknowledgement = sys.stdin.readline(2_000_000).strip()
+        if acknowledgement == "ok":
+            return
+        try:
+            result = json.loads(acknowledgement)
+            if isinstance(result, dict) and result.get("ok") is True:
+                return result.get("response")
+        except ValueError:
+            pass
+        if acknowledgement != "ok":
+            raise RuntimeError("event could not be persisted")
+
+
+async def handle_card_frame(sdk, client, frame):
+    """SDK 1.7.5 skips CARD frames; apply its EVENT acknowledgement protocol here."""
+
+    def get(key):
+        return sdk._get_by_key(frame.headers, key)
+
+    payload = frame.payload
+    if int(get(sdk.HEADER_SUM)) > 1:
+        payload = client._combine(
+            get(sdk.HEADER_MESSAGE_ID), int(get(sdk.HEADER_SUM)), get(sdk.HEADER_SEQ), payload
+        )
+        if payload is None:
+            return
+    started = time.monotonic()
+    reply = sdk.Response(code=200)
+    try:
+        result = client._event_handler._do_without_validation(payload)
+        if result is not None:
+            reply.data = base64.b64encode(sdk.JSON.marshal(result).encode("utf-8"))
+    except Exception:
+        reply = sdk.Response(code=500)
+    duration = frame.headers.add()
+    duration.key, duration.value = sdk.HEADER_BIZ_RT, str(int((time.monotonic() - started) * 1000))
+    frame.payload = sdk.JSON.marshal(reply).encode("utf-8")
+    await client._write_message(frame.SerializeToString())
+
+
+def watch_parent(pid):
+    import win32api
+    import win32event
+
+    try:
+        handle = win32api.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+        win32event.WaitForSingleObject(handle, win32event.INFINITE)
+    finally:
+        os._exit(0)
+
+
+def main():
+    if sys.platform == "win32":
+        threading.Thread(target=watch_parent, args=(int(sys.argv[1]),), daemon=True).start()
+    try:
+        from lark_oapi.ws import client as sdk
+
+        # SDK logs can include signed connection URLs and message bodies.
+        logging.getLogger("Lark").disabled = True
+
+        class Client(sdk.Client):
+            async def _handle_data_frame(self, frame):
+                if sdk._get_by_key(frame.headers, sdk.HEADER_TYPE) == sdk.MessageType.CARD.value:
+                    await handle_card_frame(sdk, self, frame)
+                else:
+                    await super()._handle_data_frame(frame)
+
+            async def _connect(self):
+                await super()._connect()
+                emit({"state": "connected"})
+
+            async def _receive_message_loop(self):
+                try:
+                    await super()._receive_message_loop()
+                finally:
+                    sdk.loop.stop()
+
+        credentials = json.loads(sys.stdin.readline(32768))
+        emit({"state": "connecting"})
+        Client(
+            credentials["app_id"],
+            credentials["app_secret"],
+            event_handler=PipeDispatcher(),
+            auto_reconnect=False,
+        ).start()
+    except Exception as exc:
+        reason = "auth_error" if type(exc).__name__ == "ClientException" else "disconnected"
+        emit({"state": reason})
+
+
+if __name__ == "__main__":
+    main()

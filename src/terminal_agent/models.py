@@ -26,6 +26,7 @@ class Status(StrEnum):
     RUNNING = "RUNNING"
     WAITING_APPROVAL = "WAITING_APPROVAL"
     COMPLETED = "COMPLETED"
+    COMMAND_SENT = "COMMAND_SENT"
     FAILED = "FAILED"
     TIMEOUT = "TIMEOUT"
     NEEDS_MANUAL_CHECK = "NEEDS_MANUAL_CHECK"
@@ -33,6 +34,7 @@ class Status(StrEnum):
 
 
 STOPPED = {
+    Status.COMMAND_SENT,
     Status.COMPLETED,
     Status.FAILED,
     Status.TIMEOUT,
@@ -45,7 +47,12 @@ TRANSITIONS = {
     Status.LOCATING: {Status.STARTING_AGENT, Status.READY},
     Status.STARTING_AGENT: {Status.READY, Status.WAITING_APPROVAL},
     Status.READY: {Status.SENDING},
-    Status.SENDING: {Status.RUNNING, Status.WAITING_APPROVAL},
+    Status.SENDING: {
+        Status.RUNNING,
+        Status.WAITING_APPROVAL,
+        Status.COMPLETED,
+        Status.COMMAND_SENT,
+    },
     Status.RUNNING: {Status.COMPLETED, Status.WAITING_APPROVAL},
     Status.WAITING_APPROVAL: {Status.RUNNING, Status.COMPLETED},
 }
@@ -79,6 +86,8 @@ class Screen:
     panes: int = 1
     focused: bool = False
     blocked: bool = False
+    cursor_offset: int | None = None
+    capture_error: str = ""
 
 
 @dataclass(frozen=True)

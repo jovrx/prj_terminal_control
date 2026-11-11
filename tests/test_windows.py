@@ -21,6 +21,24 @@ def test_native_input_rejects_invalid_identity_before_touching_clipboard():
         backend.send(RawWindow(0, 0, "WindowsTerminal.exe", 0.0, ""), "text", lambda _: True)
 
 
+def test_uia_timeout_is_reported_without_exposing_terminal_text(monkeypatch):
+    import subprocess
+
+    from terminal_agent.windows import WindowsBackend
+
+    backend = WindowsBackend(uia_timeout=10)
+    backend.validate = lambda _: True
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("probe", 10, output="private terminal content")
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    screen = backend.capture(RawWindow(10, 100, "WindowsTerminal.exe", 1.0, "Codex"))
+    assert getattr(screen, "capture_error", "") == "UIA capture timed out after 10s"
+    assert not screen.readable
+    assert not screen.text
+
+
 def test_uia_tab_header_is_not_counted_as_a_terminal_pane():
     from types import SimpleNamespace
 
@@ -87,7 +105,11 @@ def test_window_property_tag_lasts_for_one_native_window_lifetime():
     assert read_window_token(hwnd) == 0
 
 
-def test_paste_dialog_aborts_enter_without_touching_native_clipboard(monkeypatch):
+@pytest.mark.parametrize("blocked_after_paste", [True, False])
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_native_input_preserves_delivery_result_when_clipboard_cleanup_fails(
+    monkeypatch, blocked_after_paste, restore_fails
+):
     import ctypes
     import sys
     from types import SimpleNamespace
@@ -95,14 +117,19 @@ def test_paste_dialog_aborts_enter_without_touching_native_clipboard(monkeypatch
     from terminal_agent.models import Screen
     from terminal_agent.windows import WindowsBackend
 
+    def restore(_):
+        if restore_fails:
+            raise RuntimeError("clipboard restore rejected")
+
     monkeypatch.setitem(
         sys.modules,
         "pythoncom",
         SimpleNamespace(
             CoInitialize=lambda: None,
             CoUninitialize=lambda: None,
+            OleInitialize=lambda: None,
             OleGetClipboard=lambda: "saved",
-            OleSetClipboard=lambda _: None,
+            OleSetClipboard=restore,
             OleFlushClipboard=lambda: None,
         ),
     )
@@ -129,25 +156,33 @@ def test_paste_dialog_aborts_enter_without_touching_native_clipboard(monkeypatch
         ctypes,
         "windll",
         SimpleNamespace(
+            ole32=SimpleNamespace(OleUninitialize=lambda: None),
             user32=SimpleNamespace(
                 GetAsyncKeyState=lambda _: 0,
                 GetClipboardSequenceNumber=lambda: 123,
-            )
+            ),
         ),
         raising=False,
     )
     backend = WindowsBackend(paste_settle=0)
     backend.validate = lambda _: True
+    backend._activate_window = lambda _: None
     backend._foreground_guard = lambda _: None
     samples = iter(
         [
             Screen(text="OpenAI Codex\n›", focused=True),
-            Screen(text="OpenAI Codex\n›", focused=False, blocked=True),
+            Screen(
+                text="OpenAI Codex\n›", focused=not blocked_after_paste, blocked=blocked_after_paste
+            ),
         ]
     )
     backend.capture = lambda _: next(samples)
     keys = []
     backend._keys = keys.append
-    with pytest.raises(InputError, match="Enter aborted"):
+    if blocked_after_paste:
+        with pytest.raises(InputError, match="Enter aborted"):
+            backend.send(RawWindow(10, 100, "WindowsTerminal.exe", 1, ""), "task", lambda _: True)
+        assert keys == [[0x11, 0x10, 0x56]]
+    else:
         backend.send(RawWindow(10, 100, "WindowsTerminal.exe", 1, ""), "task", lambda _: True)
-    assert keys == [[0x11, 0x10, 0x56]]  # No Enter/confirmation event.
+        assert keys == [[0x11, 0x10, 0x56], [0x0D]]

@@ -6,15 +6,35 @@ import sys
 from .models import Screen
 
 
-def terminal_elements(wrapper):
+def terminal_elements(wrapper, descendants=None):
     # Tab captions also implement TextPattern. Only WT TermControl is a console pane.
     return [
         element
-        for element in wrapper.descendants()
+        for element in (wrapper.descendants() if descendants is None else descendants)
         if element.element_info.class_name == "TermControl"
         and element.element_info.control_type in {"Document", "Text"}
         and element.is_visible()
     ]
+
+
+def cursor_offset(pattern, text_range):
+    """WT exposes its insertion caret as a single degenerate selection range."""
+    try:
+        selection = pattern.GetSelection()
+        if selection.Length != 1:
+            return None
+        caret = selection.GetElement(0)
+        if caret.CompareEndpoints(0, caret, 1) != 0:
+            return None
+        if caret.CompareEndpoints(0, text_range, 0) < 0:
+            return None
+        if caret.CompareEndpoints(0, text_range, 1) > 0:
+            return None
+        prefix = text_range.Clone()
+        prefix.MoveEndpointByRange(1, caret, 0)
+        return len(prefix.GetText(24000))
+    except Exception:
+        return None
 
 
 def probe(hwnd, pid, process_created, window_token):
@@ -33,17 +53,18 @@ def probe(hwnd, pid, process_created, window_token):
     ):
         return Screen(readable=False)
     wrapper = Desktop(backend="uia").window(handle=hwnd).wrapper_object()
-    tabs = wrapper.descendants(control_type="TabItem")
+    descendants = wrapper.descendants()
+    tabs = [element for element in descendants if element.element_info.control_type == "TabItem"]
     # WT terminal controls expose TextPattern; Edit controls may be search/input overlays.
     documents = []
-    elements = terminal_elements(wrapper)
+    elements = terminal_elements(wrapper, descendants)
     blocked = any(
         element.is_visible()
         and (
             element.element_info.control_type in {"Edit", "Window", "Menu"}
             or element.element_info.class_name in {"ContentDialog", "Popup", "MenuFlyout"}
         )
-        for element in wrapper.descendants()
+        for element in descendants
     )
     for element in elements:
         try:
@@ -53,7 +74,7 @@ def probe(hwnd, pid, process_created, window_token):
             end.MoveEndpointByRange(0, end, 1)  # Start -> End (TextPatternRangeEndpoint).
             end.MoveEndpointByUnit(0, 0, -24000)  # Start backwards in characters.
             text = end.GetText(24000)
-            documents.append(text)
+            documents.append((text, cursor_offset(pattern, end)))
         except Exception:
             continue
     if len(documents) != 1 or len(elements) != 1:
@@ -61,7 +82,8 @@ def probe(hwnd, pid, process_created, window_token):
             title=win32gui.GetWindowText(hwnd), readable=False, tabs=len(tabs), panes=len(elements)
         )
     return Screen(
-        text=documents[0],
+        text=documents[0][0],
+        cursor_offset=documents[0][1],
         title=win32gui.GetWindowText(hwnd),
         tabs=len(tabs),
         panes=len(documents),

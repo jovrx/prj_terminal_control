@@ -5,6 +5,8 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 
+MUTEX_NAME = "Local\\TerminalAgentManager.AutomationOwner"
+
 
 class InstanceLock:
     def __init__(self, database_path: Path):
@@ -19,7 +21,7 @@ class InstanceLock:
             kernel.CreateMutexW.restype = wintypes.HANDLE
             kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
             ctypes.set_last_error(0)
-            handle = kernel.CreateMutexW(None, False, "Local\\TerminalAgentManager.AutomationOwner")
+            handle = kernel.CreateMutexW(None, False, MUTEX_NAME)
             error = ctypes.get_last_error()
             if not handle:
                 raise OSError(error, "could not create automation instance lock")

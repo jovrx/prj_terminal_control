@@ -14,3 +14,7 @@ dist/
 config.local.toml
 data/
 logs/
+node_modules/
+frontend/test-results/
+frontend/playwright-report/
+*.tsbuildinfo

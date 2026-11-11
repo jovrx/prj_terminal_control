@@ -1,4 +1,11 @@
+# A small PNG fixture; no real desktop or terminal is captured in unit tests.
+import base64
+
 from terminal_agent.models import RawWindow, Screen
+
+TEST_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRZkAAAAASUVORK5CYII="
+)
 
 
 class FakeWindows:
@@ -8,6 +15,8 @@ class FakeWindows:
         self.screen = Screen(text=text)
         self.sent = []
         self.fail_send = False
+        self.fail_screenshot = False
+        self.screenshots = []
 
     def enumerate(self):
         return self.windows
@@ -23,6 +32,12 @@ class FakeWindows:
         if self.fail_send:
             raise RuntimeError("focus lost")
         self.sent.append(text)
+
+    def screenshot(self, window):
+        if self.fail_screenshot:
+            raise RuntimeError("window screenshot unavailable")
+        self.screenshots.append(window)
+        return TEST_PNG
 
 
 class Clock:

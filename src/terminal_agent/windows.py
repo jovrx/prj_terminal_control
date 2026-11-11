@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import logging
 import secrets
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from .models import RawWindow, Screen
 TERMINAL_NAMES = {"windowsterminal.exe", "windowsterminalpreview.exe"}
 INPUT_LOCK = threading.Lock()
 WINDOW_TOKEN_PROPERTY = "TerminalAgentManager.WindowLifetime.v1"
+log = logging.getLogger(__name__)
 
 
 def _property_api():
@@ -64,7 +66,7 @@ def input_screen_safe(screen):
 
 
 class WindowsBackend:
-    def __init__(self, uia_timeout=5, paste_settle=0.5):
+    def __init__(self, uia_timeout=10, paste_settle=0.5):
         self.uia_timeout = uia_timeout
         self.paste_settle = paste_settle
 
@@ -149,14 +151,111 @@ class WindowsBackend:
             if not self.validate(window):
                 raise InputError("window changed during UIA capture")
             return screen
+        except subprocess.TimeoutExpired:
+            return Screen(
+                title=window.title,
+                readable=False,
+                capture_error=f"UIA capture timed out after {self.uia_timeout:g}s",
+            )
         except (subprocess.SubprocessError, ValueError, TypeError):
-            return Screen(title=window.title, readable=False)
+            return Screen(title=window.title, readable=False, capture_error="UIA probe failed")
+
+    def screenshot(self, window) -> bytes:
+        if not self.validate(window):
+            raise InputError("screenshot target identity changed")
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "terminal_agent.screenshot_probe",
+                    str(window.hwnd),
+                    str(window.pid),
+                    str(window.process_created),
+                    str(window.window_token),
+                    window.process_name,
+                ],
+                capture_output=True,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=True,
+            )
+        except subprocess.SubprocessError as exc:
+            raise InputError(f"window screenshot failed ({type(exc).__name__})") from exc
+        if not self.validate(window):
+            raise InputError("screenshot target identity changed during capture")
+        if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n") or len(result.stdout) > 20_000_000:
+            raise InputError("window screenshot is invalid or oversized")
+        return result.stdout
 
     def _foreground_guard(self, window):
         import win32gui
 
         if not self.validate(window) or win32gui.GetForegroundWindow() != window.hwnd:
             raise InputError("foreground target identity could not be verified")
+
+    @staticmethod
+    def _attach_thread_input(caller, foreground, attach):
+        operation = ctypes.WinDLL("user32", use_last_error=True).AttachThreadInput
+        operation.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+        operation.restype = wintypes.BOOL
+        return bool(operation(caller, foreground, attach))
+
+    def _activate_window(self, window):
+        import win32api
+        import win32con
+        import win32gui
+        import win32process
+
+        if not self.validate(window):
+            raise InputError("target identity changed before window activation")
+        if win32gui.GetForegroundWindow() == window.hwnd:
+            return
+        if win32gui.IsIconic(window.hwnd):
+            win32gui.ShowWindow(window.hwnd, win32con.SW_RESTORE)
+        try:
+            win32gui.SetForegroundWindow(window.hwnd)
+        except Exception:
+            # PyWin32 can raise with error=0; the observed foreground is authoritative.
+            pass
+        if win32gui.GetForegroundWindow() == window.hwnd:
+            self._foreground_guard(window)
+            return
+
+        # A background worker has no foreground input queue. Link it briefly for
+        # activation only, then detach before reading UIA, clipboard or sending keys.
+        foreground = win32gui.GetForegroundWindow()
+        caller = win32api.GetCurrentThreadId()
+        foreground_thread = (
+            win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
+        )
+        linked = False
+        if foreground_thread and foreground_thread != caller:
+            linked = self._attach_thread_input(caller, foreground_thread, True)
+        if linked:
+            try:
+                if not self.validate(window):
+                    raise InputError("target identity changed during window activation")
+                try:
+                    win32gui.BringWindowToTop(window.hwnd)
+                    win32gui.SetForegroundWindow(window.hwnd)
+                except Exception:
+                    pass
+            finally:
+                if not self._attach_thread_input(caller, foreground_thread, False):
+                    raise InputError("could not detach foreground input queue; input aborted")
+
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if not self.validate(window):
+                raise InputError("target identity changed during window activation")
+            if win32gui.GetForegroundWindow() == window.hwnd:
+                return
+            time.sleep(0.02)
+        raise InputError(
+            "Windows refused foreground activation; task text was not pasted; "
+            "activate the target manually and verify both programs use the same privilege level"
+        )
 
     @staticmethod
     def _keys(keys):
@@ -212,18 +311,21 @@ class WindowsBackend:
         import pythoncom
         import win32clipboard
         import win32con
-        import win32gui
 
         with INPUT_LOCK:
-            pythoncom.CoInitialize()
             saved_clipboard, sequence = None, None
+            initialized = False
+            stage = "OLE initialization"
             try:
+                pythoncom.OleInitialize()
+                initialized = True
                 if not window.visible:
                     raise InputError("target window is not visible")
-                win32gui.ShowWindow(window.hwnd, win32con.SW_RESTORE)
-                win32gui.SetForegroundWindow(window.hwnd)
+                stage = "window activation"
+                self._activate_window(window)
                 self._foreground_guard(window)
                 # Re-read after focus: a different tab or partial user input must abort.
+                stage = "focused terminal verification"
                 focused_screen = self.capture(window)
                 if not input_screen_safe(focused_screen) or not guard(focused_screen):
                     raise InputError("target is no longer ready for this input")
@@ -233,7 +335,9 @@ class WindowsBackend:
                     for key in (0x10, 0x11, 0x12, 0x5B, 0x5C)
                 ):
                     raise InputError("user modifier keys are held down")
+                stage = "clipboard snapshot"
                 saved_clipboard = pythoncom.OleGetClipboard()
+                stage = "clipboard update"
                 win32clipboard.OpenClipboard(window.hwnd)
                 try:
                     win32clipboard.EmptyClipboard()
@@ -242,6 +346,7 @@ class WindowsBackend:
                     win32clipboard.CloseClipboard()
                 sequence = ctypes.windll.user32.GetClipboardSequenceNumber()
                 self._foreground_guard(window)
+                stage = "paste"
                 self._keys([0x11, 0x10, 0x56])  # WT Ctrl+Shift+V, one Unicode paste.
                 time.sleep(self.paste_settle)
                 self._foreground_guard(window)
@@ -249,16 +354,20 @@ class WindowsBackend:
                     raise InputError("clipboard changed while pasting; submission aborted")
                 # A multiline-paste dialog/search box can live inside the same HWND.
                 # Enter must never approve that dialog or go into a different focused control.
+                stage = "post-paste terminal verification"
                 if not input_screen_safe(self.capture(window)):
                     raise InputError("terminal input focus changed after paste; Enter aborted")
                 self._foreground_guard(window)
+                stage = "Enter submission"
                 self._keys([0x0D])
                 self._foreground_guard(window)
             except InputError:
                 raise
             except Exception as exc:
+                code = getattr(exc, "hresult", None)
+                detail = type(exc).__name__ + (f", HRESULT={code}" if code is not None else "")
                 raise InputError(
-                    f"native input failed ({type(exc).__name__}); do not retry blindly"
+                    f"native input failed at {stage} ({detail}); do not retry blindly"
                 ) from exc
             finally:
                 try:
@@ -270,5 +379,10 @@ class WindowsBackend:
                     ):
                         pythoncom.OleSetClipboard(saved_clipboard)
                         pythoncom.OleFlushClipboard()
+                except Exception as exc:
+                    # Cleanup must not mask a guard failure or a confirmed Enter.
+                    log.warning("Clipboard restore failed (%s)", type(exc).__name__)
                 finally:
-                    pythoncom.CoUninitialize()
+                    saved_clipboard = None
+                    if initialized:
+                        ctypes.windll.ole32.OleUninitialize()

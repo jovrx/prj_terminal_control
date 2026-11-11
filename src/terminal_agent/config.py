@@ -2,15 +2,36 @@ import os
 import re
 import tomllib
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .detector import DEFAULT_RULES
 
 
+class QuickTask(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    label: str = Field(min_length=1, max_length=20)
+    instruction: str = Field(min_length=1, max_length=1000)
+
+
+def default_quick_tasks():
+    return [
+        QuickTask(
+            label="检查项目", instruction="检查当前项目的代码和运行状态，汇报发现的问题及建议。"
+        ),
+        QuickTask(label="运行测试", instruction="运行当前项目适用的测试，汇报结果和失败原因。"),
+        QuickTask(
+            label="启动服务", instruction="按照当前项目文档启动开发服务，并汇报访问地址和运行状态。"
+        ),
+    ]
+
+
 class FeishuSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app_id: str = ""
+    event_transport: Literal["webhook", "websocket"] = "webhook"
+    event_callback_url: str = ""
     app_secret: str = Field(default="", repr=False)
     verification_token: str = Field(default="", repr=False)
     encrypt_key: str = Field(default="", repr=False)
@@ -20,6 +41,7 @@ class FeishuSettings(BaseModel):
     allowed_chats: list[str] = Field(default_factory=list)
     receive_id: str = ""
     receive_id_type: str = "chat_id"
+    quick_tasks: list[QuickTask] = Field(default_factory=default_quick_tasks, max_length=6)
     signature_max_age_seconds: int = Field(default=300, ge=30, le=3600)
 
     @model_validator(mode="after")
@@ -45,7 +67,7 @@ class Settings(BaseModel):
     unknown_seconds: int = Field(default=30, ge=1, le=600)
     stable_samples: int = Field(default=2, ge=2, le=10)
     minimum_confidence: float = Field(default=0.9, ge=0.9, le=1)
-    uia_timeout_seconds: float = Field(default=5, ge=1, le=30)
+    uia_timeout_seconds: float = Field(default=10, ge=1, le=30)
     paste_settle_seconds: float = Field(default=0.5, ge=0.2, le=5)
     codex_command: str = "codex"
     claude_command: str = "claude"
@@ -60,7 +82,10 @@ class Settings(BaseModel):
         for key, expression in self.detector_rules.items():
             if key not in DEFAULT_RULES:
                 raise ValueError(f"unknown detector rule: {key}")
-            re.compile(expression)
+            try:
+                re.compile(expression)
+            except re.error as exc:
+                raise ValueError(f"invalid detector regex: {key}") from exc
         if self.host not in {"127.0.0.1", "::1", "localhost"}:
             raise ValueError("MVP management service must bind to loopback")
         return self
