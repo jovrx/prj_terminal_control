@@ -111,13 +111,13 @@ async function submit() {
           ><ElOption
             v-for="terminal in available"
             :key="terminal.terminal_id"
-            :label="terminal.title || terminal.terminal_id"
+            :label="terminal.display_name || terminal.title || terminal.terminal_id"
             :value="terminal.terminal_id" /></ElSelect
       ></ElFormItem>
       <div v-if="target" class="target-preview">
         <TerminalSquare :size="18" />
         <div>
-          <strong>{{ target.title }}</strong
+          <strong>{{ target.display_name || target.title }}</strong
           ><code>{{ target.terminal_id }}</code>
         </div>
         <span>{{ agentNames[target.agent] }}</span>

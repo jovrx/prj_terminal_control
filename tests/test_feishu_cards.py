@@ -541,3 +541,142 @@ def test_running_task_screenshot_captures_exact_current_target(cards_context):
     cards.deliver_screenshot(settings, payload, notifier, backend)
     assert len(captured) == 1 and captured[0].hwnd == store.get_terminal(target)["hwnd"]
     assert "img_live" in json.dumps(sent[0][1])
+
+
+def test_history_button_queues_then_captures_current_terminal_once(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import CaptureResult
+
+    store, target, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    label = "多屏截图（最近3屏）"
+    assert any(b["text"]["content"] == label for b in buttons(selected))
+    click(cards, settings, selected, label, event_id="history-1")
+    payload = outgoing[-1][2]
+    captured, sent, uploaded = [], [], []
+    manager = SimpleNamespace(
+        history_screenshot=lambda tid, agent: (
+            captured.append((tid, agent)) or CaptureResult(b"long png", 3)
+        )
+    )
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploaded.append(png) or "img_long",
+        send_card=lambda *args, **kw: sent.append(args),
+    )
+    cards.deliver_history_screenshot(settings, payload, notifier, manager)
+    cards.deliver_history_screenshot(settings, payload, notifier, manager)
+    assert captured == [(target, "codex")]
+    assert uploaded == [b"long png"]
+    assert len(sent) == 1 and sent[0][0] == "oc_private"
+    content = json.dumps(sent[0][1], ensure_ascii=False)
+    assert "3 屏" in content and "已回到底部" in content and "当前" in content
+
+
+def test_result_history_is_current_capture_and_single_screenshot_stays_saved(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import CaptureResult
+
+    store, target, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "发送任务", form="test")
+    task_id = store.list_tasks()[0]["task_id"]
+    for state in [Status.LOCATING, Status.READY, Status.SENDING]:
+        store.transition(task_id, state, "fixture")
+    saved = b"\x89PNG\r\n\x1a\noriginal saved screenshot"
+    store.transition(task_id, Status.COMPLETED, "fixture", screenshot=saved)
+    result = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    click(cards, settings, result, "多屏截图（最近3屏）", event_id="history-result")
+    captured, uploaded = [], []
+    manager = SimpleNamespace(
+        history_screenshot=lambda tid, agent: (
+            captured.append(tid) or CaptureResult(b"current history", 2)
+        )
+    )
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploaded.append(png) or "image", send_card=lambda *a, **kw: None
+    )
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert captured == [target] and uploaded == [b"current history"]
+    assert store.task_screenshot(task_id) == saved
+    click(cards, settings, result, "查看截图", event_id="original-single")
+    cards.deliver_screenshot(
+        settings,
+        outgoing[-1][2],
+        notifier,
+        SimpleNamespace(screenshot=lambda _: pytest.fail("must use saved single screen")),
+    )
+    assert uploaded[-1] == saved
+
+
+def test_history_revocation_expiration_and_forwarding_never_capture(cards_context):
+    from types import SimpleNamespace
+
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    count = len(outgoing)
+    denied = click(cards, settings, selected, "多屏截图（最近3屏）", user="ou_other")
+    assert denied["toast"]["type"] == "error" and len(outgoing) == count
+    click(cards, settings, selected, "多屏截图（最近3屏）")
+    payload = outgoing[-1][2]
+    manager = SimpleNamespace(
+        history_screenshot=lambda *a: pytest.fail("revoked or stale request must not scroll")
+    )
+    notifier = SimpleNamespace()
+    cards.clock = lambda: payload["queued_at"] + 121
+    cards.deliver_history_screenshot(settings, payload, notifier, manager)
+    cards.clock = lambda: payload["queued_at"]
+    store.revoke_feishu_bindings(settings.app_id)
+    cards.deliver_history_screenshot(settings, payload, notifier, manager)
+
+
+def test_history_restore_failure_is_reported_and_not_uploaded(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import RestoreError
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "多屏截图（最近3屏）")
+    messages = []
+    manager = SimpleNamespace(
+        history_screenshot=lambda *a: (_ for _ in ()).throw(RestoreError("请手动回到底部"))
+    )
+    notifier = SimpleNamespace(
+        upload_image=lambda _: pytest.fail("failed capture cannot be uploaded"),
+        send_text=lambda chat, text, **kw: messages.append(text),
+    )
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert "手动回到底部" in messages[0]
+
+
+def test_history_revocation_after_capture_prevents_image_upload(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import CaptureResult
+
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "多屏截图（最近3屏）")
+
+    def capture(*args):
+        store.revoke_feishu_bindings(settings.app_id)
+        return CaptureResult(b"private history", 3)
+
+    cards.deliver_history_screenshot(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(upload_image=lambda _: pytest.fail("binding revoked")),
+        SimpleNamespace(history_screenshot=capture),
+    )

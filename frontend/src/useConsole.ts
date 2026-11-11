@@ -1,5 +1,13 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import type { Preferences, RequestApi, RuntimeStatus, Task, Terminal } from './types'
+import type {
+  Preferences,
+  Project,
+  RequestApi,
+  RuntimeStatus,
+  Task,
+  Terminal,
+  TerminalLaunch,
+} from './types'
 
 class ApiError extends Error {
   constructor(
@@ -20,6 +28,8 @@ export function useConsole() {
     token = ref('')
   const terminals = ref<Terminal[]>([]),
     tasks = ref<Task[]>([])
+  const projects = ref<Project[]>([]),
+    launches = ref<TerminalLaunch[]>([])
   const runtime = ref<RuntimeStatus | null>(null),
     preferences = ref<Preferences | null>(null)
   const refreshedAt = ref<string | null>(null)
@@ -34,10 +44,13 @@ export function useConsole() {
     controllers.clear()
     token.value = ''
     sessionStorage.removeItem(TOKEN_KEY)
+    sessionStorage.removeItem('terminal-agent-launch-requests')
     authenticated.value = false
     online.value = false
     terminals.value = []
     tasks.value = []
+    projects.value = []
+    launches.value = []
     preferences.value = null
     runtime.value = null
     refreshedAt.value = null
@@ -89,17 +102,21 @@ export function useConsole() {
     const epoch = generation
     refreshingEpoch = epoch
     try {
-      const [windows, records, status, config] = await Promise.all([
+      const [windows, records, status, config, groups, starts] = await Promise.all([
         request<Terminal[]>('/api/terminals'),
         request<Task[]>('/api/tasks?limit=1000'),
         request<RuntimeStatus>('/api/status'),
         request<Preferences>('/api/settings'),
+        request<Project[]>('/api/projects'),
+        request<TerminalLaunch[]>('/api/terminal-launches'),
       ])
       if (epoch !== generation) return
       terminals.value = windows
       tasks.value = records
       runtime.value = status
       preferences.value = config
+      projects.value = groups
+      launches.value = starts
       // A stale or failed monitoring cycle must not authorize input even if HTTP is up.
       const sampledAt = status.last_tick_at ? Date.parse(status.last_tick_at) : 0
       const monitorFresh =
@@ -154,6 +171,8 @@ export function useConsole() {
     loginError,
     connectionError,
     terminals,
+    projects,
+    launches,
     tasks,
     runtime,
     preferences,

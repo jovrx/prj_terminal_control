@@ -2473,3 +2473,225 @@ button svg,
   color: #287b57;
   font-size: 13px;
 }
+
+.project-toolbar,
+.project-tree-heading,
+.project-node,
+.project-node-select,
+.terminal-node,
+.project-detail-heading,
+.project-actions,
+.terminal-assignment {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.project-toolbar {
+  justify-content: space-between;
+  margin: 18px 0;
+  color: #617466;
+  font-size: 13px;
+}
+.project-workspace {
+  display: grid;
+  grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.project-tree-panel,
+.project-detail {
+  min-width: 0;
+}
+.project-tree-heading {
+  padding: 18px;
+  font-size: 14px;
+  font-weight: 600;
+  border-bottom: 1px solid #e2ebdc;
+}
+.project-tree {
+  padding: 10px 8px 18px;
+}
+.project-tree button {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.project-tree button:focus-visible {
+  outline: 2px solid #287b57;
+  outline-offset: -2px;
+}
+.project-node {
+  gap: 0;
+  border-radius: 7px;
+  padding: 5px 0;
+}
+.project-node-select {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  padding: 6px;
+}
+.project-node-select svg,
+.terminal-node svg {
+  flex-shrink: 0;
+}
+.tree-toggle {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  padding: 6px 0;
+  flex-shrink: 0;
+}
+.project-node-label {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+}
+.project-node-label strong {
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.project-node-label small {
+  font-size: 10px;
+  color: #7d887d;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-count {
+  color: #7d887d;
+  font-size: 11px;
+}
+.terminal-children {
+  margin-left: 21px;
+  padding-left: 10px;
+  border-left: 1px solid #dfe7e2;
+}
+.terminal-node {
+  width: 100%;
+  padding: 10px 8px;
+  text-align: left;
+  border-radius: 6px;
+  gap: 7px;
+}
+.terminal-node span {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-node small {
+  font-size: 10px;
+  color: #617466;
+}
+.project-node:hover,
+.terminal-node:hover {
+  background: #f5f8f3;
+}
+.project-node.selected,
+.terminal-node.selected {
+  background: #eaf3e6;
+  color: #356d37;
+}
+.tree-empty {
+  display: block;
+  padding: 13px 8px;
+  font-size: 12px;
+  color: #7d887d;
+  line-height: 1.7;
+}
+.project-detail-heading {
+  justify-content: space-between;
+  padding: 18px 20px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.project-detail-title {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.project-detail-title h2 {
+  font-size: 17px;
+  margin: 0 0 8px;
+}
+.project-detail-title p {
+  margin: 0;
+  color: #7d887d;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.project-actions {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.project-actions .el-button + .el-button {
+  margin-left: 0;
+}
+.project-terminal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 18px;
+}
+.project-terminal-grid .terminal-card {
+  min-width: 0;
+}
+.project-terminal-grid .terminal-meta {
+  flex-wrap: wrap;
+}
+.project-terminal-grid .terminal-meta span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.project-launch-status,
+.project-error {
+  border-radius: 8px;
+  padding: 12px 16px;
+  line-height: 1.7;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.project-launch-status {
+  background: #edf5e8;
+  color: #577242;
+}
+.project-error {
+  background: #fff4ed;
+  color: #a54f2c;
+}
+.project-form-hint {
+  font-size: 12px;
+  color: #7d887d;
+  line-height: 1.8;
+}
+.terminal-assignment {
+  flex-wrap: wrap;
+  margin: 18px 0;
+  font-size: 12px;
+  color: #617466;
+}
+.terminal-assignment .el-select {
+  width: 180px;
+}
+.terminal-assignment small {
+  font-size: 11px;
+}
+@media (max-width: 900px) {
+  .project-workspace {
+    grid-template-columns: 1fr;
+  }
+  .project-tree {
+    max-height: 330px;
+    overflow-y: auto;
+  }
+  .project-actions {
+    width: 100%;
+  }
+}

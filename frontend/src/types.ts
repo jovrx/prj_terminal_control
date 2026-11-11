@@ -29,6 +29,24 @@ export interface Terminal {
   updated_at: string
   last_seen: string
   current_task_id: string | null
+  project_id: string | null
+  display_name: string | null
+}
+export interface Project {
+  project_id: string
+  name: string
+  directory: string
+  created_at: string
+  updated_at: string
+}
+export interface TerminalLaunch {
+  request_id: string
+  project_id: string
+  display_name: string
+  status: 'pending' | 'opened' | 'unassociated' | 'failed'
+  terminal_id: string | null
+  created_at: string
+  error: string
 }
 export interface Task {
   task_id: string

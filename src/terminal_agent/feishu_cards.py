@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from .command_catalog import CATEGORIES, input_kind, resets_context, shortcut_catalog
 from .feishu_chat import AGENTS, Conversation
 from .models import TaskRequest
+from .scrollshot import RestoreError
 from .service import raw_window
 from .storage import Conflict, NotFound
 
@@ -339,6 +340,7 @@ class FeishuCards:
             actions(
                 button("查看状态", token, "status"),
                 button("查看截图", token, "screenshot"),
+                button("多屏截图（最近3屏）", token, "history_screenshot"),
                 button("切换终端", token, "list"),
             )
         )
@@ -597,6 +599,20 @@ class FeishuCards:
                         submission_token=context.get("submission_token", token),
                     ),
                 )
+            if operation == "history_screenshot":
+                request_id = header["event_id"]
+                if not isinstance(request_id, str) or not 1 <= len(request_id) <= 200:
+                    raise ValueError("invalid event id")
+                self.send(
+                    settings,
+                    event["context"]["open_message_id"],
+                    {
+                        "history_screenshot": token,
+                        "request_id": request_id,
+                        "queued_at": self.clock(),
+                    },
+                )
+                return response("已请求最近3屏长截图，完成后回到底部并发送到此私聊。")
             if operation == "screenshot":
                 self.send(
                     settings,
@@ -728,6 +744,7 @@ class FeishuCards:
             actions(
                 button("查看状态", token, "status"),
                 button("查看截图", token, "screenshot"),
+                button("多屏截图（最近3屏）", token, "history_screenshot"),
                 button("新任务", token, "new_task"),
                 button("切换终端", token, "list"),
             )
@@ -847,6 +864,71 @@ class FeishuCards:
                 uuid="screenshot-error:" + payload["request_id"],
             )
             raise
+
+    def deliver_history_screenshot(self, settings, payload, notifier, manager):
+        # Only this worker touches UIA. SDK callbacks enqueue and immediately return.
+        now = self.clock()
+        context = self.store.feishu_card(payload["history_screenshot"], now)
+
+        def authorized():
+            if (
+                not context
+                or context.get("kind") not in {"workspace", "result"}
+                or context["app_id"] != settings.app_id
+                or not self._bound(settings, context["user_id"], context["chat_id"])
+            ):
+                return False
+            if context.get("task_id"):
+                route = self.store.feishu_task_route(context["task_id"])
+                if not route or any(
+                    route[key] != context[key] for key in ("app_id", "user_id", "chat_id")
+                ):
+                    return False
+            return True
+
+        if not 0 <= now - payload["queued_at"] <= 120 or not authorized():
+            return
+        if not self.store.claim_capture_request(payload["request_id"], now):
+            return
+        try:
+            result = manager.history_screenshot(context["terminal_id"], context["agent"])
+            if not authorized():
+                return
+            image_key = notifier.upload_image(result.png)
+            if not authorized():
+                return
+            content = card(
+                "终端多屏长截图",
+                [
+                    text_block(
+                        f"当前终端最近 {result.pages} 屏，按从上到下排列，已回到底部。\n"
+                        "这是当前窗口的历史画面，可能包含此前任务内容。"
+                        + ("\n已到历史顶部或当前没有更多可滚动画面。" if result.pages < 3 else "")
+                    ),
+                    {
+                        "tag": "img",
+                        "img_key": image_key,
+                        "alt": plain("当前终端多屏长截图"),
+                        "preview": True,
+                        "scale_type": "fit_horizontal",
+                    },
+                ],
+            )
+            notifier.send_card(
+                context["chat_id"], content, uuid="history-screenshot:" + payload["request_id"]
+            )
+        except Exception as exc:
+            if not authorized():
+                return
+            if isinstance(exc, (RestoreError, Conflict)):
+                explanation = str(exc)
+            else:
+                explanation = "多屏截图暂不可用，请检查终端状态或图片上传权限后重试。"
+            notifier.send_text(
+                context["chat_id"],
+                explanation,
+                uuid="history-screenshot-error:" + payload["request_id"],
+            )
 
     def flush_results(self, settings, notifier):
         if not settings.app_id or not settings.app_secret:

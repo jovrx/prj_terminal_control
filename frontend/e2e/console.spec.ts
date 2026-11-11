@@ -72,10 +72,14 @@ async function backend(
 ) {
   const currentTerminal = {
     ...terminal,
+    project_id: null as string | null,
+    display_name: null as string | null,
     updated_at: new Date(Date.now() - (options.stale ? 120000 : 0)).toISOString(),
     agent: options.shell ? 'shell' : terminal.agent,
   }
   const tasks: Record<string, unknown>[] = []
+  const projects: Record<string, unknown>[] = []
+  const launches: Record<string, unknown>[] = []
   let offline = false
   let unauthorized = false
   const changes: Record<string, unknown>[] = []
@@ -90,6 +94,57 @@ async function backend(
     if (unauthorized || route.request().headers().authorization !== 'Bearer browser-test-token')
       return route.fulfill({ status: 401, json: { detail: 'Bearer token required' } })
     const path = new URL(route.request().url()).pathname
+    if (path === '/api/projects') {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON()
+        const project = {
+          ...body,
+          project_id: `project-${projects.length + 1}`,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }
+        projects.push(project)
+        return route.fulfill({ status: 201, json: project })
+      }
+      return route.fulfill({ json: projects })
+    }
+    if (path.startsWith('/api/projects/')) {
+      const project = projects.find((p) => p.project_id === path.split('/')[3])!
+      if (path.endsWith('/terminals')) {
+        const body = route.request().postDataJSON()
+        const existing = launches.find((l) => l.request_id === body.request_id)
+        const launch = existing || {
+          ...body,
+          project_id: project.project_id,
+          display_name: '终端 1',
+          status: 'pending',
+          terminal_id: null,
+          created_at: new Date().toISOString(),
+          error: '',
+        }
+        if (!existing) launches.push(launch)
+        return route.fulfill({ status: 202, json: launch })
+      }
+      if (route.request().method() === 'DELETE') {
+        if (currentTerminal.project_id === project.project_id)
+          return route.fulfill({ status: 409, json: { detail: '项目仍有打开的终端' } })
+        projects.splice(projects.indexOf(project), 1)
+        return route.fulfill({ json: { deleted: true } })
+      }
+      Object.assign(project, route.request().postDataJSON())
+      return route.fulfill({ json: project })
+    }
+    if (path === '/api/terminal-launches') return route.fulfill({ json: launches })
+    if (path.startsWith('/api/terminal-launches/')) {
+      const launch = launches.find((l) => l.request_id === path.split('/')[3])
+      return launch
+        ? route.fulfill({ json: launch })
+        : route.fulfill({ status: 404, json: { detail: 'not found' } })
+    }
+    if (path.endsWith('/project') && route.request().method() === 'PATCH') {
+      Object.assign(currentTerminal, route.request().postDataJSON())
+      return route.fulfill({ json: currentTerminal })
+    }
     if (path === '/api/settings/feishu/pairing' && route.request().method() === 'POST')
       return route.fulfill({ json: { command: '绑定 0123456789AB' } })
     if (path === '/api/settings/feishu') {
@@ -247,6 +302,16 @@ async function backend(
     tasks,
     changes,
     imageRequests,
+    projects,
+    launches,
+    completeLaunch: () => {
+      const launch = launches[0]
+      Object.assign(launch, { status: 'opened', terminal_id: currentTerminal.terminal_id })
+      Object.assign(currentTerminal, {
+        project_id: launch.project_id,
+        display_name: launch.display_name,
+      })
+    },
     changeAgent: (agent: string) => {
       currentTerminal.agent = agent
     },
@@ -265,6 +330,79 @@ async function login(page: Page) {
   await page.getByRole('button', { name: '进入控制台' }).click()
   await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
 }
+
+test('project tree configures projects and launches an independent terminal then sends a task', async ({
+  page,
+}, testInfo) => {
+  const api = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '终端管理', exact: true }).click()
+  await page.getByRole('button', { name: '新建项目', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建项目', exact: true })
+  await dialog.getByLabel('项目名称').fill('项目 A')
+  await dialog.getByLabel('项目目录').fill('D:\\work\\中文 project')
+  await dialog.getByRole('button', { name: '保存项目', exact: true }).click()
+  await expect(page.getByRole('treeitem', { name: '项目 A', exact: true })).toBeVisible()
+  await expect(page.getByText('此项目还没有终端')).toBeVisible()
+  await page.getByRole('button', { name: '配置项目', exact: true }).click()
+  const edit = page.getByRole('dialog', { name: '配置项目', exact: true })
+  await edit.getByLabel('项目名称').fill('开发项目')
+  await edit.getByRole('button', { name: '保存项目', exact: true }).click()
+  await expect(page.getByRole('treeitem', { name: '开发项目', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '新建终端', exact: true }).click()
+  await expect(page.getByText('正在打开新窗口…', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '新建终端', exact: true })).toBeDisabled()
+  await expect.poll(() => api.launches.length).toBe(1)
+  api.completeLaunch()
+  await expect(page.getByRole('heading', { name: '终端 1', exact: true })).toBeVisible({
+    timeout: 12000,
+  })
+  const parent = page.getByRole('treeitem', { name: '开发项目', exact: true })
+  await expect(parent.getByRole('treeitem', { name: '终端 1', exact: true })).toBeVisible()
+  await page.getByLabel('搜索终端').fill('中文 project')
+  await expect(parent).toBeVisible()
+  await expect(parent.getByRole('treeitem', { name: '终端 1', exact: true })).toBeVisible()
+  await page.getByLabel('搜索终端').clear()
+  await page.screenshot({
+    path: testInfo.outputPath('project-terminals-desktop.png'),
+    fullPage: true,
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await page.getByRole('button', { name: '发送任务', exact: true }).click()
+  const taskDialog = page.getByRole('dialog', { name: '新建任务', exact: true })
+  await taskDialog.getByLabel('任务内容').fill('检查项目')
+  await taskDialog.getByRole('button', { name: '提交任务', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: '任务详情' })).toBeVisible()
+  expect(api.tasks[0].terminal_id).toBe('terminal-codex')
+})
+
+test('ungrouped terminal can be assigned and launch failures remain visible after refresh', async ({
+  page,
+}) => {
+  const api = await backend(page)
+  api.projects.push({ project_id: 'project-1', name: '项目 A', directory: 'D:\\work\\a' })
+  await login(page)
+  await page.getByRole('button', { name: '终端管理', exact: true }).click()
+  await page.getByRole('treeitem', { name: 'Login API · Codex', exact: true }).click()
+  await page.locator('.terminal-assignment .el-select').click()
+  await page.getByRole('option', { name: '项目 A', exact: true }).click()
+  const parent = page.getByRole('treeitem', { name: '项目 A', exact: true })
+  await expect(
+    parent.getByRole('treeitem', { name: 'Login API · Codex', exact: true }),
+  ).toBeVisible()
+  await parent.locator('.project-node-label').click()
+  await page.getByRole('button', { name: '新建终端', exact: true }).click()
+  await expect.poll(() => api.launches.length).toBe(1)
+  api.launches[0].status = 'unassociated'
+  api.launches[0].error = '窗口可能已打开，尚未关联'
+  await expect(page.getByText('窗口可能已打开，尚未关联', { exact: true })).toBeVisible({
+    timeout: 12000,
+  })
+  await page.reload()
+  await expect(page.getByText('窗口可能已打开，尚未关联', { exact: true })).toBeVisible()
+  expect(api.launches).toHaveLength(1)
+})
 
 test('login, real terminal card and navigation', async ({ page }, testInfo) => {
   await backend(page)

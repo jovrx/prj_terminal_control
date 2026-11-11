@@ -18,6 +18,7 @@ const props = defineProps<{
   tasks: Task[]
   online: boolean
   minimumConfidence: number
+  directory?: string
 }>()
 defineEmits<{ create: [terminal: Terminal]; inspect: [id: string] }>()
 const state = computed(() => terminalState(props.terminal, props.tasks, props.minimumConfidence))
@@ -45,12 +46,16 @@ const hint = computed(() => {
       /></span>
       <StatusBadge :label="state.name" :tone="state.tone" />
     </div>
-    <h3 :title="terminal.title">{{ terminal.title || '未命名终端' }}</h3>
+    <h3 :title="terminal.title">{{ terminal.display_name || terminal.title || '未命名终端' }}</h3>
     <div class="terminal-agent">
       {{ agentNames[terminal.agent] }}<span>·</span><code>{{ terminal.terminal_id }}</code>
     </div>
     <div class="terminal-meta">
-      <span><Folder :size="14" />Windows Terminal</span><span>PID {{ terminal.pid }}</span>
+      <span :title="directory"
+        ><Folder :size="14" />{{
+          directory ? `项目配置目录：${directory}` : 'Windows Terminal'
+        }}</span
+      ><span>PID {{ terminal.pid }}</span>
     </div>
     <div class="confidence-row">
       <span

@@ -70,6 +70,31 @@ class WindowsBackend:
         self.uia_timeout = uia_timeout
         self.paste_settle = paste_settle
 
+    def launch_terminal(self, directory, marker):
+        if sys.platform != "win32":
+            raise RuntimeError("Windows is required for the native backend")
+        subprocess.run(
+            [
+                "wt.exe",
+                "-w",
+                "new",
+                "new-tab",
+                "-d",
+                directory.replace(";", r"\;"),  # WT parses argv for ';' even without a shell.
+                "--title",
+                marker,
+                "--suppressApplicationTitle",
+                "powershell.exe",
+                "-NoLogo",
+                "-NoExit",
+            ],
+            check=True,
+            timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
     @staticmethod
     def _window(hwnd):
         import psutil
@@ -193,6 +218,74 @@ class WindowsBackend:
 
         if not self.validate(window) or win32gui.GetForegroundWindow() != window.hwnd:
             raise InputError("foreground target identity could not be verified")
+
+    def history_screenshot(self, window):
+        from .scrollshot import MAX_BYTES, CaptureResult, RestoreError
+
+        if not self.validate(window):
+            raise InputError("history screenshot target identity changed")
+        args = [
+            sys.executable,
+            "-m",
+            "terminal_agent.scrollshot_probe",
+            str(window.hwnd),
+            str(window.pid),
+            str(window.process_created),
+            str(window.window_token),
+            window.process_name,
+        ]
+        with INPUT_LOCK:
+            output = b""
+            try:
+                result = subprocess.run(
+                    args,
+                    capture_output=True,
+                    timeout=30,
+                    check=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                output = result.stdout
+                _, header, png = output.split(b"\n", 2)
+                metadata = json.loads(header)
+                if (
+                    metadata.get("restored") is not True
+                    or type(metadata.get("pages")) is not int
+                    or not 1 <= metadata["pages"] <= 3
+                    or not png.startswith(b"\x89PNG\r\n\x1a\n")
+                    or len(png) > MAX_BYTES
+                    or not self.validate(window)
+                ):
+                    raise InputError("invalid history screenshot")
+                return CaptureResult(png, metadata["pages"])
+            except Exception as exc:
+                # A killed/hung helper may never reach its finally. Restore independently.
+                output = getattr(exc, "stdout", None) or output
+                try:
+                    element_id = json.loads(output.split(b"\n", 1)[0])["element_id"]
+                    if (
+                        not isinstance(element_id, list)
+                        or not element_id
+                        or not all(type(n) is int for n in element_id)
+                    ):
+                        raise ValueError("invalid pane identity")
+                except (KeyError, TypeError, ValueError):
+                    # The helper only scrolls after flushing this identity header.
+                    raise InputError("多屏截图尚未开始，无法读取目标终端，请稍后重试。") from exc
+                try:
+                    if not self.validate(window):
+                        raise InputError("window identity changed")
+                    restored = subprocess.run(
+                        args + ["--restore", "--element-id", json.dumps(element_id)],
+                        capture_output=True,
+                        timeout=10,
+                        check=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    if json.loads(restored.stdout).get("restored") is not True:
+                        raise InputError("bottom not verified")
+                except Exception as restore_exc:
+                    raise RestoreError("截图中断且无法确认恢复，请手动回到底部。") from restore_exc
+                raise InputError("多屏截图失败，已回到底部，请稍后重试。") from exc
 
     @staticmethod
     def _attach_thread_input(caller, foreground, attach):

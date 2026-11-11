@@ -42,6 +42,7 @@ import SettingsPanel from './components/SettingsPanel.vue'
 import TaskDrawer from './components/TaskDrawer.vue'
 import TaskTable from './components/TaskTable.vue'
 import TerminalCard from './components/TerminalCard.vue'
+import ProjectTerminals from './components/ProjectTerminals.vue'
 
 const {
   authenticated,
@@ -50,6 +51,8 @@ const {
   loginError,
   connectionError,
   terminals,
+  projects,
+  launches,
   tasks,
   runtime,
   preferences,
@@ -76,7 +79,7 @@ const titles = {
 }
 const subtitles = {
   overview: '所有终端与任务，一目了然。',
-  terminals: '发现、识别并管理你的 Agent 窗口。',
+  terminals: '按项目组织终端，在项目目录开启独立窗口。',
   tasks: '每个任务的执行过程，都有迹可循。',
   settings: '按你的工作方式，配置本地控制台。',
 }
@@ -117,20 +120,6 @@ const attentionTasks = computed(() =>
   tasks.value.filter((task) => attention.has(task.status) && task.reserved),
 )
 const completedTasks = computed(() => tasks.value.filter((task) => task.status === 'COMPLETED'))
-const filteredTerminals = computed(() =>
-  terminals.value.filter((terminal) => {
-    const matches = `${terminal.title} ${terminal.terminal_id} ${terminal.agent}`
-      .toLowerCase()
-      .includes(query.value.toLowerCase())
-    const group =
-      filter.value === 'all' ||
-      terminal.agent === filter.value ||
-      (filter.value === 'available' && canSend(terminal, minimumConfidence.value)) ||
-      (filter.value === 'attention' &&
-        (terminal.agent === 'unknown' || terminal.screen_state === 'approval'))
-    return matches && group
-  }),
-)
 const filteredTasks = computed(() =>
   tasks.value.filter(
     (task) =>
@@ -376,7 +365,7 @@ function retry() {
               <ElInput
                 v-model="query"
                 :prefix-icon="Search"
-                placeholder="搜索窗口标题、Agent 或终端 ID"
+                placeholder="搜索项目、目录、终端名称或 Agent"
                 aria-label="搜索终端"
                 clearable
               />
@@ -401,30 +390,20 @@ function retry() {
                 Agent，识别明确后才可发送任务。</span
               >
             </div>
-            <div v-if="filteredTerminals.length" class="terminal-grid">
-              <TerminalCard
-                v-for="terminal in filteredTerminals"
-                :key="terminal.terminal_id"
-                :terminal="terminal"
-                :minimum-confidence="minimumConfidence"
-                :tasks="tasks"
-                :online="online"
-                @create="create"
-                @inspect="inspect"
-              />
-            </div>
-            <div v-else class="panel empty-state">
-              <span class="empty-icon"><TerminalSquare :size="30" /></span>
-              <h3>{{ terminals.length ? '没有符合条件的终端' : '还没有发现终端窗口' }}</h3>
-              <p>
-                {{
-                  terminals.length
-                    ? '尝试其他关键词或筛选条件。'
-                    : '请打开独立的 Windows Terminal 窗口。'
-                }}
-              </p>
-            </div></template
-          >
+            <ProjectTerminals
+              :projects="projects"
+              :launches="launches"
+              :terminals="terminals"
+              :tasks="tasks"
+              :online="online"
+              :minimum-confidence="minimumConfidence"
+              :query="query"
+              :filter="filter"
+              :request="request"
+              @refresh="retry"
+              @create="create"
+              @inspect="inspect"
+          /></template>
           <template v-else-if="view === 'tasks'"
             ><div class="filter-toolbar">
               <ElInput

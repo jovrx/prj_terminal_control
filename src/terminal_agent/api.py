@@ -21,6 +21,13 @@ from .feishu_chat import FeishuChat
 from .feishu_settings import FeishuPatch, restore_feishu, update_feishu
 from .feishu_ws import FeishuWebsocket
 from .models import Status, TaskRequest
+from .projects import (
+    ProjectPatch,
+    ProjectRequest,
+    TerminalLaunchRequest,
+    TerminalProjectRequest,
+    normalize_directory,
+)
 from .scheduler import run_worker
 from .service import Manager
 from .storage import Conflict, NotFound, Store
@@ -73,6 +80,8 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                     try:
                         if isinstance(text, dict) and "force_release" in text:
                             cards.deliver_force_release(config, text, notifier, manager)
+                        elif isinstance(text, dict) and "history_screenshot" in text:
+                            cards.deliver_history_screenshot(config, text, notifier, manager)
                         elif isinstance(text, dict) and "screenshot" in text:
                             cards.deliver_screenshot(config, text, notifier, manager.backend)
                         elif isinstance(text, dict) and "chat_id" in text:
@@ -214,6 +223,56 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.get("/api/terminals", dependencies=protected)
     def terminals(include_closed: bool = False):
         return store.list_terminals(include_closed)
+
+    @app.get("/api/projects", dependencies=protected)
+    def projects():
+        return store.list_projects()
+
+    def project_directory(value):
+        try:
+            return normalize_directory(value)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/projects", status_code=201, dependencies=protected)
+    def create_project(body: ProjectRequest):
+        directory, key = project_directory(body.directory)
+        return store.create_project(body.name or Path(directory).name or directory, directory, key)
+
+    @app.patch("/api/projects/{project_id}", dependencies=protected)
+    def update_project(project_id: str, body: ProjectPatch):
+        changes = body.model_dump(exclude_unset=True)
+        if "directory" in changes:
+            changes["directory"], changes["directory_key"] = project_directory(body.directory)
+        if changes.get("name") == "":
+            raise HTTPException(422, "项目名称不能为空")
+        with manager.lock:
+            return store.update_project(project_id, changes)
+
+    @app.delete("/api/projects/{project_id}", dependencies=protected)
+    def delete_project(project_id: str):
+        with manager.lock:
+            return store.delete_project(project_id)
+
+    @app.patch("/api/terminals/{terminal_id}/project", dependencies=protected)
+    def assign_terminal(terminal_id: str, body: TerminalProjectRequest):
+        with manager.lock:
+            return store.assign_project(terminal_id, body.project_id)
+
+    @app.post("/api/projects/{project_id}/terminals", status_code=202, dependencies=protected)
+    def create_terminal(project_id: str, body: TerminalLaunchRequest):
+        try:
+            return manager.create_terminal(project_id, body.request_id, body.display_name)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/terminal-launches", dependencies=protected)
+    def terminal_launches():
+        return store.list_launches()
+
+    @app.get("/api/terminal-launches/{request_id}", dependencies=protected)
+    def terminal_launch(request_id: str):
+        return store.get_launch(request_id)
 
     @app.post("/api/terminals/refresh", dependencies=protected)
     def refresh():

@@ -1,12 +1,15 @@
 import logging
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 from .config import Settings
 from .detector import Detector
 from .models import Agent, Observation, RawWindow, ScreenState, Status
-from .storage import Store
+from .projects import normalize_directory
+from .storage import Conflict, Store
 from .windows import InputError
 
 log = logging.getLogger(__name__)
@@ -41,6 +44,7 @@ class Manager:
         self.settings, self.store, self.backend, self.clock = settings, store, backend, clock
         self.detector = Detector(settings.detector_rules)
         self.lock = threading.RLock()
+        self.launch_lock = threading.Lock()
         self.runtimes = {}
         self.last_error = ""
         self.last_tick_at = None
@@ -49,6 +53,63 @@ class Manager:
     def refresh(self):
         with self.lock:
             return self.store.sync_windows(self.backend.enumerate())
+
+    def create_terminal(self, project_id, request_id, display_name=None):
+        # Only launch starts serialize. Sampling does not wait for wt.exe to return.
+        with self.launch_lock:
+            with self.lock:
+                existing = self.store._rows(
+                    "SELECT * FROM terminal_launches WHERE request_id=?", (request_id,)
+                )
+                if not existing:
+                    normalize_directory(self.store.get_project(project_id)["directory"])
+                launch, new = self.store.reserve_launch(project_id, request_id, display_name)
+            if new:
+                try:
+                    self.backend.launch_terminal(launch["directory"], launch["marker"])
+                except subprocess.TimeoutExpired:
+                    self.store.fail_launch(request_id, uncertain=True)
+                except (OSError, subprocess.SubprocessError):
+                    self.store.fail_launch(request_id)
+            return self.store.get_launch(request_id)
+
+    def history_screenshot(self, terminal_id, agent):
+        with self.lock:
+            with self.store.lock:
+                terminal = next(
+                    (t for t in self.store.list_terminals() if t["terminal_id"] == terminal_id),
+                    None,
+                )
+                if (
+                    not terminal
+                    or not terminal["visible"]
+                    or terminal["agent"] != agent
+                    or terminal["screen_state"] != ScreenState.READY
+                    or terminal["confidence"] < self.settings.minimum_confidence
+                    or terminal["current_task_id"]
+                ):
+                    raise Conflict("多屏截图需要终端空闲、没有任务占用，请稍后刷新再试。")
+                try:
+                    age = (
+                        datetime.now().astimezone() - datetime.fromisoformat(terminal["updated_at"])
+                    ).total_seconds()
+                except (ValueError, TypeError):
+                    age = float("inf")
+                if not 0 <= age <= max(45, self.settings.poll_seconds * 4):
+                    raise Conflict("终端采样已过期，请刷新后再截取多屏。")
+                self.store.capturing_windows.add(terminal_id)
+            try:
+                observation = self.detector.detect(self.backend.capture(raw_window(terminal)))
+                if (
+                    observation.agent != agent
+                    or observation.state != ScreenState.READY
+                    or observation.confidence < self.settings.minimum_confidence
+                ):
+                    raise Conflict("终端当前未处于空闲状态，请稍后刷新再截取多屏。")
+                return self.backend.history_screenshot(raw_window(terminal))
+            finally:
+                with self.store.lock:
+                    self.store.capturing_windows.discard(terminal_id)
 
     def tick(self):
         with self.lock:

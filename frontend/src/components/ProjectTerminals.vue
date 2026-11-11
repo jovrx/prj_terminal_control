@@ -1,0 +1,389 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import {
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  Plus,
+  Settings2,
+  TerminalSquare,
+  Trash2,
+} from 'lucide-vue-next'
+import { ElButton, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
+import { canSend, message, terminalState } from '../domain'
+import type { Project, RequestApi, Task, Terminal, TerminalLaunch } from '../types'
+import ProjectDialog from './ProjectDialog.vue'
+import TerminalCard from './TerminalCard.vue'
+
+const props = defineProps<{
+  projects: Project[]
+  launches: TerminalLaunch[]
+  terminals: Terminal[]
+  tasks: Task[]
+  online: boolean
+  minimumConfidence: number
+  query: string
+  filter: string
+  request: RequestApi
+}>()
+const emit = defineEmits<{ refresh: []; create: [terminal: Terminal]; inspect: [id: string] }>()
+const selectedProject = ref(''),
+  selectedTerminal = ref('')
+const collapsed = ref(new Set<string>())
+const dialogOpen = ref(false),
+  editing = ref<Project | null>(null)
+const busy = ref(false),
+  error = ref(''),
+  assigning = ref(false)
+const storageKey = 'terminal-agent-launch-requests'
+function storedRequests(): Record<string, string> {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(storageKey) || '{}')
+    return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {}
+  } catch {
+    return {}
+  }
+}
+const requests = ref(storedRequests())
+function persistRequests() {
+  sessionStorage.setItem(storageKey, JSON.stringify(requests.value))
+}
+const project = computed(
+  () => props.projects.find((p) => p.project_id === selectedProject.value) || null,
+)
+const terminal = computed(
+  () => props.terminals.find((t) => t.terminal_id === selectedTerminal.value) || null,
+)
+function matchesState(t: Terminal) {
+  return (
+    props.filter === 'all' ||
+    t.agent === props.filter ||
+    (props.filter === 'available' && canSend(t, props.minimumConfidence)) ||
+    (props.filter === 'attention' && (t.agent === 'unknown' || t.screen_state === 'approval'))
+  )
+}
+const groups = computed(() => {
+  const needle = props.query.trim().toLowerCase()
+  const entries = [
+    ...props.projects.map((p) => ({ id: p.project_id, name: p.name, directory: p.directory })),
+    { id: 'ungrouped', name: '未分组终端', directory: '' },
+  ]
+  return entries
+    .map((group) => {
+      const all = props.terminals.filter((t) => (t.project_id || 'ungrouped') === group.id)
+      const match = `${group.name} ${group.directory}`.toLowerCase().includes(needle)
+      const children = all.filter(
+        (t) =>
+          matchesState(t) &&
+          (match ||
+            `${t.display_name || ''} ${t.title} ${t.terminal_id} ${t.agent}`
+              .toLowerCase()
+              .includes(needle)),
+      )
+      return { ...group, all, children, match }
+    })
+    .filter((group) =>
+      group.id === 'ungrouped'
+        ? group.all.length > 0 && (!needle || group.match || group.children.length)
+        : !needle || group.match || group.children.length,
+    )
+})
+const currentGroup = computed(() => groups.value.find((g) => g.id === selectedProject.value))
+const visibleTerminals = computed(() => {
+  const items = currentGroup.value?.children || []
+  return selectedTerminal.value
+    ? items.filter((t) => t.terminal_id === selectedTerminal.value)
+    : items
+})
+const starts = computed(() =>
+  props.launches.filter((l) => l.project_id === selectedProject.value).slice(0, 4),
+)
+const starting = computed(
+  () =>
+    busy.value || starts.value.some((l) => l.status === 'pending' || l.status === 'unassociated'),
+)
+watch(
+  [() => props.projects, () => props.terminals],
+  () => {
+    if (
+      !selectedProject.value ||
+      (selectedProject.value !== 'ungrouped' &&
+        !props.projects.some((p) => p.project_id === selectedProject.value))
+    ) {
+      selectedProject.value = props.projects[0]?.project_id || 'ungrouped'
+    }
+    if (selectedTerminal.value && !terminal.value) selectedTerminal.value = ''
+    if (terminal.value) selectedProject.value = terminal.value.project_id || 'ungrouped'
+  },
+  { immediate: true },
+)
+watch(
+  () => props.launches,
+  (launches) => {
+    for (const launch of launches) {
+      if (requests.value[launch.project_id] !== launch.request_id) continue
+      if (launch.status === 'opened' && launch.terminal_id) {
+        selectedProject.value = launch.project_id
+        selectedTerminal.value = launch.terminal_id
+        collapsed.value.delete(launch.project_id)
+        delete requests.value[launch.project_id]
+        persistRequests()
+        error.value = ''
+      } else if (launch.status === 'failed') {
+        delete requests.value[launch.project_id]
+        persistRequests()
+      }
+    }
+  },
+  { immediate: true },
+)
+function selectProject(id: string) {
+  selectedProject.value = id
+  selectedTerminal.value = ''
+  error.value = ''
+}
+function selectTerminal(t: Terminal) {
+  selectedProject.value = t.project_id || 'ungrouped'
+  selectedTerminal.value = t.terminal_id
+  error.value = ''
+}
+function toggle(id: string) {
+  if (collapsed.value.has(id)) collapsed.value.delete(id)
+  else collapsed.value.add(id)
+}
+function configure(value: Project | null) {
+  editing.value = value
+  dialogOpen.value = true
+}
+function saved(value: Project) {
+  dialogOpen.value = false
+  selectProject(value.project_id)
+  collapsed.value.delete(value.project_id)
+  emit('refresh')
+  ElMessage.success('项目已保存')
+}
+async function launch() {
+  if (!project.value || !props.online || starting.value) return
+  const id = project.value.project_id
+  const requestId = requests.value[id] || crypto.randomUUID()
+  requests.value[id] = requestId
+  persistRequests()
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await props.request<TerminalLaunch>(`/api/projects/${id}/terminals`, {
+      method: 'POST',
+      body: JSON.stringify({ request_id: requestId }),
+    })
+    if (result.status === 'failed') {
+      delete requests.value[id]
+      persistRequests()
+    }
+    emit('refresh')
+  } catch (err) {
+    error.value = `${message(err)}。可重试同一创建请求，请先检查新窗口是否已打开。`
+  } finally {
+    busy.value = false
+  }
+}
+async function assign(value: string) {
+  if (!terminal.value || !props.online || assigning.value) return
+  assigning.value = true
+  try {
+    await props.request(`/api/terminals/${terminal.value.terminal_id}/project`, {
+      method: 'PATCH',
+      body: JSON.stringify({ project_id: value || null }),
+    })
+    selectedProject.value = value || 'ungrouped'
+    collapsed.value.delete(selectedProject.value)
+    emit('refresh')
+  } catch (err) {
+    ElMessage.error(message(err))
+  } finally {
+    assigning.value = false
+  }
+}
+async function remove() {
+  if (!project.value || busy.value || !props.online) return
+  const value = project.value
+  try {
+    await ElMessageBox.confirm(`删除「${value.name}」的项目配置？任务记录会保留。`, '删除项目', {
+      confirmButtonText: '删除配置',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  busy.value = true
+  try {
+    await props.request(`/api/projects/${value.project_id}`, { method: 'DELETE' })
+    emit('refresh')
+    ElMessage.success('项目配置已删除')
+  } catch (err) {
+    ElMessage.error(message(err))
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+<template>
+  <div class="project-toolbar">
+    <span>{{ projects.length }} 个项目 · {{ terminals.length }} 个终端</span
+    ><ElButton type="primary" :disabled="!online" @click="configure(null)"
+      ><Plus :size="15" />新建项目</ElButton
+    >
+  </div>
+  <div class="project-workspace">
+    <aside class="panel project-tree-panel">
+      <div class="project-tree-heading"><Folder :size="17" />项目终端</div>
+      <div role="tree" aria-label="项目终端" class="project-tree">
+        <div
+          v-for="group in groups"
+          :key="group.id"
+          role="treeitem"
+          :aria-label="group.name"
+          :aria-expanded="!!query || !collapsed.has(group.id)"
+          :aria-selected="selectedProject === group.id && !selectedTerminal"
+        >
+          <div
+            class="project-node"
+            :class="{ selected: selectedProject === group.id && !selectedTerminal }"
+          >
+            <button
+              class="tree-toggle"
+              :aria-label="`${collapsed.has(group.id) ? '展开' : '折叠'}${group.name}`"
+              @click="toggle(group.id)"
+            >
+              <ChevronRight v-if="collapsed.has(group.id) && !query" :size="15" /><ChevronDown
+                v-else
+                :size="15"
+              />
+            </button>
+            <button
+              class="project-node-select"
+              :aria-label="`选择项目 ${group.name}`"
+              @click="selectProject(group.id)"
+            >
+              <FolderOpen :size="17" /><span class="project-node-label"
+                ><strong>{{ group.name }}</strong
+                ><small v-if="group.directory" :title="group.directory">{{
+                  group.directory
+                }}</small></span
+              ><span class="tree-count">{{ group.all.length }}</span>
+            </button>
+          </div>
+          <div v-if="!!query || !collapsed.has(group.id)" role="group" class="terminal-children">
+            <button
+              v-for="item in group.children"
+              :key="item.terminal_id"
+              role="treeitem"
+              :aria-label="item.display_name || item.title || item.terminal_id"
+              :aria-selected="selectedTerminal === item.terminal_id"
+              class="terminal-node"
+              :class="{ selected: selectedTerminal === item.terminal_id }"
+              @click="selectTerminal(item)"
+            >
+              <TerminalSquare :size="15" /><span>{{
+                item.display_name || item.title || item.terminal_id
+              }}</span
+              ><small>{{ terminalState(item, tasks, minimumConfidence).name }}</small>
+            </button>
+            <span v-if="!group.children.length" class="tree-empty">{{
+              group.all.length ? '没有符合条件的终端' : '暂无终端'
+            }}</span>
+          </div>
+        </div>
+        <p v-if="!groups.length" class="tree-empty">
+          {{ query ? '没有匹配的项目或终端' : '新建项目，开始组织你的终端。' }}
+        </p>
+      </div>
+    </aside>
+    <section class="project-detail">
+      <div class="panel project-detail-heading">
+        <div class="project-detail-title">
+          <h2>{{ project?.name || '未分组终端' }}</h2>
+          <p v-if="project">{{ project.directory }}</p>
+          <p v-else>将已有窗口归入项目，便于统一管理。</p>
+        </div>
+        <div v-if="project" class="project-actions">
+          <ElButton :disabled="!online || busy" aria-label="配置项目" @click="configure(project)"
+            ><Settings2 :size="15" />配置项目</ElButton
+          ><ElButton type="primary" :disabled="!online || starting" @click="launch"
+            ><Plus :size="15" />{{
+              requests[project.project_id] && !starting ? '重试创建请求' : '新建终端'
+            }}</ElButton
+          ><ElButton :disabled="!online || busy" aria-label="删除项目" @click="remove"
+            ><Trash2 :size="15"
+          /></ElButton>
+        </div>
+      </div>
+      <p v-if="busy" class="project-launch-status" role="status">正在打开新窗口…</p>
+      <template v-for="start in starts" :key="start.request_id"
+        ><p v-if="start.status === 'pending' && !busy" class="project-launch-status" role="status">
+          正在打开新窗口…
+        </p>
+        <p v-else-if="start.error" class="project-error" role="alert">
+          {{ start.display_name }}：<span>{{ start.error }}</span>
+        </p></template
+      >
+      <p v-if="error" class="project-error" role="alert">{{ error }}</p>
+      <div v-if="terminal" class="terminal-assignment">
+        <label id="terminal-project-label">终端所属项目</label
+        ><ElSelect
+          :model-value="terminal.project_id || ''"
+          aria-label="终端所属项目"
+          aria-labelledby="terminal-project-label"
+          :disabled="!online || assigning"
+          @change="assign"
+          ><ElOption label="未分组终端" value="" /><ElOption
+            v-for="item in projects"
+            :key="item.project_id"
+            :label="item.name"
+            :value="item.project_id" /></ElSelect
+        ><small>归属调整不改变窗口当前目录。</small>
+      </div>
+      <div v-if="visibleTerminals.length" class="project-terminal-grid">
+        <TerminalCard
+          v-for="item in visibleTerminals"
+          :key="item.terminal_id"
+          :terminal="item"
+          :tasks="tasks"
+          :online="online"
+          :minimum-confidence="minimumConfidence"
+          :directory="project?.directory"
+          @create="emit('create', $event)"
+          @inspect="emit('inspect', $event)"
+        />
+      </div>
+      <div v-else class="panel empty-state">
+        <span class="empty-icon"><TerminalSquare :size="30" /></span>
+        <h3>
+          {{
+            project && !currentGroup?.all.length
+              ? '此项目还没有终端'
+              : query || filter !== 'all'
+                ? '没有符合条件的终端'
+                : '还没有发现终端窗口'
+          }}
+        </h3>
+        <p>
+          {{
+            project
+              ? '点击「新建终端」，在项目目录打开一个独立命令窗口。'
+              : '新建项目，或刷新列表发现已打开的 Windows Terminal 窗口。'
+          }}
+        </p>
+      </div>
+    </section>
+  </div>
+  <ProjectDialog
+    :open="dialogOpen"
+    :project="editing"
+    :online="online"
+    :request="request"
+    @close="dialogOpen = false"
+    @saved="saved"
+  />
+</template>

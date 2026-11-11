@@ -23,6 +23,7 @@ class Store:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.capturing_windows = set()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -64,6 +65,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS feishu_card_contexts (
                 token TEXT PRIMARY KEY, payload TEXT NOT NULL, expires REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS feishu_capture_requests (
+                request_id TEXT PRIMARY KEY, created_at REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS feishu_task_routes (
                 task_id TEXT PRIMARY KEY REFERENCES tasks,
                 app_id TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
@@ -88,6 +92,18 @@ class Store:
             CREATE TABLE IF NOT EXISTS feishu_settings (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), encrypted BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS projects (
+                project_id TEXT PRIMARY KEY, name TEXT NOT NULL, directory TEXT NOT NULL,
+                directory_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS terminal_launches (
+                request_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+                directory TEXT NOT NULL, display_name TEXT NOT NULL, marker TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'pending', terminal_id TEXT REFERENCES terminals,
+                created_at TEXT NOT NULL, error TEXT NOT NULL DEFAULT ''
+            );
         """)
         if "window_token" not in {
             row[1] for row in self.db.execute("PRAGMA table_info(terminals)")
@@ -95,6 +111,14 @@ class Store:
             self.db.execute(
                 "ALTER TABLE terminals ADD COLUMN window_token INTEGER NOT NULL DEFAULT 0"
             )
+
+        terminal_columns = {row[1] for row in self.db.execute("PRAGMA table_info(terminals)")}
+        for name, definition in (
+            ("project_id", "TEXT REFERENCES projects(project_id) ON DELETE SET NULL"),
+            ("display_name", "TEXT"),
+        ):
+            if name not in terminal_columns:
+                self.db.execute(f"ALTER TABLE terminals ADD COLUMN {name} {definition}")
 
         if "result_summary" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
             self.db.execute("ALTER TABLE tasks ADD COLUMN result_summary TEXT NOT NULL DEFAULT ''")
@@ -139,7 +163,7 @@ class Store:
         timestamp = now_iso()
         ids = []
         with self.transaction():
-            old = self._rows("SELECT * FROM terminals WHERE present=1")
+            old = self._rows("SELECT * FROM terminals WHERE present=1 OR window_token>0")
             self.db.execute("UPDATE terminals SET present=0")
             for window in windows:
                 previous = next(
@@ -151,6 +175,7 @@ class Store:
                             and row["pid"] == window.pid
                             and row["process_created"] == window.process_created
                             and row["window_token"] == window.window_token
+                            and row["process_name"].lower() == window.process_name.lower()
                         )
                     ),
                     None,
@@ -185,6 +210,7 @@ class Store:
                         ),
                     )
                 ids.append(terminal_id)
+            self._associate_launches(ids, timestamp)
         return [self.get_terminal(terminal_id) for terminal_id in ids]
 
     def list_terminals(self, include_closed=False):
@@ -216,6 +242,182 @@ class Store:
                 ),
             )
 
+    def list_projects(self):
+        return self._rows("SELECT * FROM projects ORDER BY created_at, project_id")
+
+    def claim_capture_request(self, request_id, timestamp):
+        with self.transaction():
+            self.db.execute(
+                "DELETE FROM feishu_capture_requests WHERE created_at<?", (timestamp - 86400,)
+            )
+            return (
+                self.db.execute(
+                    "INSERT OR IGNORE INTO feishu_capture_requests VALUES(?,?)",
+                    (request_id, timestamp),
+                ).rowcount
+                == 1
+            )
+
+    def get_project(self, project_id):
+        rows = self._rows("SELECT * FROM projects WHERE project_id=?", (project_id,))
+        if not rows:
+            raise NotFound("项目不存在")
+        return rows[0]
+
+    def create_project(self, name, directory, directory_key):
+        project_id = f"project-{uuid.uuid4().hex[:12]}"
+        timestamp = now_iso()
+        with self.transaction():
+            try:
+                self.db.execute(
+                    "INSERT INTO projects VALUES(?,?,?,?,?,?)",
+                    (project_id, name, directory, directory_key, timestamp, timestamp),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise Conflict("该目录已配置项目") from exc
+        return self.get_project(project_id)
+
+    def update_project(self, project_id, changes):
+        with self.transaction():
+            project = self.get_project(project_id)
+            project.update(changes)
+            try:
+                self.db.execute(
+                    "UPDATE projects SET name=?,directory=?,directory_key=?,updated_at=? "
+                    "WHERE project_id=?",
+                    (
+                        project["name"],
+                        project["directory"],
+                        project["directory_key"],
+                        now_iso(),
+                        project_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise Conflict("该目录已配置项目") from exc
+        return self.get_project(project_id)
+
+    def delete_project(self, project_id):
+        with self.transaction():
+            self.get_project(project_id)
+            if self._rows(
+                "SELECT 1 FROM terminal_launches WHERE project_id=? "
+                "AND status IN ('pending','unassociated')",
+                (project_id,),
+            ):
+                raise Conflict("项目仍有新建终端等待关联，请稍后再试")
+            if self._rows(
+                "SELECT t.terminal_id FROM terminals t WHERE t.project_id=? AND "
+                "(t.present=1 OR EXISTS(SELECT 1 FROM tasks k "
+                "WHERE k.terminal_id=t.terminal_id AND k.reserved=1))",
+                (project_id,),
+            ):
+                raise Conflict("项目仍有打开或被任务预留的终端，请先关闭并释放")
+            self.db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
+        return {"deleted": True}
+
+    def assign_project(self, terminal_id, project_id):
+        with self.transaction():
+            self.get_terminal(terminal_id)
+            if project_id is not None:
+                self.get_project(project_id)
+            self.db.execute(
+                "UPDATE terminals SET project_id=? WHERE terminal_id=?",
+                (project_id, terminal_id),
+            )
+        return self.get_terminal(terminal_id)
+
+    def get_launch(self, request_id):
+        rows = self._rows("SELECT * FROM terminal_launches WHERE request_id=?", (request_id,))
+        if not rows:
+            raise NotFound("终端创建记录不存在")
+        return rows[0]
+
+    def list_launches(self):
+        return self._rows("SELECT * FROM terminal_launches ORDER BY created_at DESC LIMIT 100")
+
+    def reserve_launch(self, project_id, request_id, display_name=None):
+        with self.transaction():
+            existing = self._rows(
+                "SELECT * FROM terminal_launches WHERE request_id=?", (request_id,)
+            )
+            if existing:
+                if existing[0]["project_id"] != project_id:
+                    raise Conflict("该创建请求已用于其他项目")
+                return existing[0], False
+            project = self.get_project(project_id)
+            sequence = (
+                self.db.execute(
+                    "SELECT COUNT(*) FROM terminal_launches WHERE project_id=?", (project_id,)
+                ).fetchone()[0]
+                + 1
+            )
+            self.db.execute(
+                "INSERT INTO terminal_launches(request_id,project_id,directory,display_name,"
+                "marker,created_at) VALUES(?,?,?,?,?,?)",
+                (
+                    request_id,
+                    project_id,
+                    project["directory"],
+                    display_name or f"终端 {sequence}",
+                    f"tam-{uuid.uuid4().hex}",
+                    now_iso(),
+                ),
+            )
+        return self.get_launch(request_id), True
+
+    def fail_launch(self, request_id, *, uncertain=False):
+        with self.lock:
+            self.db.execute(
+                "UPDATE terminal_launches SET status=?,error=? WHERE request_id=? "
+                "AND status='pending'",
+                (
+                    "unassociated" if uncertain else "failed",
+                    "窗口可能已打开，尚未关联；请检查未分组终端，勿重复创建"
+                    if uncertain
+                    else "无法启动 Windows Terminal，请确认已安装并可运行 wt.exe",
+                    request_id,
+                ),
+            )
+
+    def _associate_launches(self, terminal_ids, timestamp):
+        """Runs inside sync_windows' transaction; title markers never authorize input."""
+        terminals = [self.get_terminal(item) for item in terminal_ids]
+        launches = self._rows(
+            "SELECT * FROM terminal_launches WHERE status IN ('pending','unassociated')"
+        )
+        for launch in launches:
+            age = (
+                datetime.fromisoformat(timestamp) - datetime.fromisoformat(launch["created_at"])
+            ).total_seconds()
+            matches = [
+                t for t in terminals if t["window_token"] > 0 and t["title"] == launch["marker"]
+            ]
+            if age > 300:
+                self.db.execute(
+                    "UPDATE terminal_launches SET status='failed',error=? WHERE request_id=?",
+                    ("未能关联新窗口，请检查未分组终端并手动归属项目", launch["request_id"]),
+                )
+            elif len(matches) == 1:
+                terminal_id = matches[0]["terminal_id"]
+                self.db.execute(
+                    "UPDATE terminals SET project_id=?,display_name=? WHERE terminal_id=?",
+                    (launch["project_id"], launch["display_name"], terminal_id),
+                )
+                self.db.execute(
+                    "UPDATE terminal_launches SET status='opened',terminal_id=?,error='' "
+                    "WHERE request_id=?",
+                    (terminal_id, launch["request_id"]),
+                )
+            elif age > 20:
+                self.db.execute(
+                    "UPDATE terminal_launches SET status='unassociated',error=? WHERE request_id=?",
+                    (
+                        "窗口可能已打开，尚未关联；请检查未分组终端，勿重复创建",
+                        launch["request_id"],
+                    ),
+                )
+
     def create_task(
         self, request: TaskRequest, *, event_id=None, message_id=None, feishu_origin=None
     ):
@@ -230,6 +432,8 @@ class Store:
                 if rows:
                     return self.get_task(rows[0]["task_id"]), False
             terminal = self.get_terminal(request.terminal_id)
+            if request.terminal_id in self.capturing_windows:
+                raise Conflict("终端正在截取多屏截图，请稍后再发送任务。")
             if not terminal["present"]:
                 raise Conflict("terminal is closed")
             task_id = request.task_id or uuid.uuid4().hex
