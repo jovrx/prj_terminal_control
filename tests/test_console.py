@@ -102,7 +102,7 @@ def test_invalid_settings_cannot_change_runtime(console, body):
     client, _, manager = console
     assert client.patch("/api/settings", headers=AUTH, json=body).status_code == 422
     assert manager.settings.timeout_seconds == 1800
-    assert manager.settings.codex_command == "codex"
+    assert manager.settings.codex_command == "codex --no-alt-screen"
 
 
 def test_settings_cannot_change_under_active_task(console):

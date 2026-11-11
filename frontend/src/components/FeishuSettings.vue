@@ -13,7 +13,15 @@ import {
   ElOption,
   ElSelect,
 } from 'element-plus'
-import type { Preferences, RequestApi, RuntimeStatus, Terminal } from '../types'
+import type {
+  Preferences,
+  RequestApi,
+  RuntimeStatus,
+  ShortcutAgent,
+  ShortcutCatalogs,
+  ShortcutCategory,
+  Terminal,
+} from '../types'
 import { message } from '../domain'
 import StatusBadge from './StatusBadge.vue'
 
@@ -27,6 +35,9 @@ const props = defineProps<{
   connection?: RuntimeStatus['feishu_connection']
 }>()
 const emit = defineEmits<{ saved: [] }>()
+function copyShortcuts(data: Preferences['feishu']): ShortcutCatalogs {
+  return JSON.parse(JSON.stringify(data.shortcut_catalogs))
+}
 const status = ref(props.data)
 watch(
   () => props.data,
@@ -42,8 +53,13 @@ const form = ref({
   allowed_chats: (props.data.allowed_chats || []).join('\n'),
   receive_id: props.data.receive_id,
   receive_id_type: props.data.receive_id_type || 'chat_id',
-  quick_tasks: (props.data.quick_tasks || []).map((task) => ({ ...task })),
+  shortcut_catalogs: copyShortcuts(props.data),
 })
+const shortcutAgent = ref<ShortcutAgent>('codex')
+const shortcutCategory = ref<ShortcutCategory>('native')
+const shortcutItems = computed(
+  () => form.value.shortcut_catalogs[shortcutAgent.value][shortcutCategory.value],
+)
 const secretFields = ref([
   { key: 'verification_token', label: 'Verification Token', flag: 'verification_token_configured' },
   { key: 'encrypt_key', label: 'Encrypt Key', flag: 'encrypt_key_configured' },
@@ -194,7 +210,7 @@ async function save() {
       allowed_chats: result.feishu.allowed_chats.join('\n'),
       receive_id: result.feishu.receive_id,
       receive_id_type: result.feishu.receive_id_type,
-      quick_tasks: (result.feishu.quick_tasks || []).map((task) => ({ ...task })),
+      shortcut_catalogs: copyShortcuts(result.feishu),
     })
     for (const field of secretFields.value) {
       secrets.value[field.key] = ''
@@ -360,30 +376,54 @@ async function copyCommand() {
         }}/feishu/events。保存地址不会自动创建域名或隧道；本机配置就绪后，仍需在飞书完成回调校验。仅转发事件路径。
       </p>
       <div class="feishu-message-builder">
-        <h4>卡片常用任务</h4>
+        <h4>卡片快捷命令</h4>
         <p class="field-help">
-          最多 6 个，显示在飞书卡片的「常用任务」分类。卡片同时提供当前 Agent 的原生命令和 Git
-          快捷项；点击只预填，确认后再发送。/clear 会额外确认。
+          Codex、Claude 的原生命令、常用任务和 Git 快捷项均可改名、修改内容、添加或删除，
+          每个分类最多 12 项。保存后，在飞书重新打开终端卡片生效。
+          点击只预填，确认后再发送；实际发送 /clear 或 /new 时会额外确认。
         </p>
-        <div v-for="(task, index) in form.quick_tasks" :key="index" class="form-two-col">
-          <ElFormItem :label="`快捷任务 ${index + 1} 名称`" :for="`quick-task-label-${index}`">
-            <ElInput :id="`quick-task-label-${index}`" v-model="task.label" maxlength="20" />
+        <div class="form-two-col">
+          <ElFormItem label="快捷项 Agent" for="feishu-shortcut-agent">
+            <ElSelect id="feishu-shortcut-agent" v-model="shortcutAgent" aria-label="快捷项 Agent">
+              <ElOption label="Codex" value="codex" />
+              <ElOption label="Claude" value="claude" />
+            </ElSelect>
           </ElFormItem>
-          <ElFormItem :label="`快捷任务 ${index + 1} 内容`" :for="`quick-task-content-${index}`">
+          <ElFormItem label="快捷项分类" for="feishu-shortcut-category">
+            <ElSelect
+              id="feishu-shortcut-category"
+              v-model="shortcutCategory"
+              aria-label="快捷项分类"
+            >
+              <ElOption label="原生命令" value="native" />
+              <ElOption label="常用任务" value="tasks" />
+              <ElOption label="Git" value="git" />
+            </ElSelect>
+          </ElFormItem>
+        </div>
+        <div
+          v-for="(task, index) in shortcutItems"
+          :key="`${shortcutAgent}-${shortcutCategory}-${index}`"
+          class="form-two-col"
+        >
+          <ElFormItem :label="`快捷项 ${index + 1} 名称`" :for="`shortcut-label-${index}`">
+            <ElInput :id="`shortcut-label-${index}`" v-model="task.label" maxlength="40" />
+          </ElFormItem>
+          <ElFormItem :label="`快捷项 ${index + 1} 内容`" :for="`shortcut-content-${index}`">
             <ElInput
-              :id="`quick-task-content-${index}`"
+              :id="`shortcut-content-${index}`"
               v-model="task.instruction"
               type="textarea"
               :rows="2"
               maxlength="1000"
             />
-            <ElButton text @click="form.quick_tasks.splice(index, 1)">删除此快捷任务</ElButton>
+            <ElButton text @click="shortcutItems.splice(index, 1)">删除此快捷项</ElButton>
           </ElFormItem>
         </div>
         <ElButton
-          :disabled="form.quick_tasks.length >= 6"
-          @click="form.quick_tasks.push({ label: '', instruction: '' })"
-          >添加快捷任务</ElButton
+          :disabled="shortcutItems.length >= 12"
+          @click="shortcutItems.push({ label: '', instruction: '' })"
+          >添加快捷项</ElButton
         >
       </div>
       <ElCollapse class="advanced-settings"

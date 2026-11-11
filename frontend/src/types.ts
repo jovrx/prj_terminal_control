@@ -106,6 +106,13 @@ export interface EditableSettings {
   claude_command: string
   detector_rules: Record<string, string>
 }
+export type ShortcutAgent = 'codex' | 'claude'
+export type ShortcutCategory = 'native' | 'tasks' | 'git'
+export type ShortcutCatalogs = Record<
+  ShortcutAgent,
+  Record<ShortcutCategory, { label: string; instruction: string }[]>
+>
+
 export interface Preferences {
   editable: EditableSettings
   service: {
@@ -133,6 +140,7 @@ export interface Preferences {
     allowed_chat_count: number
     events_configured: boolean
     quick_tasks?: { label: string; instruction: string }[]
+    shortcut_catalogs: ShortcutCatalogs
   }
 }
 export interface TaskInput {

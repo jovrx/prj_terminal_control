@@ -80,6 +80,8 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                     try:
                         if isinstance(text, dict) and "force_release" in text:
                             cards.deliver_force_release(config, text, notifier, manager)
+                        elif isinstance(text, dict) and "terminal_control" in text:
+                            cards.terminal_controls.deliver(config, text, notifier, manager)
                         elif isinstance(text, dict) and "history_screenshot" in text:
                             cards.deliver_history_screenshot(config, text, notifier, manager)
                         elif isinstance(text, dict) and "screenshot" in text:
@@ -262,7 +264,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.post("/api/projects/{project_id}/terminals", status_code=202, dependencies=protected)
     def create_terminal(project_id: str, body: TerminalLaunchRequest):
         try:
-            return manager.create_terminal(project_id, body.request_id, body.display_name)
+            return manager.create_terminal(
+                project_id, body.request_id, body.display_name, agent=body.agent
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 

@@ -99,12 +99,44 @@ class Store:
             );
             CREATE TABLE IF NOT EXISTS terminal_launches (
                 request_id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+                project_id TEXT REFERENCES projects ON DELETE CASCADE,
                 directory TEXT NOT NULL, display_name TEXT NOT NULL, marker TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending', terminal_id TEXT REFERENCES terminals,
                 created_at TEXT NOT NULL, error TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS terminal_close_requests (
+                request_id TEXT PRIMARY KEY, terminal_id TEXT NOT NULL REFERENCES terminals,
+                identity TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL, error TEXT NOT NULL DEFAULT ''
+            );
         """)
+        launch_columns = {r[1] for r in self.db.execute("PRAGMA table_info(terminal_launches)")}
+        for name, definition in (
+            ("agent", "TEXT"),
+            ("startup_command", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in launch_columns:
+                self.db.execute(f"ALTER TABLE terminal_launches ADD COLUMN {name} {definition}")
+        if any(
+            r[1] == "project_id" and r[3]
+            for r in self.db.execute("PRAGMA table_info(terminal_launches)")
+        ):
+            with self.transaction():
+                self.db.execute("""CREATE TABLE terminal_launches_nullable (
+                    request_id TEXT PRIMARY KEY,
+                    project_id TEXT REFERENCES projects ON DELETE CASCADE,
+                    directory TEXT NOT NULL, display_name TEXT NOT NULL,
+                    marker TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'pending', terminal_id TEXT REFERENCES terminals,
+                    created_at TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
+                    agent TEXT, startup_command TEXT NOT NULL DEFAULT '')""")
+                self.db.execute(
+                    "INSERT INTO terminal_launches_nullable SELECT * FROM terminal_launches"
+                )
+                self.db.execute("DROP TABLE terminal_launches")
+                self.db.execute(
+                    "ALTER TABLE terminal_launches_nullable RENAME TO terminal_launches"
+                )
         if "window_token" not in {
             row[1] for row in self.db.execute("PRAGMA table_info(terminals)")
         }:
@@ -336,7 +368,16 @@ class Store:
     def list_launches(self):
         return self._rows("SELECT * FROM terminal_launches ORDER BY created_at DESC LIMIT 100")
 
-    def reserve_launch(self, project_id, request_id, display_name=None):
+    def reserve_launch(
+        self,
+        project_id,
+        request_id,
+        display_name=None,
+        *,
+        directory=None,
+        agent=None,
+        startup_command="",
+    ):
         with self.transaction():
             existing = self._rows(
                 "SELECT * FROM terminal_launches WHERE request_id=?", (request_id,)
@@ -344,27 +385,78 @@ class Store:
             if existing:
                 if existing[0]["project_id"] != project_id:
                     raise Conflict("该创建请求已用于其他项目")
+                if existing[0]["agent"] != agent:
+                    raise Conflict("该创建请求已用于其他 Agent，请重新打开新建表单。")
                 return existing[0], False
-            project = self.get_project(project_id)
+            directory = self.get_project(project_id)["directory"] if project_id else directory
+            if not directory:
+                raise ValueError("未分组终端需要工作目录")
             sequence = (
                 self.db.execute(
-                    "SELECT COUNT(*) FROM terminal_launches WHERE project_id=?", (project_id,)
+                    "SELECT COUNT(*) FROM terminal_launches WHERE project_id IS ?", (project_id,)
                 ).fetchone()[0]
                 + 1
             )
             self.db.execute(
                 "INSERT INTO terminal_launches(request_id,project_id,directory,display_name,"
-                "marker,created_at) VALUES(?,?,?,?,?,?)",
+                "marker,created_at,agent,startup_command) VALUES(?,?,?,?,?,?,?,?)",
                 (
                     request_id,
                     project_id,
-                    project["directory"],
+                    directory,
                     display_name or f"终端 {sequence}",
                     f"tam-{uuid.uuid4().hex}",
                     now_iso(),
+                    agent,
+                    startup_command,
                 ),
             )
         return self.get_launch(request_id), True
+
+    def get_close_request(self, request_id):
+        rows = self._rows("SELECT * FROM terminal_close_requests WHERE request_id=?", (request_id,))
+        if not rows:
+            raise NotFound("关闭请求不存在")
+        return rows[0]
+
+    def claim_close(self, terminal_id, request_id, identity):
+        with self.transaction():
+            rows = self._rows(
+                "SELECT * FROM terminal_close_requests WHERE request_id=?", (request_id,)
+            )
+            if rows:
+                if rows[0]["terminal_id"] != terminal_id:
+                    raise Conflict("关闭请求已用于其他终端")
+                return rows[0], False
+            if self._rows("SELECT 1 FROM tasks WHERE terminal_id=? AND reserved=1", (terminal_id,)):
+                raise Conflict("终端仍有任务占用，请先处理任务后再关闭。")
+            if terminal_id in self.capturing_windows:
+                raise Conflict("终端正在截取多屏，暂不能关闭。")
+            if self.closing_terminal(terminal_id):
+                raise Conflict("终端已在关闭中，请在电脑上检查窗口或关闭确认框。")
+            self.db.execute(
+                "INSERT INTO terminal_close_requests(request_id,terminal_id,identity,created_at) "
+                "VALUES(?,?,?,?)",
+                (request_id, terminal_id, json.dumps(identity), now_iso()),
+            )
+        return self.get_close_request(request_id), True
+
+    def closing_terminal(self, terminal_id):
+        return bool(
+            self._rows(
+                "SELECT 1 FROM terminal_close_requests WHERE terminal_id=? "
+                "AND status IN ('pending','requested','uncertain')",
+                (terminal_id,),
+            )
+        )
+
+    def finish_close(self, request_id, status, error=""):
+        with self.lock:
+            self.db.execute(
+                "UPDATE terminal_close_requests SET status=?,error=? WHERE request_id=?",
+                (status, error, request_id),
+            )
+        return self.get_close_request(request_id)
 
     def fail_launch(self, request_id, *, uncertain=False):
         with self.lock:
@@ -434,6 +526,8 @@ class Store:
             terminal = self.get_terminal(request.terminal_id)
             if request.terminal_id in self.capturing_windows:
                 raise Conflict("终端正在截取多屏截图，请稍后再发送任务。")
+            if self.closing_terminal(request.terminal_id):
+                raise Conflict("终端正在关闭，请先在电脑上确认窗口已关闭。")
             if not terminal["present"]:
                 raise Conflict("terminal is closed")
             task_id = request.task_id or uuid.uuid4().hex

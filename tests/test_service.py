@@ -74,7 +74,7 @@ def test_login_during_start_never_pastes_task(setup):
     backend.screen = Screen(text="OpenAI Codex\n›")
     ticks(manager, 4)
     assert store.get_task(task_id)["status"] == "NEEDS_MANUAL_CHECK"
-    assert backend.sent == ["codex"]
+    assert backend.sent == ["codex --no-alt-screen"]
 
 
 def test_approval_after_task_can_resume_and_complete(setup):

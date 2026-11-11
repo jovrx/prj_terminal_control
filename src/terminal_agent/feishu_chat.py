@@ -59,6 +59,8 @@ class FeishuChat:
     def submit_block_reason(self, terminal, agent):
         if not terminal.get("present", True) or not terminal.get("visible"):
             return "窗口已关闭或不可见，请重新选择终端。"
+        if self.store.closing_terminal(terminal["terminal_id"]):
+            return "终端正在关闭，请先在电脑上处理关闭提示，或确认保留后解除关闭保护。"
         task_id = terminal.get("current_task_id")
         if task_id:
             task = self.store.get_task(task_id)

@@ -55,7 +55,7 @@ def test_claude_catalog_and_more_command_are_bound_to_current_agent(cards_contex
     labels = [b["text"]["content"] for b in buttons(content)]
     assert "/help 使用帮助" in labels and "/review 审查代码" not in labels
     prefilled = click(
-        cards, settings, content, "填入所选命令", form="草稿", fields={"more_command": "/model"}
+        cards, settings, content, "填入所选命令", form="草稿", fields={"more_command": "4"}
     )["card"]["data"]
     assert input_value(prefilled) == "/model"
     denied = click(

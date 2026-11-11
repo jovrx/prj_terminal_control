@@ -575,6 +575,32 @@ def test_history_button_queues_then_captures_current_terminal_once(cards_context
     assert "3 屏" in content and "已回到底部" in content and "当前" in content
 
 
+def test_one_screen_capture_explains_missing_scrollback_and_codex_inline_mode(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import CaptureResult
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="single-only")
+    sent = []
+    cards.deliver_history_screenshot(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(
+            upload_image=lambda png: "image",
+            send_card=lambda chat, content, **kw: sent.append(content),
+        ),
+        SimpleNamespace(history_screenshot=lambda *args: CaptureResult(b"single", 1)),
+    )
+    text = json.dumps(sent[0], ensure_ascii=False)
+    assert "仅取得 1 屏" in text and "未生成多屏长图" in text
+    assert "--no-alt-screen" in text and "新建" in text
+    assert "已到历史顶部" not in text and "已回到底部" in text
+
+
 def test_result_history_is_current_capture_and_single_screenshot_stays_saved(cards_context):
     from types import SimpleNamespace
 

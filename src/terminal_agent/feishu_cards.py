@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from .command_catalog import CATEGORIES, input_kind, resets_context, shortcut_catalog
 from .feishu_chat import AGENTS, Conversation
+from .feishu_terminal_controls import TerminalControls
 from .models import TaskRequest
 from .scrollshot import RestoreError
 from .service import raw_window
@@ -112,6 +113,7 @@ def response(message, content=None, *, error=False):
 class FeishuCards:
     def __init__(self, chat, send, *, clock=time.time):
         self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
+        self.terminal_controls = TerminalControls(self)
 
     def _context(self, settings, user_id, chat_id, **values):
         token = secrets.token_hex(16)
@@ -122,8 +124,22 @@ class FeishuCards:
     def _bound(self, settings, user_id, chat_id):
         return self.store.feishu_bound(settings.app_id, user_id, chat_id)
 
+    def _project_text(self, terminal):
+        if terminal.get("project_id"):
+            try:
+                project = self.store.get_project(terminal["project_id"])
+                return f"项目：{project['name']}\n项目目录：{project['directory']}"
+            except NotFound:
+                pass
+        return "项目：未分组"
+
+    def _terminal_project_text(self, terminal_id):
+        return self._project_text(self.store.get_terminal(terminal_id))
+
     def _listing(self, settings, user_id, chat_id, page=0):
         rows = self.store.list_terminals()
+        project_order = {p["project_id"]: i for i, p in enumerate(self.store.list_projects())}
+        rows.sort(key=lambda r: project_order.get(r.get("project_id"), len(project_order)))
         session = self.chat.conversations.setdefault(
             (settings.app_id, user_id, chat_id), Conversation()
         )
@@ -140,7 +156,16 @@ class FeishuCards:
             targets={r["terminal_id"]: r["agent"] for r in shown},
         )
         elements = []
+        previous_project = object()
         for index, item in enumerate(shown, page * PAGE_SIZE + 1):
+            if item.get("project_id") != previous_project:
+                if elements:
+                    elements.append({"tag": "hr"})
+                heading = row(text_block("📁 " + self._project_text(item)))
+                heading["background_style"] = "grey-100"
+                elements.append(heading)
+                previous_project = item.get("project_id")
+            name = item.get("display_name") or item["title"] or item["terminal_id"]
             label = (
                 "已预留"
                 if item.get("current_task_id")
@@ -149,8 +174,7 @@ class FeishuCards:
             elements.append(
                 row(
                     text_block(
-                        f"{index}. {(item['title'] or item['terminal_id'])[:100]}\n"
-                        f"{AGENTS.get(item['agent'], '未识别')} · {label}"
+                        f"{index}. {name[:100]}\n{AGENTS.get(item['agent'], '未识别')} · {label}"
                     ),
                     button("选择此终端", token, "select", terminal_id=item["terminal_id"]),
                 )
@@ -158,6 +182,7 @@ class FeishuCards:
         if not shown:
             elements.append(text_block("当前没有可见终端，请在电脑上打开 Windows Terminal。"))
         controls = [
+            button("新建终端", token, "new_terminal"),
             button("刷新终端", token, "list", page=page),
             button("最近任务", token, "tasks"),
         ]
@@ -184,6 +209,7 @@ class FeishuCards:
             elements.append(
                 row(
                     text_block(
+                        f"{self._terminal_project_text(task['terminal_id'])}\n"
                         f"{task['task_id'][:12]} · "
                         f"{TASK_STATES.get(task['status'], task['status'])}"
                     ),
@@ -243,9 +269,14 @@ class FeishuCards:
         task_id="",
         category="native",
         submission_token="",
+        catalog=None,
     ):
         quick_tasks = [task.model_dump() for task in settings.quick_tasks]
-        catalog = shortcut_catalog(target["agent"], quick_tasks)
+        catalog = (
+            catalog
+            if catalog is not None
+            else shortcut_catalog(target["agent"], quick_tasks, settings.shortcut_catalogs)
+        )
         shortcuts = catalog[category]
         token = self._context(
             settings,
@@ -259,6 +290,7 @@ class FeishuCards:
             release_task_id=target.get("current_task_id"),
             shortcut_catalog=catalog,
             shortcut_category=category,
+            shortcut_options="index",
             draft=default,
             submission_token=submission_token or secrets.token_hex(16),
         )
@@ -266,6 +298,7 @@ class FeishuCards:
         available = not blocked
         elements = [
             text_block(
+                f"{self._project_text(target)}\n"
                 f"当前终端：{target['title'] or target['terminal_id']}\n"
                 f"{AGENTS.get(target['agent'], '未识别')} · "
                 f"{'可发送任务' if available else '暂不可发送：' + blocked}"
@@ -295,11 +328,6 @@ class FeishuCards:
             (str(index), item["label"]) for index, item in enumerate(shortcuts) if item.get("more")
         ]
         if more:
-            # Commands use their literal value; task templates use their pinned list index.
-            more = [
-                (shortcuts[int(index)]["instruction"] if category == "native" else index, label)
-                for index, label in more
-            ]
             controls.append(
                 row(
                     select(
@@ -342,8 +370,11 @@ class FeishuCards:
                 button("查看截图", token, "screenshot"),
                 button("多屏截图（最近3屏）", token, "history_screenshot"),
                 button("切换终端", token, "list"),
+                button("新建终端", token, "new_terminal"),
+                button("分配项目", token, "open_assign_project"),
             )
         )
+        elements.extend(self.terminal_controls.close_controls(target, token))
         elements.extend(
             self._release_control(
                 settings,
@@ -405,6 +436,7 @@ class FeishuCards:
                         "确认清空当前会话",
                         [
                             text_block(
+                                f"{self._project_text(target)}\n"
                                 f"终端：{target['title'] or target['terminal_id']}\n"
                                 f"命令：{instruction.strip()}"
                             ),
@@ -444,7 +476,7 @@ class FeishuCards:
             if not isinstance(value, dict):
                 raise ValueError("invalid action")
             form_action = re.fullmatch(
-                r"(submit|category|more|shortcut)_([0-9a-f]{32})(?:_(\d+))?",
+                r"(submit|category|more|shortcut|create_terminal|assign_project)_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name", ""),
             )
             operation = form_action[1] if form_action else value.get("action")
@@ -459,6 +491,10 @@ class FeishuCards:
                 or not self._bound(settings, user_id, chat_id)
             ):
                 return response("卡片已过期或此私聊未获授权，请发送「终端」重新打开。", error=True)
+            if handled := self.terminal_controls.handle(
+                settings, header, event, context, token, operation
+            ):
+                return handled
             if operation == "list":
                 page = value.get("page", 0)
                 if not isinstance(page, int) or isinstance(page, bool):
@@ -504,6 +540,7 @@ class FeishuCards:
                         "确认强制释放",
                         [
                             text_block(
+                                f"{self._project_text(terminal)}\n"
                                 f"终端：{terminal['title'] or task['terminal_id']}\n"
                                 f"任务：{task['task_id']}\n"
                                 f"状态：{TASK_STATES.get(task['status'], task['status'])}"
@@ -578,7 +615,12 @@ class FeishuCards:
                     else:
                         option = fields.get("more_command")
                         allowed = {
-                            (item["instruction"] if category == "native" else str(index)): item
+                            (
+                                item["instruction"]
+                                if category == "native"
+                                and context.get("shortcut_options") != "index"
+                                else str(index)
+                            ): item
                             for index, item in enumerate(shortcuts)
                             if item.get("more")
                         }
@@ -597,6 +639,7 @@ class FeishuCards:
                         category=category,
                         task_id=context.get("task_id", ""),
                         submission_token=context.get("submission_token", token),
+                        catalog=context.get("shortcut_catalog"),
                     ),
                 )
             if operation == "history_screenshot":
@@ -652,6 +695,9 @@ class FeishuCards:
                             if operation == "new_task"
                             else context.get("submission_token", token)
                         ),
+                        catalog=None
+                        if operation == "new_task"
+                        else context.get("shortcut_catalog"),
                     ),
                 )
             raise ValueError("unknown action")
@@ -711,6 +757,7 @@ class FeishuCards:
         )
         elements = [
             text_block(
+                f"{self._project_text(terminal)}\n"
                 f"目标：{terminal['title'] or task['terminal_id']} · "
                 f"{AGENTS.get(task['agent'], task['agent'])}"
             ),
@@ -747,8 +794,11 @@ class FeishuCards:
                 button("多屏截图（最近3屏）", token, "history_screenshot"),
                 button("新任务", token, "new_task"),
                 button("切换终端", token, "list"),
+                button("新建终端", token, "new_terminal"),
+                button("分配项目", token, "open_assign_project"),
             )
         )
+        elements.extend(self.terminal_controls.close_controls(terminal, token))
         elements.extend(
             self._release_control(settings, user_id, chat_id, task_id, task["terminal_id"], token)
         )
@@ -844,6 +894,7 @@ class FeishuCards:
             content = card(
                 "终端截图",
                 [
+                    text_block(self._terminal_project_text(context["terminal_id"])),
                     text_block("已保存的任务结果" if saved_result else "当前终端画面"),
                     {
                         "tag": "img",
@@ -897,14 +948,28 @@ class FeishuCards:
             image_key = notifier.upload_image(result.png)
             if not authorized():
                 return
+            if result.pages == 1:
+                description = (
+                    "仅取得 1 屏，未生成多屏长图，已回到底部。\n"
+                    "Windows 当前没有提供更早的可滚动历史，也可能是当前历史不足一屏。"
+                )
+                if context["agent"] == "codex":
+                    description += (
+                        "\nCodex 全屏模式不保留终端滚动历史；请在后台 Codex 启动命令加入 "
+                        "--no-alt-screen，再新建 Codex 终端。已有会话未保留的历史无法补截。"
+                    )
+            else:
+                description = (
+                    f"当前终端最近 {result.pages} 屏，按从上到下排列，已回到底部。\n"
+                    "这是当前窗口的历史画面，可能包含此前任务内容。"
+                )
+                if result.pages == 2:
+                    description += "\n已到历史顶部。"
             content = card(
-                "终端多屏长截图",
+                "终端截图（仅1屏）" if result.pages == 1 else "终端多屏长截图",
                 [
-                    text_block(
-                        f"当前终端最近 {result.pages} 屏，按从上到下排列，已回到底部。\n"
-                        "这是当前窗口的历史画面，可能包含此前任务内容。"
-                        + ("\n已到历史顶部或当前没有更多可滚动画面。" if result.pages < 3 else "")
-                    ),
+                    text_block(self._terminal_project_text(context["terminal_id"])),
+                    text_block(description),
                     {
                         "tag": "img",
                         "img_key": image_key,

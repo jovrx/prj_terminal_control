@@ -12,7 +12,7 @@ uia_timeout_seconds = 10
 paste_settle_seconds = 0.5
 
 # Single-line commands, using the same PATH as the target shell.
-codex_command = "codex"
+codex_command = "codex --no-alt-screen"
 claude_command = "claude"
 
 [feishu]

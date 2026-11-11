@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from .config import FeishuSettings, QuickTask
+from .command_catalog import editable_catalogs
+from .config import FeishuSettings, QuickTask, ShortcutCatalogs
 from .storage import Conflict
 
 SECRET_KEYS = {"app_secret", "verification_token", "encrypt_key", "webhook_url", "webhook_secret"}
@@ -30,6 +31,7 @@ class FeishuPatch(BaseModel):
     webhook_url: str | None = Field(default=None, max_length=2048, repr=False)
     webhook_secret: str | None = Field(default=None, max_length=2048, repr=False)
     quick_tasks: list[QuickTask] | None = Field(default=None, max_length=6)
+    shortcut_catalogs: ShortcutCatalogs | None = None
 
     @field_validator("allowed_users", "allowed_chats")
     @classmethod
@@ -85,6 +87,7 @@ def restore_feishu(settings, store):
 
 def public_feishu(settings):
     data = settings.model_dump(exclude=SECRET_KEYS)
+    data["shortcut_catalogs"] = editable_catalogs(settings)
     data.update({f"{key}_configured": bool(getattr(settings, key)) for key in SECRET_KEYS})
     data["webhook_configured"] = bool(settings.webhook_url)
     data["allowed_user_count"] = len(settings.allowed_users)

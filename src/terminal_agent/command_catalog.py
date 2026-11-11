@@ -34,7 +34,40 @@ def resets_context(instruction):
     return bool(words) and words[0] in {"/clear", "/new"}
 
 
-def shortcut_catalog(agent, quick_tasks):
+def editable_catalogs(settings):
+    configured = settings.shortcut_catalogs
+    if configured is not None:
+        return configured.model_dump() if hasattr(configured, "model_dump") else configured
+    return {
+        agent: {
+            category: [
+                {"label": item["label"], "instruction": item["instruction"]} for item in items
+            ]
+            for category, items in shortcut_catalog(
+                agent, [task.model_dump() for task in settings.quick_tasks]
+            ).items()
+        }
+        for agent in NATIVE
+    }
+
+
+def shortcut_catalog(agent, quick_tasks, configured=None):
+    if agent not in NATIVE:
+        return {category: [] for category in CATEGORIES}
+    if configured is not None:
+        configured = configured.model_dump() if hasattr(configured, "model_dump") else configured
+        return {
+            category: [
+                {
+                    "label": item["label"],
+                    "instruction": item["instruction"],
+                    "reset": resets_context(item["instruction"]),
+                    "more": index >= 4 and not resets_context(item["instruction"]),
+                }
+                for index, item in enumerate(items)
+            ]
+            for category, items in configured[agent].items()
+        }
     native = [
         {
             "label": f"{command} {label}",

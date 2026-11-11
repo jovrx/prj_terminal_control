@@ -1,5 +1,6 @@
 """Native Windows boundary. No keyboard operations occur on import or during discovery."""
 
+import base64
 import ctypes
 import json
 import logging
@@ -44,6 +45,10 @@ class InputError(Exception):
     pass
 
 
+class CloseUncertain(InputError):
+    pass
+
+
 def same_window(expected: RawWindow, actual: RawWindow) -> bool:
     return (
         expected.hwnd == actual.hwnd
@@ -70,9 +75,19 @@ class WindowsBackend:
         self.uia_timeout = uia_timeout
         self.paste_settle = paste_settle
 
-    def launch_terminal(self, directory, marker):
+    def launch_terminal(self, directory, marker, command=None):
         if sys.platform != "win32":
             raise RuntimeError("Windows is required for the native backend")
+        startup = []
+        if command is not None:
+            if not command.strip() or any(ord(c) < 32 for c in command):
+                raise ValueError("Agent 启动命令必须是非空单行命令")
+            literal_directory = directory.replace("'", "''")
+            script = f"Set-Location -LiteralPath '{literal_directory}' -ErrorAction Stop\n{command}"
+            startup = [
+                "-EncodedCommand",
+                base64.b64encode(script.encode("utf-16-le")).decode("ascii"),
+            ]
         subprocess.run(
             [
                 "wt.exe",
@@ -87,6 +102,7 @@ class WindowsBackend:
                 "powershell.exe",
                 "-NoLogo",
                 "-NoExit",
+                *startup,
             ],
             check=True,
             timeout=5,
@@ -148,6 +164,58 @@ class WindowsBackend:
             return expected.window_token > 0 and same_window(expected, self._window(expected.hwnd))
         except Exception:
             return False
+
+    def window_gone(self, expected):
+        import psutil
+        import win32gui
+        import win32process
+
+        try:
+            if not win32gui.IsWindow(expected.hwnd):
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(expected.hwnd)
+            return (
+                pid != expected.pid
+                or psutil.Process(pid).create_time() != expected.process_created
+                or (0 < read_window_token(expected.hwnd) != expected.window_token)
+            )
+        except Exception:
+            return False
+
+    def close_terminal(self, window):
+        with INPUT_LOCK:
+            if not self.validate(window):
+                raise InputError("关闭目标窗口身份已变化。")
+            args = [
+                sys.executable,
+                "-m",
+                "terminal_agent.close_probe",
+                str(window.hwnd),
+                str(window.pid),
+                str(window.process_created),
+                str(window.window_token),
+                window.process_name,
+                str(time.time() + 10),
+            ]
+            try:
+                result = subprocess.run(
+                    args,
+                    capture_output=True,
+                    timeout=10,
+                    check=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                metadata = json.loads(result.stdout.splitlines()[-1])
+                if metadata.get("requested") is not True:
+                    raise CloseUncertain("关闭结果未确认。")
+            except subprocess.TimeoutExpired as exc:
+                raise CloseUncertain("关闭请求超时，结果未确认。") from exc
+            except subprocess.CalledProcessError as exc:
+                if b'"attempting":true' in (exc.stdout or b""):
+                    raise CloseUncertain("关闭结果未确认。") from exc
+                raise InputError("无法安全关闭目标窗口。") from exc
+            except (ValueError, IndexError) as exc:
+                raise CloseUncertain("关闭结果未确认。") from exc
 
     def capture(self, window) -> Screen:
         if not self.validate(window):

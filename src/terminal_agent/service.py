@@ -1,3 +1,4 @@
+import json
 import logging
 import subprocess
 import threading
@@ -10,7 +11,7 @@ from .detector import Detector
 from .models import Agent, Observation, RawWindow, ScreenState, Status
 from .projects import normalize_directory
 from .storage import Conflict, Store
-from .windows import InputError
+from .windows import CloseUncertain, InputError, same_window
 
 log = logging.getLogger(__name__)
 
@@ -52,26 +53,133 @@ class Manager:
 
     def refresh(self):
         with self.lock:
-            return self.store.sync_windows(self.backend.enumerate())
+            terminals = self.store.sync_windows(self.backend.enumerate())
+            if hasattr(self.backend, "window_gone"):
+                for request in self.store._rows(
+                    "SELECT * FROM terminal_close_requests "
+                    "WHERE status IN ('pending','requested','uncertain')"
+                ):
+                    if self.backend.window_gone(RawWindow(**json.loads(request["identity"]))):
+                        self.store.finish_close(request["request_id"], "closed")
+            return terminals
 
-    def create_terminal(self, project_id, request_id, display_name=None):
+    def create_terminal(
+        self,
+        project_id,
+        request_id,
+        display_name=None,
+        *,
+        directory=None,
+        expected_directory=None,
+        guard=None,
+        agent=None,
+    ):
+        if agent not in (None, "codex", "claude"):
+            raise ValueError("不支持的 Agent 类型")
         # Only launch starts serialize. Sampling does not wait for wt.exe to return.
         with self.launch_lock:
             with self.lock:
+                if guard is not None and not guard():
+                    raise Conflict("终端操作已过期或授权已撤销。")
                 existing = self.store._rows(
                     "SELECT * FROM terminal_launches WHERE request_id=?", (request_id,)
                 )
                 if not existing:
-                    normalize_directory(self.store.get_project(project_id)["directory"])
-                launch, new = self.store.reserve_launch(project_id, request_id, display_name)
+                    directory, _ = normalize_directory(
+                        self.store.get_project(project_id)["directory"] if project_id else directory
+                    )
+                    if expected_directory is not None and directory != expected_directory:
+                        raise Conflict("项目目录已变化，请重新选择项目后创建终端。")
+                launch, new = self.store.reserve_launch(
+                    project_id,
+                    request_id,
+                    display_name,
+                    directory=directory,
+                    agent=agent,
+                    startup_command=getattr(self.settings, f"{agent}_command") if agent else "",
+                )
             if new:
                 try:
-                    self.backend.launch_terminal(launch["directory"], launch["marker"])
+                    if launch["agent"]:
+                        self.backend.launch_terminal(
+                            launch["directory"], launch["marker"], command=launch["startup_command"]
+                        )
+                    else:
+                        self.backend.launch_terminal(launch["directory"], launch["marker"])
                 except subprocess.TimeoutExpired:
                     self.store.fail_launch(request_id, uncertain=True)
                 except (OSError, subprocess.SubprocessError):
                     self.store.fail_launch(request_id)
             return self.store.get_launch(request_id)
+
+    def close_terminal(self, terminal_id, request_id, identity, *, guard=None):
+        with self.lock:
+            if guard is not None and not guard():
+                raise Conflict("终端操作已过期或授权已撤销。")
+            existing = self.store._rows(
+                "SELECT * FROM terminal_close_requests WHERE request_id=?", (request_id,)
+            )
+            if existing:
+                if existing[0]["terminal_id"] != terminal_id:
+                    raise Conflict("关闭请求已用于其他终端")
+                return existing[0]
+            terminal = self.store.get_terminal(terminal_id)
+            expected = RawWindow(**identity)
+            if not terminal["present"] or not same_window(expected, raw_window(terminal)):
+                raise Conflict("终端已关闭或窗口身份已变化，请重新选择。")
+            request, new = self.store.claim_close(terminal_id, request_id, identity)
+            if not new:
+                return request
+            try:
+                self.backend.close_terminal(expected)
+            except CloseUncertain:
+                return self.store.finish_close(
+                    request_id, "uncertain", "关闭结果尚未确认，请在电脑上检查；不会自动重试。"
+                )
+            except (InputError, OSError):
+                return self.store.finish_close(
+                    request_id,
+                    "rejected",
+                    "无法安全关闭：请确认窗口只有一个标签和窗格、没有弹窗且身份未变化。",
+                )
+            except Exception:
+                return self.store.finish_close(
+                    request_id, "uncertain", "关闭结果尚未确认，请在电脑上检查；不会自动重试。"
+                )
+            return self.store.finish_close(request_id, "requested")
+
+    def recover_close(self, terminal_id, request_id, identity, *, guard=None):
+        with self.lock:
+            if guard is not None and not guard():
+                raise Conflict("操作已过期或授权已撤销。")
+            request = self.store.get_close_request(request_id)
+            expected = RawWindow(**identity)
+            terminal = self.store.get_terminal(terminal_id)
+            if (
+                request["terminal_id"] != terminal_id
+                or request["status"] not in {"pending", "requested", "uncertain"}
+                or not terminal["present"]
+                or not same_window(expected, raw_window(terminal))
+                or not same_window(expected, RawWindow(**json.loads(request["identity"])))
+            ):
+                raise Conflict("关闭保护状态或窗口身份已变化，请刷新。")
+            age = (
+                datetime.now().astimezone() - datetime.fromisoformat(request["created_at"])
+            ).total_seconds()
+            if age < 30:
+                raise Conflict("关闭请求仍可能处理，请等待30秒后，在电脑取消关闭提示再解除保护。")
+            screen = self.backend.capture(expected)
+            observation = self.detector.detect(screen)
+            if (
+                not screen.readable
+                or screen.tabs != 1
+                or screen.panes != 1
+                or screen.blocked
+                or observation.state != ScreenState.READY
+                or observation.confidence < self.settings.minimum_confidence
+            ):
+                raise Conflict("请先在电脑上取消关闭提示，并确认终端输入区空闲。")
+            return self.store.finish_close(request_id, "cancelled")
 
     def history_screenshot(self, terminal_id, agent):
         with self.lock:
@@ -87,6 +195,7 @@ class Manager:
                     or terminal["screen_state"] != ScreenState.READY
                     or terminal["confidence"] < self.settings.minimum_confidence
                     or terminal["current_task_id"]
+                    or self.store.closing_terminal(terminal_id)
                 ):
                     raise Conflict("多屏截图需要终端空闲、没有任务占用，请稍后刷新再试。")
                 try:

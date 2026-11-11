@@ -15,6 +15,25 @@ class QuickTask(BaseModel):
     instruction: str = Field(min_length=1, max_length=1000)
 
 
+class Shortcut(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    label: str = Field(min_length=1, max_length=40)
+    instruction: str = Field(min_length=1, max_length=1000)
+
+
+class ShortcutGroups(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    native: list[Shortcut] = Field(max_length=12)
+    tasks: list[Shortcut] = Field(max_length=12)
+    git: list[Shortcut] = Field(max_length=12)
+
+
+class ShortcutCatalogs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    codex: ShortcutGroups
+    claude: ShortcutGroups
+
+
 def default_quick_tasks():
     return [
         QuickTask(
@@ -42,6 +61,7 @@ class FeishuSettings(BaseModel):
     receive_id: str = ""
     receive_id_type: str = "chat_id"
     quick_tasks: list[QuickTask] = Field(default_factory=default_quick_tasks, max_length=6)
+    shortcut_catalogs: ShortcutCatalogs | None = None
     signature_max_age_seconds: int = Field(default=300, ge=30, le=3600)
 
     @model_validator(mode="after")
@@ -69,7 +89,7 @@ class Settings(BaseModel):
     minimum_confidence: float = Field(default=0.9, ge=0.9, le=1)
     uia_timeout_seconds: float = Field(default=10, ge=1, le=30)
     paste_settle_seconds: float = Field(default=0.5, ge=0.2, le=5)
-    codex_command: str = "codex"
+    codex_command: str = "codex --no-alt-screen"
     claude_command: str = "claude"
     detector_rules: dict[str, str] = Field(default_factory=dict)
     feishu: FeishuSettings = Field(default_factory=FeishuSettings)

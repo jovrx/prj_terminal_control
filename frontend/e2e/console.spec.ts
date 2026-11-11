@@ -53,6 +53,18 @@ const preferences = {
     allowed_chat_count: 0,
     events_configured: false,
     quick_tasks: [{ label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
+    shortcut_catalogs: {
+      codex: {
+        native: [{ label: '/compact 压缩上下文', instruction: '/compact' }],
+        tasks: [{ label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
+        git: [{ label: 'git status 查看状态', instruction: '请检查当前项目 Git 状态。' }],
+      },
+      claude: {
+        native: [{ label: '/help 使用帮助', instruction: '/help' }],
+        tasks: [{ label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
+        git: [{ label: 'git diff 查看差异', instruction: '请检查当前项目 Git 差异。' }],
+      },
+    },
   },
 }
 
@@ -733,22 +745,82 @@ test('select long connection and save without webhook credentials', async ({ pag
   await expect(page.getByRole('button', { name: '已复制绑定命令' })).toBeVisible()
 })
 
-test('edit Feishu quick tasks and keep draft across polling', async ({ page }) => {
+test('edit every Feishu shortcut category for both agents and persist drafts', async ({ page }) => {
   const api = await backend(page)
   await login(page)
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByLabel('快捷任务 1 名称').fill('检查修改')
-  await page.getByLabel('快捷任务 1 内容').fill('检查 Git 修改，汇报问题。')
-  await page.getByRole('button', { name: '添加快捷任务' }).click()
-  await page.getByLabel('快捷任务 2 名称').fill('构建项目')
-  await page.getByLabel('快捷任务 2 内容').fill('构建当前项目并汇报结果。')
+  for (const agent of ['Codex', 'Claude']) {
+    await page
+      .locator('.el-select')
+      .filter({ has: page.getByRole('combobox', { name: '快捷项 Agent' }) })
+      .click()
+    await page.getByRole('option', { name: agent, exact: true }).click()
+    for (const category of ['原生命令', '常用任务', 'Git']) {
+      await page
+        .locator('.el-select')
+        .filter({ has: page.getByRole('combobox', { name: '快捷项分类' }) })
+        .click()
+      await page.getByRole('option', { name: category, exact: true }).click()
+      await page.getByLabel('快捷项 1 名称', { exact: true }).fill(`${agent}${category}`)
+      await page
+        .getByLabel('快捷项 1 内容', { exact: true })
+        .fill(`${agent} 已修改的${category}内容`)
+    }
+  }
   await page.waitForResponse((response) => response.url().endsWith('/api/settings'))
-  await expect(page.getByLabel('快捷任务 1 名称')).toHaveValue('检查修改')
+  await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveValue('ClaudeGit')
   await page.getByRole('button', { name: '保存飞书配置' }).click()
-  expect(api.changes[0]).toMatchObject({
-    quick_tasks: [
-      { label: '检查修改', instruction: '检查 Git 修改，汇报问题。' },
-      { label: '构建项目', instruction: '构建当前项目并汇报结果。' },
-    ],
+  await expect(page.getByText('飞书配置已保存', { exact: false })).toBeVisible()
+  const saved = api.changes[0].shortcut_catalogs as Record<string, Record<string, unknown[]>>
+  for (const agent of ['codex', 'claude']) {
+    for (const [key, label] of [
+      ['native', '原生命令'],
+      ['tasks', '常用任务'],
+      ['git', 'Git'],
+    ]) {
+      const name = agent === 'codex' ? 'Codex' : 'Claude'
+      expect(saved[agent][key]).toEqual([
+        { label: `${name}${label}`, instruction: `${name} 已修改的${label}内容` },
+      ])
+    }
+  }
+  await page.reload()
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveValue('Codex原生命令')
+})
+
+test('empty shortcut group stays empty after save and allows adding a new command', async ({
+  page,
+}) => {
+  const api = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '删除此快捷项', exact: true }).click()
+  await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: '保存飞书配置' }).click()
+  await expect(page.getByText('飞书配置已保存', { exact: false })).toBeVisible()
+  expect(api.changes[0]).toMatchObject({ shortcut_catalogs: { codex: { native: [] } } })
+  await page.getByRole('button', { name: '添加快捷项', exact: true }).click()
+  await page.getByLabel('快捷项 1 名称', { exact: true }).fill('自定义状态')
+  await page.getByLabel('快捷项 1 内容', { exact: true }).fill('/status')
+  await page.getByRole('button', { name: '保存飞书配置' }).click()
+  await expect(page.getByText('飞书配置已保存', { exact: false })).toBeVisible()
+  expect(api.changes[1]).toMatchObject({
+    shortcut_catalogs: { codex: { native: [{ label: '自定义状态', instruction: '/status' }] } },
   })
+})
+
+test('failed shortcut save preserves the edited draft', async ({ page }) => {
+  await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByLabel('快捷项 1 名称', { exact: true }).fill('待保存的名称')
+  await page.getByLabel('快捷项 1 内容', { exact: true }).fill('/compact 保留错误')
+  await page.route('**/api/settings/feishu', (route) =>
+    route.fulfill({ status: 422, json: { detail: '配置验证未通过' } }),
+  )
+  await page.getByRole('button', { name: '保存飞书配置' }).click()
+  await expect(page.getByText('配置验证未通过', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveValue('待保存的名称')
+  await expect(page.getByLabel('快捷项 1 内容', { exact: true })).toHaveValue('/compact 保留错误')
 })

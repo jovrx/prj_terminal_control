@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -62,6 +63,7 @@ class TerminalLaunchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     display_name: str | None = Field(default=None, min_length=1, max_length=100)
+    agent: Literal["codex", "claude"] | None = None
 
     @field_validator("display_name")
     @classmethod
