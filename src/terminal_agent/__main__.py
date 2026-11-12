@@ -7,13 +7,37 @@ from pathlib import Path
 from .config import load_settings
 
 
+def configure_logging(*, console=True):
+    Path("logs").mkdir(exist_ok=True)
+    filename = "terminal-agent.log" if console else "terminal-agent-tray.log"
+    handlers = [
+        RotatingFileHandler(
+            Path("logs") / filename, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+    ]
+    if console:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=handlers,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Windows Terminal AI Agent manager")
-    parser.add_argument("command", choices=["serve", "diagnose"], nargs="?", default="serve")
+    parser.add_argument(
+        "command", choices=["serve", "diagnose", "tray"], nargs="?", default="serve"
+    )
     parser.add_argument(
         "--config", type=Path, help="TOML settings; credentials come from environment"
     )
     args = parser.parse_args()
+    if args.command == "tray":
+        from .tray import run_tray
+
+        run_tray(args.config)
+        return
     settings = load_settings(args.config)
     if args.command == "diagnose":
         from .detector import Detector
@@ -48,17 +72,7 @@ def main():
         return
     if len(settings.api_token) < 32:
         parser.error("Set TERMINAL_AGENT_API_TOKEN to a random token of at least 32 characters")
-    Path("logs").mkdir(exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[
-            logging.StreamHandler(),
-            RotatingFileHandler(
-                "logs/terminal-agent.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
-            ),
-        ],
-    )
+    configure_logging()
     import uvicorn
 
     from .api import create_app

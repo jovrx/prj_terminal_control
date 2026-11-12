@@ -20,6 +20,21 @@ $env:TERMINAL_AGENT_API_TOKEN = .venv\Scripts\python -c "import secrets; print(s
 .venv\Scripts\python -m terminal_agent serve --config config.local.toml
 ```
 
+### 托盘常驻启动
+
+安装完成并配置好 `config.local.toml` 后，可双击项目根目录的 `start-tray.pyw`。也可运行：
+
+```powershell
+.venv\Scripts\pythonw.exe -m terminal_agent tray --config config.local.toml
+# 安装后还提供无控制台入口：terminal-agent-tray --config config.local.toml
+```
+
+托盘菜单可「打开管理界面」、查看运行状态、重试连接/启动服务、打开日志目录或退出；双击图标也会打开默认浏览器中的 Web 管理界面，关闭浏览器后托盘与服务继续运行。Web 登录仍使用原 API token，浏览器地址不携带令牌。
+
+托盘从配置文件所在目录读写相对数据库和日志。若服务已运行，托盘只连接它，退出菜单显示「退出托盘（服务继续运行）」；若服务由托盘启动，退出前会提醒并确认停止管理服务，等待正在处理的操作清理完毕，终端窗口及其进程继续运行。重复启动不会创建第二个托盘或自动化服务。认证失败、地址被其他服务占用或连接异常会显示状态，可检查配置和日志后重试。
+
+托盘运行在当前用户的交互桌面；本次不自动注册开机自启。已有命令行 `serve` 和 `diagnose` 用法保留。
+
 打开 <http://127.0.0.1:8765/>，输入 API token 进入中文控制台。可查看工作台总览、终端状态、任务记录与详情，创建任务、取消跟踪、确认释放窗口，以及保存运行设置。令牌仅存于当前标签页的 `sessionStorage`，退出登录时清除。未知、占用、置信度不足或采样过期的终端禁止提交任务；连接中断时保留上次同步数据并禁用写操作。
 
 检测到任务完成（例如新增 `Worked for …` 且连续确认输入区空闲）后，自动截取对应 Terminal 窗口。在任务详情的「完成时的终端截图」查看，点击图片放大，或下载 PNG；文字摘要折叠为补充。截图仅包含完成时窗口可见区域，不拼接滚动历史。旧任务不会补拍；窗口最小化、隐藏或采集失败时会显示未保存提示，已确认的完成状态不受影响。
