@@ -157,9 +157,15 @@ async function backend(
       Object.assign(currentTerminal, route.request().postDataJSON())
       return route.fulfill({ json: currentTerminal })
     }
-    if (path === '/api/settings/feishu/pairing' && route.request().method() === 'POST')
+    if (path.endsWith('/pairing') && route.request().method() === 'POST')
       return route.fulfill({ json: { command: '绑定 0123456789AB' } })
-    if (path === '/api/settings/feishu') {
+    if (
+      [
+        '/api/settings/feishu',
+        '/api/settings/feishu/bots/default',
+        '/api/settings/feishu/shared',
+      ].includes(path)
+    ) {
       const change = route.request().postDataJSON()
       changes.push(change)
       feishu = {
@@ -647,15 +653,79 @@ test('failed terminal screenshot has a clear fallback', async ({ page }) => {
   await expect(page.getByText('终端截图未能保存，请到对应终端查看实际输出。')).toBeVisible()
 })
 
+test('channels menu separates Feishu from runtime settings and survives reload', async ({
+  page,
+}) => {
+  await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '运行设置', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '本地服务', exact: true })).toBeVisible()
+  await expect(page.getByLabel('App ID', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: '飞书机器人', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await expect(page).toHaveURL(/#channels$/)
+  await expect(page.getByRole('heading', { name: '渠道', exact: true })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '飞书', exact: true })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
+  await expect(page.getByRole('heading', { name: '飞书机器人', exact: true })).toBeVisible()
+  await expect(page.getByLabel('App ID', { exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '运行设置', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '新建任务', exact: true })).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: '渠道', exact: true })).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.getByRole('tab', { name: '飞书', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+})
+
+test('legacy Feishu bookmark opens channels after authentication', async ({ page }) => {
+  await backend(page)
+  await page.goto('/#feishu-configuration')
+  await page.getByLabel('访问令牌').fill('browser-test-token')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await expect(page.getByRole('heading', { name: '渠道', exact: true })).toBeVisible()
+  await expect(page.getByLabel('App ID', { exact: true })).toBeVisible()
+  await expect(page).toHaveURL(/#channels$/)
+})
+
+test('channels retain active task and offline write restrictions', async ({ page }) => {
+  const api = await backend(page)
+  await login(page)
+  api.tasks.push({
+    task_id: 'active',
+    status: 'RUNNING',
+    terminal_id: 'terminal-codex',
+    reserved: 1,
+  })
+  await page.waitForResponse((response) => response.url().endsWith('/api/tasks?limit=1000'))
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeDisabled()
+  api.tasks.splice(0)
+  await page.waitForResponse((response) => response.url().endsWith('/api/settings'))
+  await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeEnabled({
+    timeout: 12000,
+  })
+  api.goOffline()
+  await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeDisabled({
+    timeout: 12000,
+  })
+  expect(api.changes).toHaveLength(0)
+})
+
 test('configure Feishu task reception, keep secrets blank and build terminal message', async ({
   page,
 }) => {
   const api = await backend(page)
   await login(page)
-  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
   await page.getByLabel('App ID', { exact: true }).fill('cli_test')
   await page.getByLabel('Verification Token', { exact: true }).fill('browser-verify-secret')
   await page.getByLabel('Encrypt Key', { exact: true }).fill('browser-encrypt-secret')
+  await expect(page.getByLabel('授权用户 open_id')).toBeHidden()
+  await page.getByText('授权名单与回调说明', { exact: true }).click()
   await page.getByLabel('授权用户 open_id').fill('ou_alice\nou_bob')
   await page.getByLabel('授权群 chat_id').fill('oc_team')
   await page.getByLabel('公网 HTTPS 回调地址').fill('https://agent.example.com/feishu/events')
@@ -673,8 +743,10 @@ test('configure Feishu task reception, keep secrets blank and build terminal mes
     'placeholder',
     '已配置，留空保持不变',
   )
+  await page.getByText('按模板直接发送任务', { exact: true }).first().click()
   await expect(page.locator('.feishu-command')).toContainText('Terminal：terminal-codex')
   await expect(page.locator('.feishu-command')).toContainText('Agent：codex')
+  await page.getByText('接入指引', { exact: true }).click()
   await expect(page.getByText('im.message.receive_v1', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
   await expect.poll(() => api.changes.length).toBe(2)
@@ -694,22 +766,21 @@ test('configure Feishu task reception, keep secrets blank and build terminal mes
 test('notification draft without App ID is not marked configured', async ({ page }) => {
   await backend(page, { notificationDraft: true })
   await login(page)
-  await page.getByRole('button', { name: '设置', exact: true }).click()
-  await expect(page.locator('.integration-row').filter({ hasText: '消息通知' })).toContainText(
-    '未配置',
-  )
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await expect(page.locator('.feishu-bot-list')).toContainText('待配置')
 })
 
 test('select long connection and save without webhook credentials', async ({ page }) => {
   const api = await backend(page)
   await login(page)
-  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
   await page.getByRole('combobox', { name: '接收方式' }).press('Enter')
   await page.getByRole('option', { name: '长连接（无需公网回调）' }).click()
   await expect(page.getByLabel('公网 HTTPS 回调地址')).toHaveCount(0)
   await expect(page.getByLabel('Verification Token', { exact: true })).toHaveCount(0)
   await page.getByLabel('App ID', { exact: true }).fill('cli_test')
   await page.getByLabel('App Secret', { exact: true }).fill('fixture-secret')
+  await page.getByText('授权名单与回调说明', { exact: true }).click()
   await page.getByLabel('授权用户 open_id').fill('ou_test')
   await page.getByRole('button', { name: '保存飞书配置' }).click()
   await expect(page.getByText('已连接飞书', { exact: true })).toBeVisible()
@@ -748,7 +819,8 @@ test('select long connection and save without webhook credentials', async ({ pag
 test('edit every Feishu shortcut category for both agents and persist drafts', async ({ page }) => {
   const api = await backend(page)
   await login(page)
-  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await page.getByText('共用快捷命令', { exact: true }).click()
   for (const agent of ['Codex', 'Claude']) {
     await page
       .locator('.el-select')
@@ -769,8 +841,8 @@ test('edit every Feishu shortcut category for both agents and persist drafts', a
   }
   await page.waitForResponse((response) => response.url().endsWith('/api/settings'))
   await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveValue('ClaudeGit')
-  await page.getByRole('button', { name: '保存飞书配置' }).click()
-  await expect(page.getByText('飞书配置已保存', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: '保存共用快捷命令' }).click()
+  await expect(page.getByText('共用快捷命令已保存', { exact: false })).toBeVisible()
   const saved = api.changes[0].shortcut_catalogs as Record<string, Record<string, unknown[]>>
   for (const agent of ['codex', 'claude']) {
     for (const [key, label] of [
@@ -785,7 +857,8 @@ test('edit every Feishu shortcut category for both agents and persist drafts', a
     }
   }
   await page.reload()
-  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await page.getByText('共用快捷命令', { exact: true }).click()
   await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveValue('Codex原生命令')
 })
 
@@ -794,17 +867,18 @@ test('empty shortcut group stays empty after save and allows adding a new comman
 }) => {
   const api = await backend(page)
   await login(page)
-  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await page.getByText('共用快捷命令', { exact: true }).click()
   await page.getByRole('button', { name: '删除此快捷项', exact: true }).click()
   await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveCount(0)
-  await page.getByRole('button', { name: '保存飞书配置' }).click()
-  await expect(page.getByText('飞书配置已保存', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: '保存共用快捷命令' }).click()
+  await expect(page.getByText('共用快捷命令已保存', { exact: false })).toBeVisible()
   expect(api.changes[0]).toMatchObject({ shortcut_catalogs: { codex: { native: [] } } })
   await page.getByRole('button', { name: '添加快捷项', exact: true }).click()
   await page.getByLabel('快捷项 1 名称', { exact: true }).fill('自定义状态')
   await page.getByLabel('快捷项 1 内容', { exact: true }).fill('/status')
-  await page.getByRole('button', { name: '保存飞书配置' }).click()
-  await expect(page.getByText('飞书配置已保存', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: '保存共用快捷命令' }).click()
+  await expect(page.getByText('共用快捷命令已保存', { exact: false })).toBeVisible()
   expect(api.changes[1]).toMatchObject({
     shortcut_catalogs: { codex: { native: [{ label: '自定义状态', instruction: '/status' }] } },
   })
@@ -813,14 +887,118 @@ test('empty shortcut group stays empty after save and allows adding a new comman
 test('failed shortcut save preserves the edited draft', async ({ page }) => {
   await backend(page)
   await login(page)
-  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await page.getByText('共用快捷命令', { exact: true }).click()
   await page.getByLabel('快捷项 1 名称', { exact: true }).fill('待保存的名称')
   await page.getByLabel('快捷项 1 内容', { exact: true }).fill('/compact 保留错误')
-  await page.route('**/api/settings/feishu', (route) =>
+  await page.route('**/api/settings/feishu/shared', (route) =>
     route.fulfill({ status: 422, json: { detail: '配置验证未通过' } }),
   )
-  await page.getByRole('button', { name: '保存飞书配置' }).click()
+  await page.getByRole('button', { name: '保存共用快捷命令' }).click()
   await expect(page.getByText('配置验证未通过', { exact: true })).toBeVisible()
   await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveValue('待保存的名称')
   await expect(page.getByLabel('快捷项 1 内容', { exact: true })).toHaveValue('/compact 保留错误')
+})
+
+test('multiple Feishu bots preserve independent drafts and manage a second bot', async ({
+  page,
+}, testInfo) => {
+  await backend(page)
+  let bots = [
+    { ...preferences.feishu, bot_id: 'default', name: '默认机器人', enabled: true },
+    {
+      ...preferences.feishu,
+      bot_id: 'bot-two',
+      name: '研发机器人',
+      enabled: true,
+      event_transport: 'websocket',
+      app_id: 'cli_two',
+      app_secret_configured: true,
+    },
+  ]
+  const writes: { path: string; body: Record<string, unknown> }[] = []
+  const result = () => ({ ...preferences, feishu: bots[0], feishu_bots: bots })
+  await page.route('**/api/settings', (route) => route.fulfill({ json: result() }))
+  await page.route('**/api/settings/feishu/**', (route) => {
+    const path = new URL(route.request().url()).pathname
+    const method = route.request().method()
+    const body = route.request().postData() ? route.request().postDataJSON() : {}
+    writes.push({ path, body })
+    if (path.endsWith('/pairing'))
+      return route.fulfill({ json: { command: `绑定 ${path.split('/')[5]}` } })
+    if (path.endsWith('/shared')) bots.forEach((bot) => Object.assign(bot, body))
+    else if (method === 'POST')
+      bots.push({ ...preferences.feishu, bot_id: 'bot-three', name: body.name, enabled: true })
+    else {
+      const id = path.split('/')[5]
+      if (method === 'DELETE') bots = bots.filter((bot) => bot.bot_id !== id)
+      else
+        Object.assign(
+          bots.find((bot) => bot.bot_id === id)!,
+          body,
+        )
+    }
+    return route.fulfill({ status: method === 'POST' ? 201 : 200, json: result() })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '飞书机器人', exact: true })).toBeVisible()
+  await page.getByLabel('App ID', { exact: true }).fill('cli_unsaved')
+  await page.getByRole('button', { name: '配置 研发机器人', exact: true }).click()
+  await page.getByRole('button', { name: '生成绑定码', exact: true }).click()
+  await expect(page.getByText('绑定 bot-two', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '配置 默认机器人', exact: true }).click()
+  await page.waitForResponse((response) => response.url().endsWith('/api/settings'))
+  await expect(page.getByLabel('App ID', { exact: true })).toHaveValue('cli_unsaved')
+  await page.getByRole('button', { name: '添加机器人', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '添加飞书机器人', exact: true })
+  await dialog.getByLabel('机器人名称', { exact: true }).fill('测试机器人')
+  await dialog.getByRole('button', { name: '添加', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByLabel('机器人名称', { exact: true })).toHaveValue('测试机器人')
+  await page.getByLabel('机器人名称', { exact: true }).fill('自动化机器人')
+  await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
+  await expect(page.getByRole('button', { name: '配置 自动化机器人', exact: true })).toBeVisible()
+  expect(writes.find((write) => write.path.endsWith('/bot-three'))?.body).not.toHaveProperty(
+    'shortcut_catalogs',
+  )
+  await page.getByRole('button', { name: '停用 自动化机器人', exact: true }).click()
+  await expect(page.getByRole('button', { name: '启用 自动化机器人', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '启用 自动化机器人', exact: true }).click()
+  await page.getByText('共用快捷命令', { exact: true }).click()
+  await page.getByLabel('快捷项 1 名称', { exact: true }).fill('共同命令')
+  await page.getByRole('button', { name: '保存共用快捷命令', exact: true }).click()
+  expect(writes.find((write) => write.path.endsWith('/shared'))?.body).toMatchObject({
+    shortcut_catalogs: { codex: { native: [{ label: '共同命令', instruction: '/compact' }] } },
+  })
+  await page.getByRole('button', { name: '删除 自动化机器人', exact: true }).click()
+  await page.getByRole('button', { name: '确定', exact: true }).click()
+  await expect(page.getByRole('button', { name: '配置 自动化机器人', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '删除 默认机器人', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: '配置 默认机器人', exact: true }).click()
+  await expect(page.getByLabel('App ID', { exact: true })).toHaveValue('cli_unsaved')
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  expect(
+    await page
+      .locator('[id]')
+      .evaluateAll(
+        (elements) => new Set(elements.map((element) => element.id)).size === elements.length,
+      ),
+  ).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('feishu-bots-mobile.png'), fullPage: true })
+})
+
+test('webhook bot can generate a private-chat pairing command after credentials are saved', async ({
+  page,
+}) => {
+  await backend(page, { notificationDraft: true })
+  await login(page)
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await expect(page.getByRole('button', { name: '生成绑定码', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '生成绑定码', exact: true })).toBeDisabled()
+  await page.getByLabel('App ID', { exact: true }).fill('cli_webhook')
+  await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
+  await page.getByRole('button', { name: '生成绑定码', exact: true }).click()
+  await expect(page.getByText('绑定 0123456789AB', { exact: true })).toBeVisible()
 })

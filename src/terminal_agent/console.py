@@ -57,6 +57,8 @@ def public_settings(settings):
             )
         },
         "feishu": public_feishu(feishu),
+        "feishu_bots": [public_feishu(feishu) | {"bot_id": "default"}]
+        + [public_feishu(bot) for bot in settings.feishu_bots],
     }
 
 

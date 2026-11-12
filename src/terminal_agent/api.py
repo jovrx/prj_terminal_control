@@ -3,7 +3,6 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from queue import Empty, Full, Queue
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -15,10 +14,9 @@ from pydantic import BaseModel, Field
 
 from .config import Settings
 from .console import SettingsPatch, apply_overrides, public_settings, update_settings
-from .feishu import EventError, FeishuIngress, Notifier
-from .feishu_cards import FeishuCards
-from .feishu_chat import FeishuChat
-from .feishu_settings import FeishuPatch, restore_feishu, update_feishu
+from .feishu import EventError
+from .feishu_runtime import FeishuFleet
+from .feishu_settings import FeishuBotPatch, FeishuPatch, FeishuSharedPatch, restore_feishu
 from .feishu_ws import FeishuWebsocket
 from .models import Status, TaskRequest
 from .projects import (
@@ -46,58 +44,15 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     store = store or Store(settings.database_path)
     apply_overrides(settings, store.get_runtime_settings())
     restore_feishu(settings, store)
+    store.scope_legacy_feishu_events(settings.feishu.app_id)
     manager = manager or Manager(
         settings, store, WindowsBackend(settings.uia_timeout_seconds, settings.paste_settle_seconds)
     )
-    notifier = Notifier(settings.feishu, store)
-    replies = Queue(maxsize=100)
-    reply_failed = False
-
-    def enqueue_reply(feishu, message_id, text):
-        nonlocal reply_failed
-        try:
-            replies.put_nowait((feishu, message_id, text))
-        except Full:
-            reply_failed = True
-
-    chat = FeishuChat(store, enqueue_reply, lambda: settings.minimum_confidence)
-    cards = FeishuCards(chat, enqueue_reply)
-    chat.cards = cards
-    ingress = FeishuIngress(settings.feishu, store, chat=chat)
-    feishu_lock = threading.RLock()
-    feishu_ws = FeishuWebsocket(ingress, feishu_lock)
-    notification_lock = threading.RLock()
+    fleet = FeishuFleet(settings, store, manager, FeishuWebsocket)
+    notifier = fleet.get("default").notifier
 
     def flush_notifications():
-        nonlocal reply_failed
-        with notification_lock:
-            try:
-                config, message_id, text = replies.get_nowait()
-            except Empty:
-                pass
-            else:
-                if config is notifier.settings:
-                    try:
-                        if isinstance(text, dict) and "force_release" in text:
-                            cards.deliver_force_release(config, text, notifier, manager)
-                        elif isinstance(text, dict) and "terminal_control" in text:
-                            cards.terminal_controls.deliver(config, text, notifier, manager)
-                        elif isinstance(text, dict) and "history_screenshot" in text:
-                            cards.deliver_history_screenshot(config, text, notifier, manager)
-                        elif isinstance(text, dict) and "screenshot" in text:
-                            cards.deliver_screenshot(config, text, notifier, manager.backend)
-                        elif isinstance(text, dict) and "chat_id" in text:
-                            notifier.send_card(text["chat_id"], text["card"], uuid=text["uuid"])
-                        else:
-                            notifier.reply(message_id, text)
-                        reply_failed = False
-                    except Exception:
-                        reply_failed = True
-                        log.warning("Feishu conversation reply failed")
-            notifier.flush(limit=1)
-            delivered = cards.flush_results(settings.feishu, notifier)
-            if delivered is not None:
-                reply_failed = not delivered
+        fleet.flush_notifications()
 
     stop = threading.Event()
     workers = []
@@ -118,7 +73,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             for operation, interval in (
                 (manager.tick, lambda: settings.poll_seconds),
                 (flush_notifications, lambda: 1),
-                (feishu_ws.tick, lambda: 0.5),
+                (fleet.tick, lambda: 0.5),
             ):
                 thread = threading.Thread(
                     target=run_worker, args=(operation, interval, stop), daemon=True
@@ -134,8 +89,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
             for thread in workers:
                 await asyncio.to_thread(thread.join)
-            await asyncio.to_thread(feishu_ws.close)
-            notifier.close()
+            await asyncio.to_thread(fleet.close)
             if owns_store:
                 store.close()
             if instance_lock:
@@ -144,6 +98,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     app = FastAPI(title="Windows Terminal AI Agent", version="0.1.0", lifespan=lifespan)
     app.state.manager, app.state.store = manager, store
     app.state.notifier = notifier
+    app.state.feishu_fleet = fleet
     bearer = HTTPBearer(auto_error=False)
 
     def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -190,36 +145,61 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     @app.patch("/api/settings/feishu", dependencies=protected)
     def patch_feishu(body: FeishuPatch):
-        with notification_lock, feishu_lock:
-            update_feishu(settings, store, ingress, notifier, body)
-            return public_settings(settings)
+        fleet.change(bot_id="default", patch=body)
+        return public_settings(settings)
+
+    @app.post("/api/settings/feishu/bots", status_code=201, dependencies=protected)
+    def create_feishu_bot(body: FeishuBotPatch):
+        fleet.change(patch=body, create=True)
+        return public_settings(settings)
+
+    @app.patch("/api/settings/feishu/bots/{bot_id}", dependencies=protected)
+    def patch_feishu_bot(bot_id: str, body: FeishuBotPatch):
+        fleet.change(bot_id=bot_id, patch=body)
+        return public_settings(settings)
+
+    @app.delete("/api/settings/feishu/bots/{bot_id}", dependencies=protected)
+    def delete_feishu_bot(bot_id: str):
+        fleet.change(bot_id=bot_id, delete=True)
+        return public_settings(settings)
+
+    @app.patch("/api/settings/feishu/shared", dependencies=protected)
+    def patch_feishu_shared(body: FeishuSharedPatch):
+        fleet.change(patch=body, shared=True)
+        return public_settings(settings)
+
+    @app.post("/api/settings/feishu/bots/{bot_id}/pairing", dependencies=protected)
+    def issue_bot_pairing(bot_id: str):
+        code = fleet.pairing(bot_id)
+        return JSONResponse({"command": f"绑定 {code}"}, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/settings/feishu/bots/{bot_id}/pairing", dependencies=protected)
+    def revoke_bot_pairing(bot_id: str):
+        fleet.pairing(bot_id, revoke=True)
+        return public_settings(settings)
 
     @app.post("/api/settings/feishu/pairing", dependencies=protected)
     def issue_feishu_pairing():
-        with feishu_lock:
-            code = chat.issue_code(settings.feishu)
-        return JSONResponse({"command": f"绑定 {code}"}, headers={"Cache-Control": "no-store"})
+        return issue_bot_pairing("default")
 
     @app.delete("/api/settings/feishu/pairing", dependencies=protected)
     def revoke_feishu_pairing():
-        with notification_lock, feishu_lock:
-            chat.revoke(settings.feishu)
-            while not replies.empty():
-                replies.get_nowait()
+        fleet.pairing("default", revoke=True)
         return {"revoked": True}
 
     @app.get("/api/status", dependencies=protected)
     def status():
+        connections = fleet.status()
         return {
             "last_tick_at": manager.last_tick_at,
             "last_error": manager.last_error,
             "notifications_configured": notifier.configured,
             "notifications": store.notification_stats(),
             "feishu_connection": {
-                **feishu_ws.status(),
-                "paired_count": store.feishu_binding_count(settings.feishu.app_id),
-                "reply_failed": reply_failed,
+                key: connections[0][key]
+                for key in ("state", "last_event", "paired_count", "reply_failed")
             },
+            "feishu_connections": connections,
         }
 
     @app.get("/api/terminals", dependencies=protected)
@@ -328,7 +308,8 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         return store.logs(task_id=task_id, terminal_id=terminal_id, since=since, limit=limit)
 
     @app.post("/feishu/events")
-    async def events(request: Request):
+    @app.post("/feishu/bots/{bot_id}/events")
+    async def events(request: Request, bot_id: str = "default"):
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
@@ -338,8 +319,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         from starlette.concurrency import run_in_threadpool
 
         def handle_event():
-            with feishu_lock:
-                return ingress.handle(bytes(body), request.headers)
+            with fleet.lock:
+                result = fleet.get(bot_id).ingress.handle(bytes(body), request.headers)
+                return result.get("callback_response", result)
 
         return await run_in_threadpool(handle_event)
 

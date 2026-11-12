@@ -14,6 +14,7 @@ import {
   LayoutDashboard,
   LogOut,
   Plus,
+  Plug,
   RefreshCw,
   Search,
   Settings2,
@@ -39,6 +40,7 @@ import { useConsole } from './useConsole'
 import CreateTaskDialog from './components/CreateTaskDialog.vue'
 import LoginView from './components/LoginView.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
+import ChannelsPanel from './components/ChannelsPanel.vue'
 import TaskDrawer from './components/TaskDrawer.vue'
 import TaskTable from './components/TaskTable.vue'
 import TerminalCard from './components/TerminalCard.vue'
@@ -62,30 +64,39 @@ const {
   login,
   logout,
 } = useConsole()
-type View = 'overview' | 'terminals' | 'tasks' | 'settings'
+type View = 'overview' | 'terminals' | 'tasks' | 'channels' | 'settings'
 const navigation = [
   { key: 'overview' as View, label: '工作台总览', icon: LayoutDashboard },
   { key: 'terminals' as View, label: '终端管理', icon: TerminalSquare },
   { key: 'tasks' as View, label: '任务记录', icon: ClipboardList },
+  { key: 'channels' as View, label: '渠道', icon: Plug },
   { key: 'settings' as View, label: '设置', icon: Settings2 },
 ]
-const initial = window.location.hash.slice(1) as View
+const initial = (
+  window.location.hash === '#feishu-configuration' ? 'channels' : window.location.hash.slice(1)
+) as View
 const view = ref<View>(navigation.some((item) => item.key === initial) ? initial : 'overview')
 const titles = {
   overview: '工作台总览',
   terminals: '终端管理',
   tasks: '任务记录',
+  channels: '渠道',
   settings: '设置',
 }
 const subtitles = {
   overview: '所有终端与任务，一目了然。',
   terminals: '按项目组织终端，在项目目录开启独立窗口。',
   tasks: '每个任务的执行过程，都有迹可循。',
+  channels: '管理消息渠道、任务接收与状态通知。',
   settings: '按你的工作方式，配置本地控制台。',
 }
-watch(view, (value) => {
-  window.history.replaceState(null, '', `/#${value}`)
-})
+watch(
+  view,
+  (value) => {
+    window.history.replaceState(null, '', `/#${value}`)
+  },
+  { immediate: true },
+)
 const query = ref(''),
   filter = ref('all'),
   currentPage = ref(1)
@@ -245,7 +256,7 @@ function retry() {
                 @click="discover"
                 ><RefreshCw :size="15" />重新发现</ElButton
               ><ElButton
-                v-if="view !== 'settings'"
+                v-if="['overview', 'terminals', 'tasks'].includes(view)"
                 type="primary"
                 :disabled="!online || !available.length"
                 @click="create()"
@@ -436,14 +447,22 @@ function retry() {
                 />
               </div></section
           ></template>
+          <ChannelsPanel
+            v-else-if="view === 'channels' && preferences"
+            :data="preferences"
+            :online="online"
+            :has-active-tasks="!!activeTasks.length"
+            :request="request"
+            :terminals="terminals"
+            :runtime="runtime"
+            @saved="retry"
+          />
           <SettingsPanel
             v-else-if="view === 'settings' && preferences"
             :data="preferences"
             :online="online"
             :has-active-tasks="!!activeTasks.length"
             :request="request"
-            :terminals="terminals"
-            :connection="runtime?.feishu_connection"
             @saved="retry"
           />
           <footer class="page-footer">

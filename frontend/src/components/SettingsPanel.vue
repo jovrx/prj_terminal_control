@@ -1,19 +1,15 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
-import { Check, ExternalLink, LockKeyhole, Save, SlidersHorizontal } from 'lucide-vue-next'
+import { Check, ExternalLink, Save, SlidersHorizontal } from 'lucide-vue-next'
 import { ElButton, ElCollapse, ElCollapseItem, ElForm, ElFormItem, ElInput } from 'element-plus'
 import { message } from '../domain'
-import type { Preferences, RequestApi, RuntimeStatus, Terminal } from '../types'
-import FeishuSettings from './FeishuSettings.vue'
-import StatusBadge from './StatusBadge.vue'
+import type { Preferences, RequestApi } from '../types'
 
 const props = defineProps<{
   data: Preferences
   online: boolean
   hasActiveTasks: boolean
   request: RequestApi
-  terminals: Terminal[]
-  connection?: RuntimeStatus['feishu_connection']
 }>()
 const emit = defineEmits<{ saved: [] }>()
 const form = reactive({ ...props.data.editable })
@@ -188,56 +184,6 @@ async function save() {
       </ElForm>
     </section>
     <div class="settings-side">
-      <section class="panel integration-panel">
-        <div class="integration-title">
-          <span class="feishu-icon">↗</span>
-          <div>
-            <h3>飞书集成</h3>
-            <p>任务接收与状态通知</p>
-          </div>
-        </div>
-        <div class="integration-row">
-          <span>事件接收</span
-          ><StatusBadge
-            :label="data.feishu.events_configured ? '已配置' : '未配置'"
-            :tone="data.feishu.events_configured ? 'green' : 'neutral'"
-          />
-        </div>
-        <div class="integration-row">
-          <span>消息通知</span
-          ><StatusBadge
-            :label="
-              data.feishu.webhook_configured ||
-              (!!data.feishu.app_id &&
-                data.feishu.app_secret_configured &&
-                !!data.feishu.receive_id)
-                ? '已配置'
-                : '未配置'
-            "
-            :tone="
-              data.feishu.webhook_configured ||
-              (!!data.feishu.app_id &&
-                data.feishu.app_secret_configured &&
-                !!data.feishu.receive_id)
-                ? 'green'
-                : 'neutral'
-            "
-          />
-        </div>
-        <div class="integration-row">
-          <span>授权用户</span><strong>{{ data.feishu.allowed_user_count }} 人</strong>
-        </div>
-        <div class="integration-row">
-          <span>群聊限制</span
-          ><strong>{{
-            data.feishu.allowed_chat_count ? `${data.feishu.allowed_chat_count} 个群` : '未限制'
-          }}</strong>
-        </div>
-        <p class="integration-note">
-          <LockKeyhole :size="14" />在下方「飞书任务配置」选择接收方式，填写凭证与授权名单。
-        </p>
-        <a href="#feishu-configuration" class="feishu-config-link">配置飞书任务接收 ↓</a>
-      </section>
       <section class="panel service-info">
         <h3>本地服务</h3>
         <dl>
@@ -253,15 +199,5 @@ async function save() {
         <a href="/docs" target="_blank" rel="noopener">打开 API 文档 <ExternalLink :size="13" /></a>
       </section>
     </div>
-    <FeishuSettings
-      :data="data.feishu"
-      :online="online"
-      :has-active-tasks="hasActiveTasks"
-      :request="request"
-      :terminals="terminals"
-      :port="data.service.port"
-      :connection="connection"
-      @saved="emit('saved')"
-    />
   </div>
 </template>

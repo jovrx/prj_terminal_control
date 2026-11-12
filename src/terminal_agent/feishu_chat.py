@@ -38,12 +38,8 @@ class FeishuChat:
         self.cards = None
 
     def issue_code(self, settings):
-        if (
-            settings.event_transport != "websocket"
-            or not settings.app_id
-            or not settings.app_secret
-        ):
-            raise Conflict("请先保存飞书长连接的 App ID 和 App Secret")
+        if not settings.enabled or not settings.app_id or not settings.app_secret:
+            raise Conflict("请先启用机器人并保存 App ID 和 App Secret")
         code = secrets.token_hex(6).upper()
         self.pairing = (settings, code, self.clock() + 600)
         return code
@@ -106,7 +102,7 @@ class FeishuChat:
         if (
             not re.fullmatch(r"ou_[\w-]{1,197}", user_id)
             or not re.fullmatch(r"oc_[\w-]{1,197}", chat_id)
-            or not re.fullmatch(r"om_[\w-]{1,197}", message_id)
+            or not re.fullmatch(r"om[\w-]{1,198}", message_id)
         ):
             raise EventError("invalid Feishu conversation identifiers", 400)
         text = re.sub(r"^(?:@_user_\d+\s*)+", "", text.strip())
@@ -162,7 +158,7 @@ class FeishuChat:
             and re.search(r"(?im)^\s*Terminal\s*[:：]", text)
         ):
             return None
-        existing = self.store.feishu_task(event_id, message_id)
+        existing = self.store.feishu_task(event_id, message_id, event_namespace=settings.app_id)
         if existing:
             return {"task_id": existing, "duplicate": True}
         if message_id in self.seen:
@@ -221,7 +217,15 @@ class FeishuChat:
                     agent=session.agent, terminal_id=session.terminal_id, instruction=task_text[1]
                 )
                 task, created = self.store.create_task(
-                    request, event_id=event_id, message_id=message_id
+                    request,
+                    event_id=event_id,
+                    message_id=message_id,
+                    event_namespace=settings.app_id,
+                    feishu_origin={
+                        "app_id": settings.app_id,
+                        "user_id": user_id,
+                        "chat_id": chat_id,
+                    },
                 )
             except ValidationError:
                 return respond("任务正文为空、过长或包含不支持的控制字符。")

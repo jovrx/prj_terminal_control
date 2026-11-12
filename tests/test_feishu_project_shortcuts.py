@@ -115,9 +115,10 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
     settings.shortcut_catalogs = values
     content = workspace(cards_context)
     form = next(e for e in content["body"]["elements"] if e["tag"] == "form")
+    shortcuts = next(e for e in form["elements"] if e["tag"] == "collapsible_panel")
     select = next(
         e
-        for r in form["elements"]
+        for r in shortcuts["elements"]
         if r.get("tag") == "column_set"
         for c in r["columns"]
         for e in c["elements"]

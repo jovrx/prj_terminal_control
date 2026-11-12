@@ -48,6 +48,16 @@ def test_category_switch_keeps_draft_and_exposes_configured_tasks(cards_context)
     assert not store.list_tasks()
 
 
+def test_status_refresh_keeps_unsubmitted_form_draft(cards_context):
+    store, _, settings, cards, _ = cards_context
+    content = workspace(cards_context)
+    refreshed = click(cards, settings, content, "查看状态", form="尚未发送的任务草稿")["card"][
+        "data"
+    ]
+    assert input_value(refreshed) == "尚未发送的任务草稿"
+    assert not store.list_tasks()
+
+
 def test_claude_catalog_and_more_command_are_bound_to_current_agent(cards_context):
     store, target, settings, cards, _ = cards_context
     store.observation(target, Observation(Agent.CLAUDE, ScreenState.READY, 0.99, "ready"))

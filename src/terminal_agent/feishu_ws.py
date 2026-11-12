@@ -30,7 +30,7 @@ class FeishuWebsocket:
         with self.lock:
             settings = self.ingress.settings
             active = self.session is settings
-            if settings.event_transport != "websocket":
+            if not settings.enabled or settings.event_transport != "websocket":
                 state = "disabled"
             elif not settings.app_id or not settings.app_secret:
                 state = "missing_credentials"
@@ -40,7 +40,11 @@ class FeishuWebsocket:
 
     def _dispatch(self, process, settings, item):
         with self.lock:
-            if self.process is not process or self.ingress.settings is not settings:
+            if (
+                self.process is not process
+                or self.ingress.settings is not settings
+                or not settings.enabled
+            ):
                 return False
             state = item.get("state")
             if state in ("connecting", "connected", "disconnected", "auth_error"):
@@ -126,7 +130,10 @@ class FeishuWebsocket:
         with self.lock:
             settings = self.ingress.settings
             enabled = (
-                settings.event_transport == "websocket" and settings.app_id and settings.app_secret
+                settings.enabled
+                and settings.event_transport == "websocket"
+                and settings.app_id
+                and settings.app_secret
             )
             changed = settings is not self.session
             state = self.state

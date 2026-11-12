@@ -48,6 +48,8 @@ def default_quick_tasks():
 
 class FeishuSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    name: str = Field(default="默认机器人", min_length=1, max_length=80)
+    enabled: bool = True
     app_id: str = ""
     event_transport: Literal["webhook", "websocket"] = "webhook"
     event_callback_url: str = ""
@@ -75,6 +77,11 @@ class FeishuSettings(BaseModel):
         return self
 
 
+class FeishuBotSettings(FeishuSettings):
+    bot_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
+    name: str = Field(default="新机器人", min_length=1, max_length=80)
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     database_path: str = "data/terminal-agent.db"
@@ -93,9 +100,18 @@ class Settings(BaseModel):
     claude_command: str = "claude"
     detector_rules: dict[str, str] = Field(default_factory=dict)
     feishu: FeishuSettings = Field(default_factory=FeishuSettings)
+    feishu_bots: list[FeishuBotSettings] = Field(default_factory=list, max_length=50)
 
     @model_validator(mode="after")
     def valid_commands_and_rules(self):
+        app_ids = [
+            bot.app_id.strip() for bot in [self.feishu, *self.feishu_bots] if bot.app_id.strip()
+        ]
+        if len(app_ids) != len(set(app_ids)):
+            raise ValueError("每个飞书机器人的 App ID 必须唯一")
+        bot_ids = [bot.bot_id for bot in self.feishu_bots]
+        if "default" in bot_ids or len(bot_ids) != len(set(bot_ids)):
+            raise ValueError("飞书机器人 ID 重复或保留")
         for command in (self.codex_command, self.claude_command):
             if not command.strip() or any(ord(c) < 32 for c in command):
                 raise ValueError("CLI command must be a single nonempty line")

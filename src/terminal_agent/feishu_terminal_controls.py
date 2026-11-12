@@ -38,7 +38,7 @@ class TerminalControls:
             text_block(
                 f"{self.cards._project_text(target)}\n"
                 f"终端：{target.get('display_name') or target['title']}\n"
-                "只修改项目归属，不改变当前窗口工作目录，也不影响正在执行的任务。"
+                "仅修改项目归属，不改变窗口工作目录或当前任务。"
             ),
             {
                 "tag": "form",
@@ -77,10 +77,15 @@ class TerminalControls:
             raise Conflict("终端项目归属已变化，请刷新后重新分配。")
         return target
 
-    def create_form(self, settings, user, chat, page=0):
+    def create_form(self, settings, user, chat, page=0, *, initial_project=None):
         from .feishu_cards import actions, button, card, form_button, plain, select, text_block
 
         projects = self.store.list_projects()
+        if initial_project:
+            for index, project in enumerate(projects):
+                if project["project_id"] == initial_project:
+                    page = index // PROJECTS_PER_PAGE
+                    break
         page = max(0, min(page, max(0, (len(projects) - 1) // PROJECTS_PER_PAGE)))
         shown = projects[page * PROJECTS_PER_PAGE : (page + 1) * PROJECTS_PER_PAGE]
         directory = str(Path.cwd().resolve())
@@ -94,7 +99,7 @@ class TerminalControls:
                 "project_id",
                 "所属项目",
                 [(k, f"{p['name']} · {p['directory']}"[:100]) for k, p in options.items()],
-                "__ungrouped__",
+                initial_project if initial_project in options else "__ungrouped__",
             ),
             select(
                 "agent",
@@ -113,11 +118,7 @@ class TerminalControls:
             form_button("创建终端", token, "create_terminal", type="primary_filled"),
         ]
         elements = [
-            text_block(
-                "选择项目后，自动以项目目录打开独立的 PowerShell 窗口，"
-                "再按后台配置的启动命令运行所选 Agent。\n"
-                f"未分组终端的工作目录：{directory}"
-            ),
+            text_block(f"按项目目录新开 PowerShell 并启动所选 Agent。\n未分组目录：{directory}"),
             {"tag": "form", "name": "create_terminal_form", "elements": fields},
         ]
         navigation = []
@@ -125,6 +126,7 @@ class TerminalControls:
             navigation.append(button("上一页项目", token, "create_terminal_page", page=page - 1))
         if (page + 1) * PROJECTS_PER_PAGE < len(projects):
             navigation.append(button("下一页项目", token, "create_terminal_page", page=page + 1))
+        navigation.append(button("新建项目", token, "new_project"))
         navigation.append(button("返回终端列表", token, "list"))
         elements.extend(actions(*navigation))
         return card(f"新建终端 · 项目第 {page + 1} 页", elements)
@@ -242,7 +244,12 @@ class TerminalControls:
         if operation == "new_terminal":
             if context["kind"] not in {"list", "workspace", "result"}:
                 raise ValueError("wrong new-terminal context")
-            return response("请选择所属项目", self.create_form(settings, user, chat))
+            return response(
+                "请选择所属项目",
+                self.create_form(
+                    settings, user, chat, initial_project=context.get("suggested_project")
+                ),
+            )
         if operation == "create_terminal_page":
             if context["kind"] != "create_terminal_form":
                 raise ValueError("wrong project selector context")

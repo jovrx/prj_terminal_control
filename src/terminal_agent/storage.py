@@ -97,6 +97,14 @@ class Store:
                 directory_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS feishu_project_directories (
+                app_id TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+                directory TEXT NOT NULL, PRIMARY KEY(app_id, user_id, chat_id)
+            );
+            CREATE TABLE IF NOT EXISTS feishu_project_creations (
+                submission TEXT PRIMARY KEY, app_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL, project_id TEXT REFERENCES projects ON DELETE SET NULL
+            );
             CREATE TABLE IF NOT EXISTS terminal_launches (
                 request_id TEXT PRIMARY KEY,
                 project_id TEXT REFERENCES projects ON DELETE CASCADE,
@@ -297,17 +305,55 @@ class Store:
         return rows[0]
 
     def create_project(self, name, directory, directory_key):
+        with self.transaction():
+            project_id = self._insert_project(name, directory, directory_key)
+        return self.get_project(project_id)
+
+    def _insert_project(self, name, directory, directory_key):
         project_id = f"project-{uuid.uuid4().hex[:12]}"
         timestamp = now_iso()
+        try:
+            self.db.execute(
+                "INSERT INTO projects VALUES(?,?,?,?,?,?)",
+                (project_id, name, directory, directory_key, timestamp, timestamp),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise Conflict("该目录已配置项目") from exc
+        return project_id
+
+    def last_feishu_project_directory(self, app_id, user_id, chat_id):
+        rows = self._rows(
+            "SELECT directory FROM feishu_project_directories "
+            "WHERE app_id=? AND user_id=? AND chat_id=?",
+            (app_id, user_id, chat_id),
+        )
+        return rows[0]["directory"] if rows else None
+
+    def create_feishu_project(
+        self, app_id, user_id, chat_id, submission, name, directory, directory_key
+    ):
         with self.transaction():
-            try:
-                self.db.execute(
-                    "INSERT INTO projects VALUES(?,?,?,?,?,?)",
-                    (project_id, name, directory, directory_key, timestamp, timestamp),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise Conflict("该目录已配置项目") from exc
-        return self.get_project(project_id)
+            previous = self._rows(
+                "SELECT * FROM feishu_project_creations WHERE submission=?", (submission,)
+            )
+            if previous:
+                row = previous[0]
+                if (row["app_id"], row["user_id"], row["chat_id"]) != (app_id, user_id, chat_id):
+                    raise Conflict("此创建请求属于其他会话")
+                if not row["project_id"]:
+                    raise Conflict("此请求创建的项目已删除，请重新打开新建项目")
+                return self.get_project(row["project_id"])
+            project_id = self._insert_project(name, directory, directory_key)
+            self.db.execute(
+                "INSERT INTO feishu_project_creations VALUES(?,?,?,?,?)",
+                (submission, app_id, user_id, chat_id, project_id),
+            )
+            self.db.execute(
+                "INSERT INTO feishu_project_directories VALUES(?,?,?,?) "
+                "ON CONFLICT(app_id,user_id,chat_id) DO UPDATE SET directory=excluded.directory",
+                (app_id, user_id, chat_id, directory),
+            )
+            return self.get_project(project_id)
 
     def update_project(self, project_id, changes):
         with self.transaction():
@@ -511,8 +557,17 @@ class Store:
                 )
 
     def create_task(
-        self, request: TaskRequest, *, event_id=None, message_id=None, feishu_origin=None
+        self,
+        request: TaskRequest,
+        *,
+        event_id=None,
+        message_id=None,
+        feishu_origin=None,
+        event_namespace=None,
     ):
+        if event_namespace and event_id is not None:
+            event_id = json.dumps([event_namespace, event_id], separators=(",", ":"))
+            message_id = json.dumps([event_namespace, message_id], separators=(",", ":"))
         with self.transaction():
             if event_id is not None:
                 if not message_id:
@@ -576,7 +631,10 @@ class Store:
             raise NotFound("task not found")
         return rows[0]
 
-    def feishu_task(self, event_id, message_id):
+    def feishu_task(self, event_id, message_id, *, event_namespace=None):
+        if event_namespace:
+            event_id = json.dumps([event_namespace, event_id], separators=(",", ":"))
+            message_id = json.dumps([event_namespace, message_id], separators=(",", ":"))
         rows = self._rows(
             "SELECT task_id FROM events WHERE event_id=? OR message_id=?", (event_id, message_id)
         )
@@ -633,17 +691,41 @@ class Store:
             (app_id, user_id, chat_id),
         )
 
-    def pending_feishu_results(self, app_id, now, limit=1):
+    def pending_feishu_results(self, app_id, now, limit=1, *, allowed_users=(), allowed_chats=()):
+        users = ",".join("?" for _ in allowed_users) or "NULL"
+        chats = ",".join("?" for _ in allowed_chats) or "NULL"
         return self._rows(
             "SELECT r.*,t.status FROM feishu_task_routes r JOIN tasks t USING(task_id) "
-            "JOIN feishu_bindings b ON b.app_id=r.app_id AND b.user_id=r.user_id "
-            "AND b.chat_id=r.chat_id WHERE r.app_id=? AND r.next_attempt<=? "
+            "WHERE r.app_id=? AND r.next_attempt<=? "
+            "AND (EXISTS(SELECT 1 FROM feishu_bindings b WHERE b.app_id=r.app_id "
+            "AND b.user_id=r.user_id AND b.chat_id=r.chat_id) "
+            f"OR (r.user_id IN ({users}) AND (?=0 OR r.chat_id IN ({chats})))) "
             "AND r.last_status!=t.status AND t.status IN "
             "('COMPLETED','COMMAND_SENT','FAILED','TIMEOUT','NEEDS_MANUAL_CHECK',"
             "'CANCELLED','WAITING_APPROVAL') "
             "ORDER BY t.updated_at LIMIT ?",
-            (app_id, now, limit),
+            (app_id, now, *allowed_users, len(allowed_chats), *allowed_chats, limit),
         )
+
+    def scope_legacy_feishu_events(self, default_app_id):
+        """Keep retries idempotent when upgrading the former singleton database."""
+        if not default_app_id:
+            return
+        with self.transaction():
+            for row in self._rows(
+                "SELECT e.*,r.app_id FROM events e LEFT JOIN feishu_task_routes r USING(task_id)"
+            ):
+                if row["event_id"].startswith('["'):
+                    continue
+                app_id = row["app_id"] or default_app_id
+                self.db.execute(
+                    "UPDATE events SET event_id=?,message_id=? WHERE event_id=?",
+                    (
+                        json.dumps([app_id, row["event_id"]], separators=(",", ":")),
+                        json.dumps([app_id, row["message_id"]], separators=(",", ":")),
+                        row["event_id"],
+                    ),
+                )
 
     def feishu_result_image(self, task_id, image_key):
         with self.lock:
@@ -668,12 +750,15 @@ class Store:
 
     def revoke_feishu_bindings(self, app_id):
         with self.transaction():
-            self.db.execute("DELETE FROM feishu_bindings WHERE app_id=?", (app_id,))
-            self.db.execute(
-                "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",
-                (app_id,),
-            )
-            self.db.execute("DELETE FROM feishu_task_routes WHERE app_id=?", (app_id,))
+            self._revoke_feishu_bindings(app_id)
+
+    def _revoke_feishu_bindings(self, app_id):
+        self.db.execute("DELETE FROM feishu_bindings WHERE app_id=?", (app_id,))
+        self.db.execute(
+            "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",
+            (app_id,),
+        )
+        self.db.execute("DELETE FROM feishu_task_routes WHERE app_id=?", (app_id,))
 
     def list_tasks(self, *, status=None, terminal_id=None, limit=100):
         conditions, parameters = [], []
@@ -931,8 +1016,10 @@ class Store:
         rows = self._rows("SELECT encrypted FROM feishu_settings WHERE singleton=1")
         return rows[0]["encrypted"] if rows else None
 
-    def save_feishu_settings(self, encrypted):
+    def save_feishu_settings(self, encrypted, *, revoke_app_ids=()):
         with self.transaction():
+            for app_id in revoke_app_ids:
+                self._revoke_feishu_bindings(app_id)
             self.db.execute(
                 "INSERT INTO feishu_settings(singleton,encrypted) VALUES(1,?) "
                 "ON CONFLICT(singleton) DO UPDATE SET encrypted=excluded.encrypted",

@@ -218,7 +218,10 @@ def test_force_release_cannot_release_task_from_another_bound_conversation(cards
     # Forge the action, using the genuine workspace token for this conversation.
     forged = copy.deepcopy(workspace)
     control = next(b for b in buttons(forged) if b["text"]["content"] == "查看状态")
-    control["behaviors"][0]["value"]["action"] = "force_release"
+    token = control.pop("name").split("_")[1]
+    control["behaviors"] = [
+        {"type": "callback", "value": {"action": "force_release", "token": token}}
+    ]
     assert click(cards, settings, forged, "查看状态")["toast"]["type"] == "error"
     assert store.get_task(task["task_id"])["reserved"]
 

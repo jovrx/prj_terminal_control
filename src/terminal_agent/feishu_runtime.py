@@ -1,0 +1,265 @@
+"""One isolated conversation and outbox per bot; terminals and shortcuts are shared."""
+
+import logging
+import threading
+import uuid
+from queue import Empty, Full, Queue
+
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from .config import Settings
+from .feishu import FeishuIngress, Notifier
+from .feishu_cards import FeishuCards
+from .feishu_chat import FeishuChat
+from .feishu_settings import persist_fleet
+from .storage import Conflict, NotFound
+
+log = logging.getLogger(__name__)
+SHARED = {"quick_tasks", "shortcut_catalogs"}
+METADATA = {"name", *SHARED}
+CREDENTIALS = {"app_id", "app_secret", "verification_token", "encrypt_key", "event_transport"}
+
+
+class FeishuRuntime:
+    def __init__(self, settings, store, manager, lock, websocket_factory):
+        self.store, self.manager = store, manager
+        self.notifier = Notifier(settings, store)
+        self.replies = Queue(maxsize=100)
+        self.reply_failed = False
+        self.chat = FeishuChat(
+            store, self.enqueue_reply, lambda: manager.settings.minimum_confidence
+        )
+        self.cards = FeishuCards(self.chat, self.enqueue_reply)
+        self.chat.cards = self.cards
+        self.ingress = FeishuIngress(settings, store, chat=self.chat)
+        self.websocket = websocket_factory(self.ingress, lock)
+
+    @property
+    def settings(self):
+        return self.ingress.settings
+
+    def enqueue_reply(self, settings, message_id, content):
+        if settings is not self.settings or not settings.enabled:
+            return
+        try:
+            self.replies.put_nowait((settings, message_id, content))
+        except Full:
+            self.reply_failed = True
+
+    def replace(self, settings):
+        while not self.replies.empty():
+            self.replies.get_nowait()
+        self.ingress.settings = self.notifier.settings = settings
+        self.notifier.token, self.notifier.token_expiry = "", 0
+        self.chat.pairing = None
+        self.chat.conversations.clear()
+        self.chat.seen.clear()
+        self.reply_failed = False
+
+    def flush(self, *, global_notifications=False):
+        if not self.settings.enabled:
+            return
+        try:
+            config, message_id, content = self.replies.get_nowait()
+        except Empty:
+            pass
+        else:
+            if config is self.settings:
+                try:
+                    if isinstance(content, dict) and "project_control" in content:
+                        self.cards.projects.deliver(config, content, self.notifier)
+                    elif isinstance(content, dict) and "force_release" in content:
+                        self.cards.deliver_force_release(
+                            config, content, self.notifier, self.manager
+                        )
+                    elif isinstance(content, dict) and "terminal_control" in content:
+                        self.cards.terminal_controls.deliver(
+                            config, content, self.notifier, self.manager
+                        )
+                    elif isinstance(content, dict) and "history_screenshot" in content:
+                        self.cards.deliver_history_screenshot(
+                            config, content, self.notifier, self.manager
+                        )
+                    elif isinstance(content, dict) and "screenshot" in content:
+                        self.cards.deliver_screenshot(
+                            config, content, self.notifier, self.manager.backend
+                        )
+                    elif isinstance(content, dict) and "chat_id" in content:
+                        self.notifier.send_card(
+                            content["chat_id"], content["card"], uuid=content["uuid"]
+                        )
+                    else:
+                        self.notifier.reply(message_id, content)
+                    self.reply_failed = False
+                except Exception:
+                    self.reply_failed = True
+                    log.warning("Feishu conversation reply failed")
+        if global_notifications:
+            self.notifier.flush(limit=1)
+        delivered = self.cards.flush_results(self.settings, self.notifier)
+        if delivered is not None:
+            self.reply_failed = not delivered
+
+    def close(self):
+        self.websocket.close()
+        self.notifier.close()
+
+
+class FeishuFleet:
+    def __init__(self, settings, store, manager, websocket_factory):
+        self.settings, self.store, self.manager = settings, store, manager
+        self.lock, self.notification_lock = threading.RLock(), threading.RLock()
+        self.websocket_factory = websocket_factory
+        self.runtimes = {bot_id: self._runtime(config) for bot_id, config in self.configs().items()}
+        self.retired = []
+
+    def configs(self):
+        return {
+            "default": self.settings.feishu,
+            **{bot.bot_id: bot for bot in self.settings.feishu_bots},
+        }
+
+    def _runtime(self, config):
+        return FeishuRuntime(config, self.store, self.manager, self.lock, self.websocket_factory)
+
+    def get(self, bot_id):
+        runtime = self.runtimes.get(bot_id)
+        if runtime is None:
+            raise NotFound("飞书机器人不存在")
+        return runtime
+
+    def guard(self):
+        if self.store.active_tasks():
+            raise Conflict("活动任务尚未结束，请等待完成或取消跟踪后再修改飞书配置")
+
+    def change(self, *, bot_id=None, patch=None, create=False, delete=False, shared=False):
+        # Match delivery's lock order; persist before touching working connections.
+        with self.notification_lock, self.lock, self.store.lock:
+            self.guard()
+            values = self.settings.model_dump()
+            if create:
+                values["feishu_bots"].append(
+                    {
+                        "bot_id": uuid.uuid4().hex,
+                        **patch.model_dump(exclude_unset=True, exclude_none=True),
+                    }
+                )
+            elif delete:
+                self.get(bot_id)
+                if bot_id == "default":
+                    raise Conflict("默认机器人不能删除，可将其停用")
+                values["feishu_bots"] = [
+                    bot for bot in values["feishu_bots"] if bot["bot_id"] != bot_id
+                ]
+            else:
+                changes = patch.model_dump(exclude_unset=True, exclude_none=True)
+                # The legacy singleton route may still edit the common commands.
+                common = {key: changes.pop(key) for key in list(changes) if key in SHARED}
+                if common:
+                    values["feishu"].update(common)
+                if not shared:
+                    self.get(bot_id)
+                    target = (
+                        values["feishu"]
+                        if bot_id == "default"
+                        else next(bot for bot in values["feishu_bots"] if bot["bot_id"] == bot_id)
+                    )
+                    target.update(changes)
+            for bot in values["feishu_bots"]:
+                bot.update({key: values["feishu"][key] for key in SHARED})
+            try:
+                candidate = Settings.model_validate(values)
+            except ValidationError as exc:
+                raise HTTPException(
+                    422, exc.errors(include_input=False, include_context=False, include_url=False)
+                ) from None
+            new_configs = {
+                "default": candidate.feishu,
+                **{bot.bot_id: bot for bot in candidate.feishu_bots},
+            }
+            revoked = [
+                runtime.settings.app_id
+                for current_id, runtime in self.runtimes.items()
+                if current_id not in new_configs
+                or any(
+                    getattr(runtime.settings, key) != getattr(new_configs[current_id], key)
+                    for key in CREDENTIALS
+                )
+            ]
+            allocated = {}
+            try:
+                for current_id, config in new_configs.items():
+                    if current_id not in self.runtimes:
+                        allocated[current_id] = self._runtime(config)
+                persist_fleet(candidate, self.store, revoke_app_ids=revoked)
+            except BaseException:
+                for runtime in allocated.values():
+                    runtime.notifier.close()
+                raise
+            for current_id, runtime in list(self.runtimes.items()):
+                old, new = runtime.settings, new_configs.get(current_id)
+                if new is None:
+                    runtime.replace(old.model_copy(update={"enabled": False}))
+                    self.retired.append(runtime)
+                    del self.runtimes[current_id]
+                elif old.model_dump(exclude=METADATA) == new.model_dump(exclude=METADATA):
+                    for key in METADATA:
+                        setattr(old, key, getattr(new, key))
+                    new_configs[current_id] = old
+                else:
+                    runtime.replace(new)
+            self.settings.feishu = new_configs["default"]
+            self.settings.feishu_bots = [new_configs[bot.bot_id] for bot in candidate.feishu_bots]
+            for current_id in new_configs:
+                if current_id not in self.runtimes:
+                    self.runtimes[current_id] = allocated[current_id]
+
+    def pairing(self, bot_id, *, revoke=False):
+        with self.notification_lock, self.lock, self.store.lock:
+            self.guard()
+            runtime = self.get(bot_id)
+            if revoke:
+                runtime.chat.revoke(runtime.settings)
+                while not runtime.replies.empty():
+                    runtime.replies.get_nowait()
+                runtime.chat.seen.clear()
+            else:
+                if not runtime.settings.enabled:
+                    raise Conflict("请先启用机器人")
+                return runtime.chat.issue_code(runtime.settings)
+
+    def flush_notifications(self):
+        with self.notification_lock:
+            with self.lock:
+                runtimes = list(self.runtimes.items())
+            for bot_id, runtime in runtimes:
+                runtime.flush(global_notifications=bot_id == "default")
+
+    def tick(self):
+        with self.lock:
+            runtimes, retired = list(self.runtimes.values()), self.retired
+            self.retired = []
+        # Child shutdown can wait for a reader needing self.lock.
+        for runtime in retired:
+            runtime.close()
+        for runtime in runtimes:
+            runtime.websocket.tick()
+
+    def status(self):
+        with self.lock:
+            return [
+                {
+                    "bot_id": bot_id,
+                    "name": runtime.settings.name,
+                    "enabled": runtime.settings.enabled,
+                    **runtime.websocket.status(),
+                    "paired_count": self.store.feishu_binding_count(runtime.settings.app_id),
+                    "reply_failed": runtime.reply_failed,
+                }
+                for bot_id, runtime in self.runtimes.items()
+            ]
+
+    def close(self):
+        for runtime in [*self.runtimes.values(), *self.retired]:
+            runtime.close()

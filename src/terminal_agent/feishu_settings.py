@@ -6,11 +6,10 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .command_catalog import editable_catalogs
-from .config import FeishuSettings, QuickTask, ShortcutCatalogs
-from .storage import Conflict
+from .config import FeishuBotSettings, FeishuSettings, QuickTask, Settings, ShortcutCatalogs
 
 SECRET_KEYS = {"app_secret", "verification_token", "encrypt_key", "webhook_url", "webhook_secret"}
 ENTROPY = b"terminal-agent-feishu-settings-v1"
@@ -18,6 +17,8 @@ ENTROPY = b"terminal-agent-feishu-settings-v1"
 
 class FeishuPatch(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    enabled: bool | None = None
     app_id: str | None = Field(default=None, max_length=200)
     event_transport: Literal["webhook", "websocket"] | None = None
     app_secret: str | None = Field(default=None, max_length=2048, repr=False)
@@ -56,10 +57,25 @@ class FeishuPatch(BaseModel):
             or url.password
             or url.query
             or url.fragment
-            or url.path != "/feishu/events"
+            or not re.fullmatch(r"/feishu/(?:bots/[A-Za-z0-9_-]{1,80}/)?events", url.path)
         ):
             raise ValueError("回调地址应为 https://你的域名/feishu/events")
         return value
+
+
+class FeishuSharedPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    quick_tasks: list[QuickTask] | None = Field(default=None, max_length=6)
+    shortcut_catalogs: ShortcutCatalogs | None = None
+
+
+class FeishuBotPatch(FeishuPatch):
+    """Per-bot endpoints cannot silently create independent shortcut catalogs."""
+
+    @field_validator("quick_tasks", "shortcut_catalogs")
+    @classmethod
+    def shared_only(cls, value):
+        raise ValueError("请在共用快捷命令中修改")
 
 
 def encrypt_settings(values):
@@ -82,7 +98,41 @@ def decrypt_settings(blob):
 def restore_feishu(settings, store):
     blob = store.get_feishu_settings()
     if blob is not None:
-        settings.feishu = FeishuSettings.model_validate(decrypt_settings(blob))
+        values = decrypt_settings(blob)
+        if "version" not in values:
+            settings.feishu = FeishuSettings.model_validate(values)
+        elif values.get("version") == 2:
+            default = FeishuSettings.model_validate(values["default"] | values["shared"])
+            bots = [
+                FeishuBotSettings.model_validate(bot | values["shared"]) for bot in values["bots"]
+            ]
+            validated = Settings.model_validate(
+                settings.model_dump() | {"feishu": default, "feishu_bots": bots}
+            )
+            settings.feishu, settings.feishu_bots = validated.feishu, validated.feishu_bots
+        else:
+            raise RuntimeError("不支持此飞书配置版本")
+    for bot in settings.feishu_bots:
+        bot.quick_tasks = settings.feishu.quick_tasks
+        bot.shortcut_catalogs = settings.feishu.shortcut_catalogs
+
+
+def fleet_values(settings):
+    shared = {key: getattr(settings.feishu, key) for key in ("quick_tasks", "shortcut_catalogs")}
+    return {
+        "version": 2,
+        "default": settings.feishu.model_dump(exclude=set(shared)),
+        "bots": [bot.model_dump(exclude=set(shared)) for bot in settings.feishu_bots],
+        "shared": {key: settings.feishu.model_dump()[key] for key in shared},
+    }
+
+
+def persist_fleet(settings, store, *, revoke_app_ids=()):
+    try:
+        blob = encrypt_settings(fleet_values(settings))
+    except Exception:
+        raise HTTPException(503, "无法使用当前 Windows 用户加密配置，原配置未修改") from None
+    store.save_feishu_settings(blob, revoke_app_ids=revoke_app_ids)
 
 
 def public_feishu(settings):
@@ -98,28 +148,6 @@ def public_feishu(settings):
         else settings.encrypt_key and settings.verification_token
     )
     data["events_configured"] = bool(
-        settings.app_id and credentials_ready and settings.allowed_users
+        settings.enabled and settings.app_id and credentials_ready and settings.allowed_users
     )
     return data
-
-
-def update_feishu(settings, store, ingress, notifier, patch):
-    with store.lock:
-        if store.active_tasks():
-            raise Conflict("活动任务尚未结束，请等待完成或取消跟踪后再修改飞书配置")
-        try:
-            candidate = FeishuSettings.model_validate(
-                settings.feishu.model_dump()
-                | patch.model_dump(exclude_unset=True, exclude_none=True)
-            )
-        except ValidationError as exc:
-            raise HTTPException(
-                422, exc.errors(include_input=False, include_context=False, include_url=False)
-            ) from None
-        try:
-            blob = encrypt_settings(candidate.model_dump())
-        except Exception:
-            raise HTTPException(503, "无法使用当前 Windows 用户加密配置，原配置未修改") from None
-        store.save_feishu_settings(blob)
-        settings.feishu = ingress.settings = notifier.settings = candidate
-        notifier.token, notifier.token_expiry = "", 0

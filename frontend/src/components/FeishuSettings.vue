@@ -13,20 +13,15 @@ import {
   ElOption,
   ElSelect,
 } from 'element-plus'
-import type {
-  Preferences,
-  RequestApi,
-  RuntimeStatus,
-  ShortcutAgent,
-  ShortcutCatalogs,
-  ShortcutCategory,
-  Terminal,
-} from '../types'
+import type { Preferences, RequestApi, RuntimeStatus, Terminal } from '../types'
 import { message } from '../domain'
 import StatusBadge from './StatusBadge.vue'
 
 const props = defineProps<{
   data: Preferences['feishu']
+  botId: string
+  botName: string
+  enabled: boolean
   online: boolean
   hasActiveTasks: boolean
   request: RequestApi
@@ -34,10 +29,11 @@ const props = defineProps<{
   port: number
   connection?: RuntimeStatus['feishu_connection']
 }>()
-const emit = defineEmits<{ saved: [] }>()
-function copyShortcuts(data: Preferences['feishu']): ShortcutCatalogs {
-  return JSON.parse(JSON.stringify(data.shortcut_catalogs))
-}
+const emit = defineEmits<{ saved: [data: Preferences] }>()
+const endpoint = computed(() => `/api/settings/feishu/bots/${encodeURIComponent(props.botId)}`)
+const callbackPath = computed(() =>
+  props.botId === 'default' ? '/feishu/events' : `/feishu/bots/${props.botId}/events`,
+)
 const status = ref(props.data)
 watch(
   () => props.data,
@@ -46,6 +42,7 @@ watch(
   },
 )
 const form = ref({
+  name: props.botName,
   event_transport: props.data.event_transport || 'webhook',
   app_id: props.data.app_id,
   event_callback_url: props.data.event_callback_url || '',
@@ -53,13 +50,7 @@ const form = ref({
   allowed_chats: (props.data.allowed_chats || []).join('\n'),
   receive_id: props.data.receive_id,
   receive_id_type: props.data.receive_id_type || 'chat_id',
-  shortcut_catalogs: copyShortcuts(props.data),
 })
-const shortcutAgent = ref<ShortcutAgent>('codex')
-const shortcutCategory = ref<ShortcutCategory>('native')
-const shortcutItems = computed(
-  () => form.value.shortcut_catalogs[shortcutAgent.value][shortcutCategory.value],
-)
 const secretFields = ref([
   { key: 'verification_token', label: 'Verification Token', flag: 'verification_token_configured' },
   { key: 'encrypt_key', label: 'Encrypt Key', flag: 'encrypt_key_configured' },
@@ -69,7 +60,7 @@ const secretFields = ref([
 ] as const)
 const websocket = computed(() => form.value.event_transport === 'websocket')
 const credentialFields = computed(() =>
-  websocket.value ? secretFields.value.slice(2, 3) : secretFields.value.slice(0, 2),
+  websocket.value ? secretFields.value.slice(2, 3) : secretFields.value.slice(0, 3),
 )
 const connectionLabel = computed(
   () =>
@@ -130,7 +121,7 @@ async function createPairing() {
   pairingBusy.value = true
   pairingError.value = ''
   try {
-    const result = await props.request<{ command: string }>('/api/settings/feishu/pairing', {
+    const result = await props.request<{ command: string }>(`${endpoint.value}/pairing`, {
       method: 'POST',
     })
     pairCommand.value = result.command
@@ -159,9 +150,11 @@ async function revokePairing() {
   pairingBusy.value = true
   pairingError.value = ''
   try {
-    await props.request('/api/settings/feishu/pairing', { method: 'DELETE' })
+    const result = await props.request<Preferences>(`${endpoint.value}/pairing`, {
+      method: 'DELETE',
+    })
     pairCommand.value = ''
-    emit('saved')
+    emit('saved', result)
   } catch (err) {
     pairingError.value = message(err)
   } finally {
@@ -197,20 +190,21 @@ async function save() {
     else if (secrets.value[field.key].trim()) values[field.key] = secrets.value[field.key].trim()
   }
   try {
-    const result = await props.request<Preferences>('/api/settings/feishu', {
+    const result = await props.request<Preferences>(endpoint.value, {
       method: 'PATCH',
       body: JSON.stringify(values),
     })
-    status.value = result.feishu
+    const saved = result.feishu_bots?.find((bot) => bot.bot_id === props.botId) || result.feishu
+    status.value = saved
     Object.assign(form.value, {
-      event_transport: result.feishu.event_transport || 'webhook',
-      app_id: result.feishu.app_id,
-      event_callback_url: result.feishu.event_callback_url,
-      allowed_users: result.feishu.allowed_users.join('\n'),
-      allowed_chats: result.feishu.allowed_chats.join('\n'),
-      receive_id: result.feishu.receive_id,
-      receive_id_type: result.feishu.receive_id_type,
-      shortcut_catalogs: copyShortcuts(result.feishu),
+      name: result.feishu_bots?.find((bot) => bot.bot_id === props.botId)?.name || form.value.name,
+      event_transport: saved.event_transport || 'webhook',
+      app_id: saved.app_id,
+      event_callback_url: saved.event_callback_url,
+      allowed_users: saved.allowed_users.join('\n'),
+      allowed_chats: saved.allowed_chats.join('\n'),
+      receive_id: saved.receive_id,
+      receive_id_type: saved.receive_id_type,
     })
     for (const field of secretFields.value) {
       secrets.value[field.key] = ''
@@ -218,7 +212,7 @@ async function save() {
     }
     success.value = true
     pairCommand.value = ''
-    emit('saved')
+    emit('saved', result)
   } catch (err) {
     error.value = message(err)
   } finally {
@@ -236,7 +230,7 @@ async function copyCommand() {
 </script>
 
 <template>
-  <section id="feishu-configuration" class="panel settings-panel feishu-config-panel">
+  <section :id="`feishu-configuration-${botId}`" class="panel settings-panel feishu-config-panel">
     <div class="panel-heading">
       <span class="feishu-icon">↗</span>
       <div>
@@ -250,50 +244,55 @@ async function copyCommand() {
         :tone="status.events_configured || connection?.paired_count ? 'green' : 'neutral'"
       />
     </div>
-    <div class="feishu-setup-guide">
-      <h4>1. 在飞书开放平台准备应用</h4>
-      <ol>
-        <li>创建企业自建应用并启用机器人；申请接收私聊消息或群内 @ 机器人消息权限。</li>
-        <li v-if="websocket">
-          在「凭证与基础信息」获取 App ID 和 App
-          Secret，填入下方并保存。显示「已连接飞书」后，在「事件与回调」选择「使用长连接接收事件」，订阅
-          <code>im.message.receive_v1</code>。
-        </li>
-        <li v-if="websocket">
-          在「回调配置」选择「使用长连接接收回调」，添加「卡片回传交互」
-          <code>card.action.trigger</code>。按钮和任务表单需要此回调，只有消息事件无法响应点击。
-        </li>
-        <li v-if="websocket">
-          申请「以应用的身份发消息」和「获取与上传图片或文件资源」权限，用于发送卡片和终端截图。
-        </li>
-        <li v-if="websocket">
-          可选：在机器人自定义菜单添加「终端控制台」，类型选「事件」，事件 Key 填
-          <code>terminal_console</code>，并订阅 <code>application.bot.menu_v6</code>。
-          保存并发布应用后可直接点击菜单打开；也可私聊发送一次「终端」打开卡片。
-        </li>
-        <li v-if="!websocket">
-          在「事件与回调 → 加密策略」获取 Verification Token 和 Encrypt Key，填入下方并保存。
-        </li>
-        <li v-if="!websocket">
-          选择「将事件发送至开发者服务器」，填入你的公网 HTTPS 回调地址，订阅
-          <code>im.message.receive_v1</code>。
-        </li>
-        <li>
-          发布应用版本，将机器人加入目标群；授权用户的 open_id 可通过开放平台 API
-          调试台/通讯录查询获得，群 ID 使用 chat_id。
-        </li>
-      </ol>
-      <a href="https://open.feishu.cn/app" target="_blank" rel="noopener noreferrer"
-        >打开飞书开放平台 ↗</a
-      >
-    </div>
+    <details class="feishu-details">
+      <summary>接入指引</summary>
+      <div class="feishu-setup-guide">
+        <h4>1. 在飞书开放平台准备应用</h4>
+        <ol>
+          <li>创建企业自建应用并启用机器人；申请接收私聊消息或群内 @ 机器人消息权限。</li>
+          <li v-if="websocket">
+            在「凭证与基础信息」获取 App ID 和 App
+            Secret，填入下方并保存。显示「已连接飞书」后，在「事件与回调」选择「使用长连接接收事件」，订阅
+            <code>im.message.receive_v1</code>。
+          </li>
+          <li v-if="websocket">
+            在「回调配置」选择「使用长连接接收回调」，添加「卡片回传交互」
+            <code>card.action.trigger</code>。按钮和任务表单需要此回调，只有消息事件无法响应点击。
+          </li>
+          <li v-if="websocket">
+            申请「以应用的身份发消息」和「获取与上传图片或文件资源」权限，用于发送卡片和终端截图。
+          </li>
+          <li v-if="websocket">
+            可选：在机器人自定义菜单添加「终端控制台」，类型选「事件」，事件 Key 填
+            <code>terminal_console</code>，并订阅 <code>application.bot.menu_v6</code>。
+            保存并发布应用后可直接点击菜单打开；也可私聊发送一次「终端」打开卡片。
+          </li>
+          <li v-if="!websocket">
+            在「事件与回调 → 加密策略」获取 Verification Token 和 Encrypt Key，填入下方并保存。
+          </li>
+          <li v-if="!websocket">
+            选择「将事件发送至开发者服务器」，填入你的公网 HTTPS 回调地址，订阅
+            <code>im.message.receive_v1</code>。
+          </li>
+          <li>
+            发布应用版本，将机器人加入目标群；授权用户的 open_id 可通过开放平台 API
+            调试台/通讯录查询获得，群 ID 使用 chat_id。
+          </li>
+        </ol>
+        <a href="https://open.feishu.cn/app" target="_blank" rel="noopener noreferrer"
+          >打开飞书开放平台 ↗</a
+        >
+      </div>
+    </details>
     <ElForm
       label-position="top"
       @submit.prevent="save"
       :disabled="busy || !online || hasActiveTasks"
       autocomplete="off"
     >
-      <h4 class="feishu-step">2. 填写接收凭证与授权名单</h4>
+      <ElFormItem label="机器人名称" :for="`feishu-${botId}-name`"
+        ><ElInput :id="`feishu-${botId}-name`" v-model="form.name" maxlength="80"
+      /></ElFormItem>
       <ElFormItem label="接收方式" for="feishu-transport">
         <ElSelect id="feishu-transport" v-model="form.event_transport" aria-label="接收方式">
           <ElOption label="长连接（无需公网回调）" value="websocket" />
@@ -321,7 +320,7 @@ async function copyCommand() {
           <ElInput
             id="feishu-callback"
             v-model="form.event_callback_url"
-            placeholder="https://你的域名/feishu/events"
+            :placeholder="`https://你的域名${callbackPath}`"
             maxlength="2048"
           />
         </ElFormItem>
@@ -346,96 +345,46 @@ async function copyCommand() {
           <ElCheckbox v-model="clear[field.key]">清空 {{ field.label }}</ElCheckbox>
         </ElFormItem>
       </div>
-      <div class="form-two-col">
-        <ElFormItem label="授权用户 open_id" for="feishu-users">
-          <ElInput
-            id="feishu-users"
-            v-model="form.allowed_users"
-            type="textarea"
-            :rows="3"
-            placeholder="ou_…，每行一个或用逗号分隔"
-          />
-          <span class="field-help"
-            >长连接可通过下方私聊绑定授权，无需手填；其他会话使用此名单。</span
-          >
-        </ElFormItem>
-        <ElFormItem label="授权群 chat_id" for="feishu-chats">
-          <ElInput
-            id="feishu-chats"
-            v-model="form.allowed_chats"
-            type="textarea"
-            :rows="3"
-            placeholder="oc_…，每行一个或用逗号分隔"
-          />
-          <span class="field-help">可选。填写后，发送人和群聊须同时满足授权名单。</span>
-        </ElFormItem>
-      </div>
-      <p v-if="!websocket" class="inline-notice">
-        将公网 HTTPS 地址的 POST /feishu/events 转发到本机 http://127.0.0.1:{{
-          port
-        }}/feishu/events。保存地址不会自动创建域名或隧道；本机配置就绪后，仍需在飞书完成回调校验。仅转发事件路径。
-      </p>
-      <div class="feishu-message-builder">
-        <h4>卡片快捷命令</h4>
-        <p class="field-help">
-          Codex、Claude 的原生命令、常用任务和 Git 快捷项均可改名、修改内容、添加或删除，
-          每个分类最多 12 项。保存后，在飞书重新打开终端卡片生效。
-          点击只预填，确认后再发送；实际发送 /clear 或 /new 时会额外确认。
-        </p>
+      <details class="feishu-details">
+        <summary>授权名单与回调说明</summary>
         <div class="form-two-col">
-          <ElFormItem label="快捷项 Agent" for="feishu-shortcut-agent">
-            <ElSelect id="feishu-shortcut-agent" v-model="shortcutAgent" aria-label="快捷项 Agent">
-              <ElOption label="Codex" value="codex" />
-              <ElOption label="Claude" value="claude" />
-            </ElSelect>
-          </ElFormItem>
-          <ElFormItem label="快捷项分类" for="feishu-shortcut-category">
-            <ElSelect
-              id="feishu-shortcut-category"
-              v-model="shortcutCategory"
-              aria-label="快捷项分类"
-            >
-              <ElOption label="原生命令" value="native" />
-              <ElOption label="常用任务" value="tasks" />
-              <ElOption label="Git" value="git" />
-            </ElSelect>
-          </ElFormItem>
-        </div>
-        <div
-          v-for="(task, index) in shortcutItems"
-          :key="`${shortcutAgent}-${shortcutCategory}-${index}`"
-          class="form-two-col"
-        >
-          <ElFormItem :label="`快捷项 ${index + 1} 名称`" :for="`shortcut-label-${index}`">
-            <ElInput :id="`shortcut-label-${index}`" v-model="task.label" maxlength="40" />
-          </ElFormItem>
-          <ElFormItem :label="`快捷项 ${index + 1} 内容`" :for="`shortcut-content-${index}`">
+          <ElFormItem label="授权用户 open_id" for="feishu-users">
             <ElInput
-              :id="`shortcut-content-${index}`"
-              v-model="task.instruction"
+              id="feishu-users"
+              v-model="form.allowed_users"
               type="textarea"
-              :rows="2"
-              maxlength="1000"
+              :rows="3"
+              placeholder="ou_…，每行一个或用逗号分隔"
             />
-            <ElButton text @click="shortcutItems.splice(index, 1)">删除此快捷项</ElButton>
+            <span class="field-help">私聊可通过下方绑定码授权，无需手填；其他会话使用此名单。</span>
+          </ElFormItem>
+          <ElFormItem label="授权群 chat_id" for="feishu-chats">
+            <ElInput
+              id="feishu-chats"
+              v-model="form.allowed_chats"
+              type="textarea"
+              :rows="3"
+              placeholder="oc_…，每行一个或用逗号分隔"
+            />
+            <span class="field-help">可选。填写后，发送人和群聊须同时满足授权名单。</span>
           </ElFormItem>
         </div>
-        <ElButton
-          :disabled="shortcutItems.length >= 12"
-          @click="shortcutItems.push({ label: '', instruction: '' })"
-          >添加快捷项</ElButton
-        >
-      </div>
-      <ElCollapse class="advanced-settings"
-        ><ElCollapseItem title="可选：任务状态通知" name="notifications">
+        <p v-if="!websocket" class="inline-notice">
+          将公网 HTTPS 地址的 POST {{ callbackPath }} 转发到本机 http://127.0.0.1:{{ port
+          }}{{
+            callbackPath
+          }}。保存地址不会自动创建域名或隧道；本机配置就绪后，仍需在飞书完成回调校验。仅转发事件路径。
+        </p>
+      </details>
+      <ElCollapse v-if="botId === 'default'" class="advanced-settings"
+        ><ElCollapseItem title="可选：全局任务状态通知（仅默认机器人）" name="notifications">
           <p class="muted">
-            需要状态通知时，可配置 App Secret 和接收目标（长连接复用上方的 App
-            Secret），或配置群机器人 Webhook；Webhook
+            全局旧任务通知仅由默认机器人发送。可配置接收目标或群机器人 Webhook；Webhook
             优先生效。启用后会处理积压状态通知；私聊卡片任务会单独向所属会话返回结果截图。
           </p>
           <div class="form-two-col">
             <ElFormItem
-              v-for="field in secretFields.slice(websocket ? 3 : 2)"
+              v-for="field in secretFields.slice(3)"
               :key="field.key"
               :label="field.label"
               :for="`feishu-${field.key}`"
@@ -483,22 +432,26 @@ async function copyCommand() {
         ><span>凭证在本机加密保存，留空保留原值；保存后无需重启。</span>
       </div>
     </ElForm>
-    <div v-if="status.event_transport === 'websocket'" class="feishu-message-builder">
+    <div class="feishu-message-builder">
       <h4 class="feishu-step">3. 绑定飞书私聊</h4>
       <p class="field-help">
-        生成一次性绑定码，复制完整命令并私聊发送给机器人。绑定码 10 分钟内有效；授权只对该私聊生效。
+        保存 App ID 和 App Secret
+        后，生成一次性绑定码，复制完整命令并私聊发送给机器人。两种接收方式均可绑定；绑定码 10
+        分钟内有效，授权只对该机器人和私聊生效。
       </p>
       <div class="settings-save">
         <ElButton
           :loading="pairingBusy"
-          :disabled="!online || !status.app_secret_configured || !status.app_id"
+          :disabled="
+            !online || hasActiveTasks || !enabled || !status.app_secret_configured || !status.app_id
+          "
           @click="createPairing"
           >生成绑定码</ElButton
         >
         <ElButton
           v-if="connection?.paired_count"
           :loading="pairingBusy"
-          :disabled="!online"
+          :disabled="!online || hasActiveTasks"
           @click="revokePairing"
           >撤销全部私聊绑定</ElButton
         >
@@ -520,34 +473,37 @@ async function copyCommand() {
         任务完成后自动返回结果卡片和截图。原有「选择 1」「任务：你的要求」文字指令继续可用。
       </p>
     </div>
-    <div class="feishu-message-builder">
-      <h4 class="feishu-step">按模板直接发送任务</h4>
-      <p class="field-help">
-        在已授权会话中向机器人发送下方消息（群内请 @ 机器人）。将第一行替换为实际任务；Terminal ID
-        来自当前已识别的终端。
-      </p>
-      <label for="feishu-terminal" class="field-label">选择目标终端</label>
-      <ElSelect
-        id="feishu-terminal"
-        v-model="selectedId"
-        :placeholder="selected?.title || '尚无已识别终端'"
-        aria-label="飞书任务目标终端"
-        @change="copied = false"
-      >
-        <ElOption
-          v-for="terminal in choices"
-          :key="terminal.terminal_id"
-          :value="terminal.terminal_id"
-          :label="`${terminal.title} · ${terminal.terminal_id}`"
-        />
-      </ElSelect>
-      <pre class="instruction-text feishu-command">{{ command }}</pre>
-      <ElButton :disabled="!selected" @click="copyCommand"
-        ><Copy :size="15" />{{ copied ? '已复制任务消息' : '复制任务消息' }}</ElButton
-      >
-      <p class="field-help">
-        发送成功后，在「任务记录」查看执行状态和完成截图。终端需保持可识别、空闲且未被其他任务预留。
-      </p>
-    </div>
+    <details class="feishu-details">
+      <summary>按模板直接发送任务</summary>
+      <div class="feishu-message-builder">
+        <h4 class="feishu-step">按模板直接发送任务</h4>
+        <p class="field-help">
+          在已授权会话中向机器人发送下方消息（群内请 @ 机器人）。将第一行替换为实际任务；Terminal ID
+          来自当前已识别的终端。
+        </p>
+        <label for="feishu-terminal" class="field-label">选择目标终端</label>
+        <ElSelect
+          id="feishu-terminal"
+          v-model="selectedId"
+          :placeholder="selected?.title || '尚无已识别终端'"
+          aria-label="飞书任务目标终端"
+          @change="copied = false"
+        >
+          <ElOption
+            v-for="terminal in choices"
+            :key="terminal.terminal_id"
+            :value="terminal.terminal_id"
+            :label="`${terminal.title} · ${terminal.terminal_id}`"
+          />
+        </ElSelect>
+        <pre class="instruction-text feishu-command">{{ command }}</pre>
+        <ElButton :disabled="!selected" @click="copyCommand"
+          ><Copy :size="15" />{{ copied ? '已复制任务消息' : '复制任务消息' }}</ElButton
+        >
+        <p class="field-help">
+          发送成功后，在「任务记录」查看执行状态和完成截图。终端需保持可识别、空闲且未被其他任务预留。
+        </p>
+      </div>
+    </details>
   </section>
 </template>

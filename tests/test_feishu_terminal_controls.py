@@ -32,7 +32,7 @@ def deliver(context, payload, manager):
     return sent
 
 
-def test_project_headers_have_separate_background_and_dividers(cards_context, tmp_path):
+def test_project_groups_keep_names_and_collapsed_directory_details(cards_context, tmp_path):
     store, target, settings, cards, outgoing = cards_context
     setup_project(cards_context, tmp_path)
     store.sync_windows(
@@ -40,10 +40,13 @@ def test_project_headers_have_separate_background_and_dividers(cards_context, tm
     )
     content = panel(cards, settings, outgoing)
     elements = content["body"]["elements"]
-    assert any(e["tag"] == "hr" for e in elements)
-    headings = [e for e in elements if e.get("background_style") == "grey-100"]
+    headings = [e for e in elements if e["tag"] == "div"]
     assert len(headings) == 2
     assert "项目甲" in json.dumps(headings[0], ensure_ascii=False)
+    assert "未分组" in json.dumps(headings[1], ensure_ascii=False)
+    details = next(e for e in elements if e["tag"] == "collapsible_panel")
+    assert not details["expanded"]
+    assert str(tmp_path) in details["elements"][0]["text"]["content"]
     assert "新建终端" in [b["text"]["content"] for b in buttons(content)]
 
 

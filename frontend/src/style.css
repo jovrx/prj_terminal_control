@@ -2474,6 +2474,48 @@ button svg,
   font-size: 13px;
 }
 
+.channels-panel,
+.channel-detail {
+  min-width: 0;
+}
+.channel-description {
+  margin: 4px 0 20px;
+  font-size: 13px;
+  line-height: 1.8;
+  color: #748568;
+}
+.channel-detail {
+  display: grid;
+  gap: 23px;
+}
+.channel-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid #e2ebdc;
+  padding-bottom: 14px;
+}
+.channel-tabs > button {
+  border: 1px solid #e2ebdc;
+  border-radius: 8px;
+  background: #fff;
+  padding: 10px 24px;
+  color: #617466;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.channel-tabs > button[aria-selected='true'] {
+  background: #eef5e8;
+  color: #356d37;
+  border-color: #b7cfa8;
+}
+.channel-tabs > button:focus-visible {
+  outline: 2px solid #287b57;
+  outline-offset: 2px;
+}
+
 .project-toolbar,
 .project-tree-heading,
 .project-node,
@@ -2693,5 +2735,89 @@ button svg,
   }
   .project-actions {
     width: 100%;
+  }
+}
+
+.feishu-roster .panel-heading {
+  justify-content: space-between;
+  align-items: center;
+}
+.feishu-bot-list {
+  list-style: none;
+  padding: 0;
+  margin: 18px 0 0;
+}
+.feishu-bot-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+.feishu-bot-list li.selected {
+  background: var(--el-color-primary-light-9);
+  border-color: var(--el-color-primary-light-5);
+}
+.feishu-bot-name {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.feishu-bot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.feishu-bot-actions .el-button + .el-button {
+  margin-left: 0;
+}
+.feishu-details {
+  margin: 16px 0;
+}
+.feishu-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 8px 0;
+}
+.shared-feishu-panel {
+  padding: 20px;
+}
+.shared-feishu-panel .feishu-details {
+  margin: 0;
+}
+@media (max-width: 600px) {
+  .feishu-roster .panel-heading {
+    flex-wrap: wrap;
+  }
+  .feishu-bot-list li {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .feishu-bot-name {
+    flex-basis: calc(100% - 90px);
+  }
+  .feishu-bot-actions {
+    width: 100%;
+  }
+  .feishu-roster .panel-heading p {
+    overflow-wrap: anywhere;
+  }
+}
+
+.feishu-roster {
+  padding: 24px;
+}
+.feishu-roster .panel-heading h3 {
+  font-size: 16px;
+}
+@media (max-width: 600px) {
+  .feishu-roster {
+    padding: 16px;
   }
 }

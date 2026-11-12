@@ -90,6 +90,11 @@ export interface RuntimeStatus {
     paired_count?: number
     reply_failed?: boolean
   }
+  feishu_connections?: (NonNullable<RuntimeStatus['feishu_connection']> & {
+    bot_id: string
+    name: string
+    enabled: boolean
+  })[]
   last_tick_at: string | null
   last_error: string
   notifications_configured: boolean
@@ -114,6 +119,7 @@ export type ShortcutCatalogs = Record<
 >
 
 export interface Preferences {
+  feishu_bots?: FeishuBot[]
   editable: EditableSettings
   service: {
     host: string
@@ -154,3 +160,5 @@ export type RequestApi = <T>(
   options?: RequestInit,
   responseType?: 'json' | 'blob',
 ) => Promise<T>
+
+export type FeishuBot = Preferences['feishu'] & { bot_id: string; name: string; enabled: boolean }

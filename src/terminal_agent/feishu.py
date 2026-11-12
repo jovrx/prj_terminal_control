@@ -91,6 +91,8 @@ class FeishuIngress:
             raise EventError("invalid event encoding", 400) from exc
 
     def handle(self, body: bytes, headers):
+        if not self.settings.enabled:
+            raise EventError("Feishu bot is disabled", 503)
         if self.settings.event_transport != "webhook":
             raise EventError("HTTP event reception is disabled", 503)
         if len(body) > 262144:
@@ -114,12 +116,13 @@ class FeishuIngress:
             if not isinstance(challenge, str) or not challenge or len(challenge) > 1024:
                 raise EventError("invalid challenge", 400)
             return {"challenge": challenge}
-        return self._accept_message(payload, header)
+        return self._accept_message(payload, header, self.chat)
 
     def handle_websocket(self, payload):
         """Called only for frames from the SDK's authenticated Feishu connection."""
         if (
-            self.settings.event_transport != "websocket"
+            not self.settings.enabled
+            or self.settings.event_transport != "websocket"
             or not self.settings.app_id
             or not self.settings.app_secret
         ):
@@ -187,7 +190,13 @@ class FeishuIngress:
             raise
         except (KeyError, TypeError, ValueError, ValidationError) as exc:
             raise EventError("invalid task command; provide task, Agent and Terminal", 400) from exc
-        task, created = self.store.create_task(request, event_id=event_id, message_id=message_id)
+        task, created = self.store.create_task(
+            request,
+            event_id=event_id,
+            message_id=message_id,
+            event_namespace=self.settings.app_id,
+            feishu_origin={"app_id": self.settings.app_id, "user_id": user_id, "chat_id": chat_id},
+        )
         return {"task_id": task["task_id"], "duplicate": not created}
 
 
@@ -200,7 +209,7 @@ class Notifier:
 
     @property
     def configured(self):
-        return bool(
+        return self.settings.enabled and bool(
             self.settings.webhook_url
             or (self.settings.app_id and self.settings.app_secret and self.settings.receive_id)
         )
@@ -268,6 +277,8 @@ class Notifier:
 
     def _ensure_token(self):
         settings = self.settings
+        if not settings.enabled:
+            raise RuntimeError("Feishu bot is disabled")
         if not self.token or self.clock() >= self.token_expiry:
             data = self._check(
                 self.client.post(
