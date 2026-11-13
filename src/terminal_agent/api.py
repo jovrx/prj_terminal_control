@@ -39,6 +39,18 @@ class ReleaseRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
 
+class TaskPoolCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    instruction: str = Field(min_length=1, max_length=1000)
+    project_id: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class TaskPoolPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    instruction: str | None = Field(default=None, min_length=1, max_length=1000)
+    project_id: str | None = Field(default=None, max_length=80)
+
+
 def create_app(settings: Settings, *, store=None, manager=None, background=True):
     owns_store = store is None
     store = store or Store(settings.database_path)
@@ -270,9 +282,35 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     ):
         return store.list_tasks(status=status, terminal_id=terminal_id, limit=limit)
 
+    @app.get("/api/task-pool", dependencies=protected)
+    def task_pool(terminal_id: str | None = None):
+        return store.list_task_pool(terminal_id=terminal_id)
+
+    @app.post("/api/task-pool", status_code=201, dependencies=protected)
+    def create_task_pool(body: TaskPoolCreate):
+        try:
+            with manager.lock:
+                return store.create_task_pool(**body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.patch("/api/task-pool/{pool_id}", dependencies=protected)
+    def update_task_pool(pool_id: str, body: TaskPoolPatch):
+        try:
+            with manager.lock:
+                changes = body.model_dump(exclude_unset=True)
+                return store.update_task_pool(pool_id, changes)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.delete("/api/task-pool/{pool_id}", dependencies=protected)
+    def delete_task_pool(pool_id: str):
+        with manager.lock:
+            return store.delete_task_pool(pool_id)
+
     @app.post("/api/tasks", status_code=201, dependencies=protected)
     def create_task(task: TaskRequest):
-        return store.create_task(task)[0]
+        return store.create_task(task, pool_id=task.pool_id)[0]
 
     @app.get("/api/tasks/{task_id}", dependencies=protected)
     def task(task_id: str):

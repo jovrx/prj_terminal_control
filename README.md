@@ -265,3 +265,11 @@ npm run format:check
 ```
 
 自动化测试使用真实 SQLite、调度器、事件解析器和 ASGI API；仅在 Windows 输入与 HTTP 网络边界使用可控后端，不触碰用户窗口、不向外发消息。实机验收与已验证范围见 [验收清单](docs/ACCEPTANCE.md)。
+
+## 任务池
+
+任务池模板在 WEB 和飞书之间共享。WEB 的「任务池」页面可以新增、编辑、删除模板，并将模板归属于项目或保留为未分组。新建任务时，项目终端优先看到本项目模板，再看到未分组模板；未分组终端只看到未分组模板。选择模板会填入标题和正文，正文仍可修改，任务正文和飞书输入统一最多 1000 字，模板标题最多 120 字。
+
+任务成功创建时模板在同一个 SQLite 事务中被消费并写入任务池历史；后续执行失败、超时或取消不会回池。任务历史保留原模板标题、正文和项目名称快照，项目改名或删除不会改变已创建任务的记录。浏览器使用 `task_id` 幂等，飞书使用事件/卡片提交身份幂等，重复提交不会重复消费。
+
+任务池 API 需要 Bearer token：`GET /api/task-pool?terminal_id=...` 查询，`POST /api/task-pool` 新增，`PATCH /api/task-pool/{pool_id}` 编辑，`DELETE /api/task-pool/{pool_id}` 删除。`POST /api/tasks` 可携带 `pool_id`，并使用用户最终修改后的 `instruction` 创建任务。

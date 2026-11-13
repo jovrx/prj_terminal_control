@@ -2933,3 +2933,107 @@ button svg,
 :root.dark .welcome-terminal small {
   color: #a8bbaa;
 }
+.task-pool-panel {
+  padding: 24px;
+}
+.task-pool-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+.task-pool-heading h3 {
+  margin: 0 0 6px;
+}
+.task-pool-heading p {
+  margin: 0;
+  color: var(--tone-748568);
+  font-size: 12px;
+}
+.task-pool-group {
+  margin-top: 24px;
+}
+.task-pool-group-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 2px 10px;
+  border-bottom: 1px solid var(--tone-e2ebdc);
+  color: var(--tone-577242);
+  font-size: 13px;
+}
+.task-pool-group-title span {
+  color: var(--tone-7d887d);
+  font-size: 11px;
+}
+.task-pool-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px 2px;
+  border-bottom: 1px solid var(--tone-e8ede9);
+}
+.task-pool-item-copy {
+  min-width: 0;
+  flex: 1;
+}
+.task-pool-item-copy h4 {
+  margin: 0 0 7px;
+  font-size: 14px;
+  color: var(--tone-36522b);
+}
+.task-pool-item-copy p {
+  margin: 0;
+  color: var(--tone-617466);
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.task-pool-item-copy small {
+  display: block;
+  margin-top: 8px;
+  color: var(--tone-7d887d);
+  font-size: 10px;
+}
+.task-pool-item-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.task-pool-item-actions .el-button + .el-button {
+  margin-left: 0;
+}
+.task-title-cell small {
+  display: block;
+  color: var(--tone-7d887d);
+  font-size: 10px;
+  margin-top: 4px;
+}
+.task-source-snapshot {
+  margin: 13px 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--tone-f4f8f1);
+  color: var(--tone-617466);
+  font-size: 12px;
+  line-height: 1.6;
+}
+@media (max-width: 600px) {
+  .task-pool-panel {
+    padding: 18px 16px;
+  }
+  .task-pool-heading {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .task-pool-heading .el-button {
+    margin-left: auto;
+  }
+  .task-pool-item {
+    gap: 8px;
+  }
+  .task-pool-item-actions {
+    flex-direction: column;
+  }
+}

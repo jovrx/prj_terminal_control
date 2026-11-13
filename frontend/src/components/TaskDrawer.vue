@@ -195,6 +195,10 @@ async function release() {
       </div>
       <h2 class="drawer-task-title">{{ task.instruction.split('\n')[0] }}</h2>
       <code class="drawer-task-id">{{ task.task_id }}</code>
+      <div v-if="task.source === 'task_pool'" class="task-source-snapshot">
+        来源：任务池 · {{ task.pool_title }} · 项目快照：{{ task.pool_project_name || '未分组' }}
+      </div>
+      <div v-else class="task-source-snapshot">来源：手动输入</div>
       <div class="drawer-target">
         <TerminalSquare :size="17" /><span>{{
           task.agent === 'codex' ? 'Codex' : 'Claude Code'
@@ -239,6 +243,12 @@ async function release() {
           >
           <h4 class="detail-label">完整指令</h4>
           <pre class="instruction-text">{{ task.instruction }}</pre>
+          <template v-if="task.pool_snapshot">
+            <h4 class="detail-label">原模板正文（提交时快照）</h4>
+            <pre class="instruction-text pool-original-text">{{
+              task.pool_snapshot.instruction
+            }}</pre>
+          </template>
           <h4 class="detail-label">完成时的终端截图</h4>
           <div v-if="task.screenshot_status === 'captured'" class="result-screenshot">
             <ElSkeleton v-if="imageLoading && !screenshotUrl" :rows="4" animated />

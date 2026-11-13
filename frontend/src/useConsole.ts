@@ -5,6 +5,7 @@ import type {
   RequestApi,
   RuntimeStatus,
   Task,
+  TaskPoolItem,
   Terminal,
   TerminalLaunch,
 } from './types'
@@ -27,7 +28,8 @@ export function useConsole() {
     connectionError = ref(''),
     token = ref('')
   const terminals = ref<Terminal[]>([]),
-    tasks = ref<Task[]>([])
+    tasks = ref<Task[]>([]),
+    taskPool = ref<TaskPoolItem[]>([])
   const projects = ref<Project[]>([]),
     launches = ref<TerminalLaunch[]>([])
   const runtime = ref<RuntimeStatus | null>(null),
@@ -49,6 +51,7 @@ export function useConsole() {
     online.value = false
     terminals.value = []
     tasks.value = []
+    taskPool.value = []
     projects.value = []
     launches.value = []
     preferences.value = null
@@ -102,13 +105,14 @@ export function useConsole() {
     const epoch = generation
     refreshingEpoch = epoch
     try {
-      const [windows, records, status, config, groups, starts] = await Promise.all([
+      const [windows, records, status, config, groups, starts, pool] = await Promise.all([
         request<Terminal[]>('/api/terminals'),
         request<Task[]>('/api/tasks?limit=1000'),
         request<RuntimeStatus>('/api/status'),
         request<Preferences>('/api/settings'),
         request<Project[]>('/api/projects'),
         request<TerminalLaunch[]>('/api/terminal-launches'),
+        request<TaskPoolItem[]>('/api/task-pool'),
       ])
       if (epoch !== generation) return
       terminals.value = windows
@@ -117,6 +121,7 @@ export function useConsole() {
       preferences.value = config
       projects.value = groups
       launches.value = starts
+      taskPool.value = pool
       // A stale or failed monitoring cycle must not authorize input even if HTTP is up.
       const sampledAt = status.last_tick_at ? Date.parse(status.last_tick_at) : 0
       const monitorFresh =
@@ -174,6 +179,7 @@ export function useConsole() {
     projects,
     launches,
     tasks,
+    taskPool,
     runtime,
     preferences,
     refreshedAt,

@@ -357,6 +357,7 @@ class FeishuCards:
         submission_token="",
         catalog=None,
         shortcuts_expanded=False,
+        pool_id=None,
     ):
         quick_tasks = [task.model_dump() for task in settings.quick_tasks]
         catalog = (
@@ -365,6 +366,9 @@ class FeishuCards:
             else shortcut_catalog(target["agent"], quick_tasks, settings.shortcut_catalogs)
         )
         shortcuts = catalog[category]
+        pool_items = self.store.list_task_pool(terminal_id=target["terminal_id"])
+        if pool_id and pool_id not in {item["pool_id"] for item in pool_items}:
+            raise Conflict("任务池模板已失效，请刷新卡片重新选择。")
         token = self._context(
             settings,
             user_id,
@@ -380,6 +384,9 @@ class FeishuCards:
             shortcut_options="index",
             draft=default,
             submission_token=submission_token or secrets.token_hex(16),
+            task_pool_items={item["pool_id"]: item["project_id"] for item in pool_items},
+            pool_id=pool_id,
+            pool_terminal_project_id=target.get("project_id"),
         )
         blocked = self.chat.submit_block_reason(target, target["agent"])
         available = not blocked
@@ -448,6 +455,28 @@ class FeishuCards:
                 form_button("查看截图", token, "screenshot"),
             ),
         ]
+        if pool_items or pool_id:
+            form_controls.insert(
+                0,
+                row(
+                    select(
+                        "task_pool",
+                        "从任务池选择",
+                        [("manual", "手动输入")]
+                        + [
+                            (item["pool_id"], f"{item['project_name']} · {item['title']}")
+                            for item in pool_items
+                        ],
+                        pool_id or (pool_items[0]["pool_id"] if pool_items else "manual"),
+                    ),
+                    form_button("填入任务池", token, "pool_task"),
+                ),
+            )
+        if pool_id:
+            chosen = next(item for item in pool_items if item["pool_id"] == pool_id)
+            elements.append(
+                text_block(f"已选任务池：{chosen['title']} · 正文可修改，提交成功后移除")
+            )
         elements.append(
             {
                 "tag": "form",
@@ -496,6 +525,9 @@ class FeishuCards:
                     self.result_card(settings, user_id, chat_id, existing),
                 )
             target = self._target(context["terminal_id"], context["agent"])
+            pool_id = context.get("pool_id")
+            if pool_id and context.get("pool_terminal_project_id") != target.get("project_id"):
+                raise Conflict("终端项目已变化，请刷新卡片重新选择任务池。")
             if blocked := self.chat.submit_block_reason(target, context["agent"]):
                 raise Conflict(blocked)
             if not isinstance(instruction, str) or len(instruction) > 1000:
@@ -513,6 +545,8 @@ class FeishuCards:
                     agent=context["agent"],
                     instruction=instruction,
                     submission_token=submission,
+                    pool_id=pool_id,
+                    pool_terminal_project_id=context.get("pool_terminal_project_id"),
                 )
                 confirm = button(
                     f"确认发送 {instruction.split()[0]}", confirmation, "confirm_clear"
@@ -542,6 +576,7 @@ class FeishuCards:
                 message_id="card:" + submission,
                 event_namespace=settings.app_id,
                 feishu_origin={k: context[k] for k in ("app_id", "user_id", "chat_id")},
+                pool_id=pool_id,
             )
         session = self.chat.conversations.setdefault(
             (settings.app_id, user_id, chat_id), Conversation()
@@ -565,7 +600,7 @@ class FeishuCards:
             if not isinstance(value, dict):
                 raise ValueError("invalid action")
             form_action = re.fullmatch(
-                r"(submit|category|more|shortcut|status|screenshot|create_terminal|assign_project|"
+                r"(submit|category|more|shortcut|pool_task|status|screenshot|create_terminal|assign_project|"
                 r"project_open|project_up|project_jump|project_page|project_drive|project_create)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name", ""),
@@ -727,6 +762,50 @@ class FeishuCards:
                     header["event_id"],
                     action.get("form_value", {}).get("instruction"),
                 )
+            if operation == "pool_task":
+                if context["kind"] != "workspace":
+                    raise ValueError("wrong pool context")
+                fields = action.get("form_value") or {}
+                pool_id = fields.get("task_pool")
+                target = self._target(context["terminal_id"], context["agent"])
+                if context.get("pool_terminal_project_id") != target.get("project_id"):
+                    raise Conflict("终端项目已变化，请刷新卡片重新选择任务池。")
+                if pool_id == "manual":
+                    pool_id = None
+                    default = fields.get("instruction", context.get("draft", ""))
+                    if not isinstance(default, str) or len(default) > 1000:
+                        raise ValueError("invalid draft")
+                else:
+                    if not isinstance(pool_id, str) or pool_id not in context.get(
+                        "task_pool_items", {}
+                    ):
+                        raise ValueError("pool option outside card")
+                    current = next(
+                        (
+                            item
+                            for item in self.store.list_task_pool(terminal_id=target["terminal_id"])
+                            if item["pool_id"] == pool_id
+                        ),
+                        None,
+                    )
+                    if not current or current["project_id"] != context["task_pool_items"][pool_id]:
+                        raise Conflict("任务池模板已领取或项目已变化，请刷新卡片重新选择。")
+                    default = current["instruction"]
+                return response(
+                    "已预填，正文可修改，请确认后发送" if pool_id else "已切换手动输入",
+                    self._workspace(
+                        settings,
+                        user_id,
+                        chat_id,
+                        target,
+                        default=default,
+                        pool_id=pool_id,
+                        category=context.get("shortcut_category", "native"),
+                        task_id=context.get("task_id", ""),
+                        submission_token=context.get("submission_token", token),
+                        catalog=context.get("shortcut_catalog"),
+                    ),
+                )
             if operation in {"category", "more", "shortcut"}:
                 if context["kind"] != "workspace":
                     raise ValueError("wrong shortcut context")
@@ -777,6 +856,7 @@ class FeishuCards:
                         submission_token=context.get("submission_token", token),
                         catalog=context.get("shortcut_catalog"),
                         shortcuts_expanded=operation == "category",
+                        pool_id=context.get("pool_id") if operation == "category" else None,
                     ),
                 )
             if operation == "history_screenshot":
@@ -845,6 +925,7 @@ class FeishuCards:
                         catalog=None
                         if operation == "new_task"
                         else context.get("shortcut_catalog"),
+                        pool_id=context.get("pool_id") if operation == "status" else None,
                     ),
                 )
             raise ValueError("unknown action")
@@ -909,6 +990,13 @@ class FeishuCards:
             ),
             text_block(self._summary(terminal, agent=task["agent"])),
         ]
+        if task.get("source") == "task_pool":
+            elements.append(
+                text_block(
+                    f"来源：任务池 · {task['pool_title']}\n"
+                    f"原项目：{task['pool_project_name'] or '未分组'}"
+                )
+            )
         if image_key:
             elements.append(
                 {

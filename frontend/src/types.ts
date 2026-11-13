@@ -69,6 +69,21 @@ export interface Task {
   screenshot_at: string | null
   screenshot_error: string
   error: string
+  source: 'manual' | 'task_pool'
+  pool_id: string | null
+  pool_title: string | null
+  pool_project_id: string | null
+  pool_project_name: string | null
+  pool_snapshot?: { instruction: string; title: string; project_name: string; at: string } | null
+}
+export interface TaskPoolItem {
+  pool_id: string
+  title: string
+  instruction: string
+  project_id: string | null
+  project_name: string
+  created_at: string
+  updated_at: string
 }
 export interface History {
   id: number
@@ -154,6 +169,7 @@ export interface TaskInput {
   agent: 'codex' | 'claude'
   instruction: string
   timeout_seconds: number
+  pool_id?: string
 }
 export type RequestApi = <T>(
   path: string,

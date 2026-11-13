@@ -46,6 +46,7 @@ import TaskTable from './components/TaskTable.vue'
 import TerminalCard from './components/TerminalCard.vue'
 import ProjectTerminals from './components/ProjectTerminals.vue'
 import ThemePicker from './components/ThemePicker.vue'
+import TaskPoolPanel from './components/TaskPoolPanel.vue'
 
 const {
   authenticated,
@@ -57,6 +58,7 @@ const {
   projects,
   launches,
   tasks,
+  taskPool,
   runtime,
   preferences,
   refreshedAt,
@@ -65,11 +67,12 @@ const {
   login,
   logout,
 } = useConsole()
-type View = 'overview' | 'terminals' | 'tasks' | 'channels' | 'settings'
+type View = 'overview' | 'terminals' | 'tasks' | 'task-pool' | 'channels' | 'settings'
 const navigation = [
   { key: 'overview' as View, label: '工作台总览', icon: LayoutDashboard },
   { key: 'terminals' as View, label: '终端管理', icon: TerminalSquare },
   { key: 'tasks' as View, label: '任务记录', icon: ClipboardList },
+  { key: 'task-pool' as View, label: '任务池', icon: ClipboardList },
   { key: 'channels' as View, label: '渠道', icon: Plug },
   { key: 'settings' as View, label: '设置', icon: Settings2 },
 ]
@@ -81,6 +84,7 @@ const titles = {
   overview: '工作台总览',
   terminals: '终端管理',
   tasks: '任务记录',
+  'task-pool': '任务池',
   channels: '渠道',
   settings: '设置',
 }
@@ -88,6 +92,7 @@ const subtitles = {
   overview: '所有终端与任务，一目了然。',
   terminals: '按项目组织终端，在项目目录开启独立窗口。',
   tasks: '每个任务的执行过程，都有迹可循。',
+  'task-pool': '维护可重复使用的一次性任务模板。',
   channels: '管理消息渠道、任务接收与状态通知。',
   settings: '按你的工作方式，配置本地控制台。',
 }
@@ -135,7 +140,7 @@ const completedTasks = computed(() => tasks.value.filter((task) => task.status =
 const filteredTasks = computed(() =>
   tasks.value.filter(
     (task) =>
-      `${task.instruction} ${task.task_id} ${task.terminal_id}`
+      `${task.instruction} ${task.pool_title || ''} ${task.source === 'task_pool' ? '任务池' : '手动输入'} ${task.task_id} ${task.terminal_id}`
         .toLowerCase()
         .includes(query.value.toLowerCase()) &&
       (filter.value === 'all' || task.status === filter.value),
@@ -258,7 +263,7 @@ function retry() {
                 @click="discover"
                 ><RefreshCw :size="15" />重新发现</ElButton
               ><ElButton
-                v-if="['overview', 'terminals', 'tasks'].includes(view)"
+                v-if="['overview', 'terminals', 'tasks', 'task-pool'].includes(view)"
                 type="primary"
                 :disabled="!online || !available.length"
                 @click="create()"
@@ -449,6 +454,14 @@ function retry() {
                 />
               </div></section
           ></template>
+          <TaskPoolPanel
+            v-else-if="view === 'task-pool'"
+            :items="taskPool"
+            :projects="projects"
+            :online="online"
+            :request="request"
+            @changed="retry"
+          />
           <ChannelsPanel
             v-else-if="view === 'channels' && preferences"
             :data="preferences"
@@ -481,6 +494,7 @@ function retry() {
         :timeout="preferences?.editable.timeout_seconds || 1800"
         :online="online"
         :request="request"
+        :task-pool="taskPool"
         @close="createOpen = false"
         @created="created"
       />

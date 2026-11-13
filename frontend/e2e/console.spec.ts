@@ -247,6 +247,7 @@ async function backend(
         },
       })
     }
+    if (path === '/api/task-pool') return route.fulfill({ json: [] })
     if (path.startsWith('/api/terminals'))
       return route.fulfill({
         json: options.empty

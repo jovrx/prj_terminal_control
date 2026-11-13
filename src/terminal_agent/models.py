@@ -104,7 +104,8 @@ class TaskRequest(BaseModel):
     task_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     agent: Agent
     terminal_id: str = Field(min_length=1, max_length=80)
-    instruction: str = Field(min_length=1, max_length=32000)
+    instruction: str = Field(min_length=1, max_length=1000)
+    pool_id: str | None = Field(default=None, min_length=1, max_length=80)
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
 
     @field_validator("agent")

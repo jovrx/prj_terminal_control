@@ -12,7 +12,7 @@ import {
   ElSelect,
 } from 'element-plus'
 import { agentNames, canSend, message } from '../domain'
-import type { RequestApi, Task, Terminal } from '../types'
+import type { RequestApi, Task, TaskPoolItem, Terminal } from '../types'
 const props = defineProps<{
   open: boolean
   terminals: Terminal[]
@@ -21,6 +21,7 @@ const props = defineProps<{
   online: boolean
   minimumConfidence: number
   request: RequestApi
+  taskPool: TaskPoolItem[]
 }>()
 const emit = defineEmits<{ close: []; created: [task: Task] }>()
 const form = reactive({
@@ -28,6 +29,7 @@ const form = reactive({
   agent: 'codex' as 'codex' | 'claude',
   instruction: '',
   minutes: 30,
+  pool_id: '',
 })
 const busy = ref(false),
   error = ref('')
@@ -36,6 +38,16 @@ const available = computed(() =>
   props.terminals.filter((terminal) => canSend(terminal, props.minimumConfidence)),
 )
 const target = computed(() => props.terminals.find((t) => t.terminal_id === form.terminal_id))
+const availablePool = computed(() => {
+  const projectId = target.value?.project_id ?? null
+  return props.taskPool
+    .filter((item) => item.project_id === null || item.project_id === projectId)
+    .sort((a, b) => {
+      if (a.project_id === projectId && b.project_id !== projectId) return -1
+      if (a.project_id !== projectId && b.project_id === projectId) return 1
+      return a.created_at.localeCompare(b.created_at)
+    })
+})
 const submittable = computed(
   () =>
     !!target.value &&
@@ -43,7 +55,7 @@ const submittable = computed(
     (target.value.agent === 'shell' || target.value.agent === form.agent) &&
     props.online &&
     !!form.instruction.trim() &&
-    form.instruction.length <= 32000 &&
+    form.instruction.length <= 1000 &&
     form.minutes >= 1 &&
     form.minutes <= 1440,
 )
@@ -54,10 +66,18 @@ watch(
     submissionId.value = crypto.randomUUID()
     form.terminal_id = props.selected || available.value[0]?.terminal_id || ''
     form.instruction = ''
+    form.pool_id = ''
     form.minutes = Math.max(1, Math.ceil(props.timeout / 60))
     error.value = ''
     if (target.value?.agent === 'claude') form.agent = 'claude'
     else form.agent = 'codex'
+    selectDefaultPool()
+  },
+)
+watch(
+  () => form.terminal_id,
+  () => {
+    if (props.open && !busy.value) selectDefaultPool()
   },
 )
 watch(
@@ -79,6 +99,7 @@ async function submit() {
         task_id: submissionId.value,
         agent: form.agent,
         instruction: form.instruction,
+        ...(form.pool_id ? { pool_id: form.pool_id } : {}),
         timeout_seconds: form.minutes * 60,
       }),
     })
@@ -88,6 +109,16 @@ async function submit() {
   } finally {
     busy.value = false
   }
+}
+function selectPool(poolId: string | null) {
+  form.pool_id = poolId || ''
+  const selected = availablePool.value.find((item) => item.pool_id === poolId)
+  if (selected) form.instruction = selected.instruction
+}
+function selectDefaultPool() {
+  const selected = availablePool.value[0]
+  form.pool_id = selected?.pool_id || ''
+  form.instruction = selected?.instruction || ''
 }
 </script>
 <template>
@@ -142,13 +173,28 @@ async function submit() {
             controls-position="right"
         /></ElFormItem>
       </div>
+      <ElFormItem label="任务池模板" for="task-pool-select"
+        ><ElSelect
+          id="task-pool-select"
+          v-model="form.pool_id"
+          aria-label="任务池模板"
+          clearable
+          :disabled="busy"
+          placeholder="手动输入任务"
+          @change="selectPool"
+          ><ElOption label="手动输入任务" value="" /><ElOption
+            v-for="item in availablePool"
+            :key="item.pool_id"
+            :label="`${item.project_name} · ${item.title}`"
+            :value="item.pool_id" /></ElSelect
+      ></ElFormItem>
       <ElFormItem label="任务内容" for="task-instruction"
         ><ElInput
           id="task-instruction"
           v-model="form.instruction"
           type="textarea"
           :rows="7"
-          :maxlength="32000"
+          :maxlength="1000"
           show-word-limit
           :disabled="busy"
           placeholder="描述需要 Agent 完成的工作，可使用多行说明要求和验收标准。"
