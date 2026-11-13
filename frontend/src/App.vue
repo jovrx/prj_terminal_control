@@ -45,6 +45,7 @@ import TaskDrawer from './components/TaskDrawer.vue'
 import TaskTable from './components/TaskTable.vue'
 import TerminalCard from './components/TerminalCard.vue'
 import ProjectTerminals from './components/ProjectTerminals.vue'
+import ThemePicker from './components/ThemePicker.vue'
 
 const {
   authenticated,
@@ -233,6 +234,7 @@ function retry() {
             工作空间<ChevronRight :size="13" /><span>{{ titles[view] }}</span>
           </div>
           <div class="topbar-right">
+            <ThemePicker />
             <span class="live-connection" :class="{ disconnected: !online }"
               ><span class="live-dot"></span>{{ online ? '服务在线' : '连接异常' }}</span
             ><span class="topbar-separator"></span

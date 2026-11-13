@@ -15,6 +15,7 @@ from .models import TaskRequest
 from .scrollshot import HistoryChanged, RestoreError
 from .service import raw_window
 from .storage import Conflict, NotFound
+from .windows import InputError
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 4
@@ -179,7 +180,6 @@ class FeishuCards:
     def _management(self, settings, user_id, chat_id, target, token, *, release_task_id=None):
         controls = actions(
             button("重新识别", token, "rescan"),
-            button("多屏截图（最近3屏）", token, "history_screenshot"),
             button("↑ 上一条历史", token, "key", key="up"),
             button("↓ 下一条历史", token, "key", key="down"),
             button("Esc", token, "key", key="esc"),
@@ -711,7 +711,8 @@ class FeishuCards:
                     reset_confirmed=True,
                 )
             if context.get("kind") not in {"workspace", "result"} and not (
-                context.get("kind") == "history" and operation == "history_screenshot"
+                context.get("kind") == "history"
+                and operation in {"history_screenshot", "screenshot"}
             ):
                 raise ValueError("wrong card kind")
             if operation == "submit":
@@ -794,7 +795,7 @@ class FeishuCards:
                     },
                 )
                 return response(
-                    "已请求更早3屏，完成后回到底部并发送到此私聊。"
+                    "已请求更早3页，完成后回到底部并发送到此私聊。"
                     if context.get("history_cursor")
                     else "已请求最近3屏长截图，完成后回到底部并发送到此私聊。"
                 )
@@ -1166,6 +1167,8 @@ class FeishuCards:
                 command_response = (
                     task["status"] == "COMMAND_SENT" and task["input_kind"] == "command"
                 )
+            snapshot = None
+            snapshot_unavailable = False
             if saved_result:
                 screenshot = self.store.task_screenshot(task_id)
             else:
@@ -1177,13 +1180,76 @@ class FeishuCards:
                         raise Conflict("目标窗口已关闭或不可见。")
                 else:
                     target = self._target(context["terminal_id"], context["agent"])
-                screenshot = backend.screenshot(raw_window(target))
+                with self.store.lock:
+                    if context["terminal_id"] in self.store.capturing_windows:
+                        raise Conflict("目标终端正在截图，请稍后重试。")
+                    self.store.capturing_windows.add(context["terminal_id"])
+                try:
+                    capture = getattr(backend, "history_screenshot", None)
+                    if capture is not None:
+                        try:
+                            snapshot = capture(raw_window(target), pages=1)
+                        except RestoreError:
+                            raise
+                        except InputError:
+                            snapshot_unavailable = True
+                    else:
+                        snapshot_unavailable = True
+                    screenshot = (
+                        snapshot.png if snapshot else backend.screenshot(raw_window(target))
+                    )
+                finally:
+                    with self.store.lock:
+                        self.store.capturing_windows.discard(context["terminal_id"])
+            if not self._bound(settings, context["user_id"], context["chat_id"]):
+                return
             key = notifier.upload_image(screenshot)
+            if not self._bound(settings, context["user_id"], context["chat_id"]):
+                return
+            controls = []
+            if saved_result or (snapshot and snapshot.cursor and not snapshot.reached_top):
+                controls = [
+                    button(
+                        "再往上查3页截图",
+                        self._context(
+                            settings,
+                            context["user_id"],
+                            context["chat_id"],
+                            kind="history",
+                            terminal_id=context["terminal_id"],
+                            agent=context["agent"],
+                            task_id=task_id or "",
+                            history_pages=0 if saved_result else 1,
+                            history_cursor=snapshot.cursor if snapshot else None,
+                        ),
+                        "history_screenshot",
+                    )
+                ]
+            elif snapshot_unavailable:
+                controls = [
+                    button(
+                        "查看截图",
+                        self._context(
+                            settings,
+                            context["user_id"],
+                            context["chat_id"],
+                            kind="history",
+                            terminal_id=context["terminal_id"],
+                            agent=context["agent"],
+                            task_id=task_id or "",
+                        ),
+                        "screenshot",
+                    )
+                ]
             content = card(
                 "终端截图",
                 [
                     text_block(self._terminal_project_text(context["terminal_id"])),
-                    text_block("已保存的任务结果" if saved_result else "当前终端画面"),
+                    text_block(
+                        "已保存的任务结果；继续查阅将另起终端当前历史（含当前底部），单独累计。"
+                        if saved_result
+                        else "当前终端画面 · 已查看 1 页"
+                    ),
                     {
                         "tag": "img",
                         "img_key": key,
@@ -1191,15 +1257,26 @@ class FeishuCards:
                         "preview": True,
                         "scale_type": "fit_horizontal",
                     },
+                    *(
+                        [text_block("当前无法校验历史位置，请重新查看截图后再向上查阅。")]
+                        if snapshot_unavailable
+                        else []
+                    ),
+                    *([text_block("已到历史顶部。")] if snapshot and snapshot.reached_top else []),
+                    *controls,
                 ],
             )
             notifier.send_card(
                 context["chat_id"], content, uuid="screenshot:" + payload["request_id"]
             )
-        except Exception:
+        except Exception as exc:
+            if not self._bound(settings, context["user_id"], context["chat_id"]):
+                return
             notifier.send_text(
                 context["chat_id"],
-                "截图暂不可用，请检查目标窗口或应用的图片上传权限。",
+                str(exc)
+                if isinstance(exc, (RestoreError, Conflict))
+                else "截图暂不可用，请检查目标窗口或应用的图片上传权限。",
                 uuid="screenshot-error:" + payload["request_id"],
             )
             raise
@@ -1230,10 +1307,11 @@ class FeishuCards:
         if not self.store.claim_capture_request(f"{settings.app_id}:{payload['request_id']}", now):
             return
         cursor = context.get("history_cursor")
+        page_request = context.get("kind") == "history" or cursor is not None
         page_claim = f"history-page:{settings.app_id}:{payload['history_screenshot']}"
-        if cursor is not None and not self.store.claim_capture_request(page_claim, now):
+        if page_request and not self.store.claim_capture_request(page_claim, now):
             return
-        delivery_id = payload["history_screenshot"] if cursor is not None else payload["request_id"]
+        delivery_id = payload["history_screenshot"] if page_request else payload["request_id"]
         delivered = False
 
         def history_token(next_cursor=None, total=0):
@@ -1250,9 +1328,8 @@ class FeishuCards:
             )
 
         try:
-            result = manager.history_screenshot(
-                context["terminal_id"], context["agent"], **({"cursor": cursor} if cursor else {})
-            )
+            options = {"cursor": cursor} if cursor else {}
+            result = manager.history_screenshot(context["terminal_id"], context["agent"], **options)
             if not authorized():
                 return
             image_key = notifier.upload_image(result.png)
@@ -1277,9 +1354,13 @@ class FeishuCards:
                 )
                 if result.reached_top or (result.pages == 2 and not result.cursor):
                     description += "\n已到历史顶部。"
-            description += f"\n累计已查看 {total} 屏。"
+            description += f"\n累计已查看 {total} 页。"
             controls = (
-                [button("再往前截3屏", history_token(result.cursor, total), "history_screenshot")]
+                [
+                    button(
+                        "再往上查3页截图", history_token(result.cursor, total), "history_screenshot"
+                    )
+                ]
                 if result.cursor and not result.reached_top
                 else []
             )
@@ -1312,7 +1393,7 @@ class FeishuCards:
                         "请重新截图",
                         [
                             text_block(str(exc)),
-                            button("重新截取最近3屏", history_token(), "history_screenshot"),
+                            button("查看截图", history_token(), "screenshot"),
                         ],
                     ),
                     uuid="history-screenshot-error:" + delivery_id,
@@ -1329,7 +1410,7 @@ class FeishuCards:
                 uuid="history-screenshot-error:" + payload["request_id"],
             )
         finally:
-            if cursor is not None and not delivered:
+            if page_request and not delivered:
                 # Failed delivery must leave the button usable for a manual retry.
                 # Stable delivery UUIDs cover an ambiguous send response.
                 with self.store.transaction():

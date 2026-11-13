@@ -313,7 +313,7 @@ class WindowsBackend:
         if not self.validate(window) or win32gui.GetForegroundWindow() != window.hwnd:
             raise InputError("foreground target identity could not be verified")
 
-    def history_screenshot(self, window, *, cursor=None):
+    def history_screenshot(self, window, *, cursor=None, pages=3):
         from .scrollshot import MAX_BYTES, CaptureResult, HistoryChanged, RestoreError
 
         if not self.validate(window):
@@ -330,6 +330,8 @@ class WindowsBackend:
         ]
         if cursor is not None:
             args += ["--cursor", json.dumps(cursor)]
+        if pages != 3:
+            args += ["--pages", str(pages)]
         with INPUT_LOCK:
             output = b""
             try:
@@ -352,7 +354,7 @@ class WindowsBackend:
                 if (
                     metadata.get("restored") is not True
                     or type(metadata.get("pages")) is not int
-                    or not 1 <= metadata["pages"] <= 3
+                    or not 1 <= metadata["pages"] <= pages
                     or not png.startswith(b"\x89PNG\r\n\x1a\n")
                     or len(png) > MAX_BYTES
                     or not self.validate(window)

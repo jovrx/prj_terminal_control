@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import ThemePicker from './ThemePicker.vue'
 import { ArrowRight, Check, Command, KeyRound, LockKeyhole, TerminalSquare } from 'lucide-vue-next'
 import { ElButton, ElInput } from 'element-plus'
 defineProps<{ loading: boolean; error: string }>()
@@ -38,6 +39,7 @@ const value = ref('')
       <div class="story-bottom"><LockKeyhole :size="14" /> 本地运行 · 数据留在你的电脑</div>
     </section>
     <section class="login-form-region">
+      <div class="login-theme"><ThemePicker /></div>
       <div class="login-form">
         <span class="form-kicker">欢迎回来</span>
         <h2>连接你的工作台</h2>
