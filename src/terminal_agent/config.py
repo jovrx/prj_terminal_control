@@ -93,6 +93,8 @@ class Settings(BaseModel):
     startup_seconds: int = Field(default=45, ge=1, le=300)
     unknown_seconds: int = Field(default=30, ge=1, le=600)
     stable_samples: int = Field(default=2, ge=2, le=10)
+    completion_stable_samples: int = Field(default=3, ge=2, le=10)
+    completion_quiet_seconds: float = Field(default=6, ge=0, le=60)
     minimum_confidence: float = Field(default=0.9, ge=0.9, le=1)
     uia_timeout_seconds: float = Field(default=10, ge=1, le=30)
     paste_settle_seconds: float = Field(default=0.5, ge=0.2, le=5)

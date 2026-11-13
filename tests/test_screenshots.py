@@ -16,7 +16,9 @@ from .helpers import TEST_PNG, FakeWindows
 @pytest.fixture
 def screenshot_app(tmp_path):
     settings = Settings(
-        database_path=str(tmp_path / "results.db"), api_token="screenshot-test-token"
+        database_path=str(tmp_path / "results.db"),
+        api_token="screenshot-test-token",
+        completion_quiet_seconds=0,
     )
     store = Store(settings.database_path)
     backend = FakeWindows()
@@ -41,6 +43,7 @@ def finish(manager, store, backend):
     manager.tick()
     manager.tick()
     backend.screen = Screen(text="OpenAI Codex\n修复完成\nWorked for 2s • 01:01\n›")
+    manager.tick()
     manager.tick()
     manager.tick()
     return store.get_task(task["task_id"])

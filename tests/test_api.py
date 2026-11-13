@@ -25,6 +25,15 @@ def client(tmp_path):
 AUTH = {"Authorization": "Bearer local-test-token"}
 
 
+def test_refresh_reads_current_terminal_state_without_advancing_tasks(client):
+    session, store, manager = client
+    result = session.post("/api/terminals/refresh", headers=AUTH)
+    assert result.status_code == 200
+    assert result.json()[0]["screen_state"] == "ready"
+    assert store.list_terminals()[0]["agent"] == "codex"
+    assert manager.backend.sent == []
+
+
 def test_management_data_and_input_require_bearer(client):
     session, _, _ = client
     assert session.get("/health").status_code == 200

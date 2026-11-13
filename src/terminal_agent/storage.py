@@ -778,6 +778,11 @@ class Store:
             f"SELECT * FROM tasks WHERE status NOT IN ({placeholders})", tuple(STOPPED)
         )
 
+    def timed_out_reservations(self):
+        return self._rows(
+            "SELECT * FROM tasks WHERE status='TIMEOUT' AND reserved=1 AND sent_at IS NOT NULL"
+        )
+
     def _record(self, task_id, status, reason, timestamp):
         task = self.get_task(task_id)
         self.db.execute(

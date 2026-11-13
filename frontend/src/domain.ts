@@ -86,6 +86,7 @@ export function terminalReason(reason: string): string {
       '已识别 Agent，但尚未确认输入区空闲，请等待执行结束并清空未发送文字。',
     'Codex input is not empty or cursor unavailable':
       'Codex 输入区已有文字或无法确认光标，请清空未发送内容并取消文本选择。',
+    'verified agent input draft': '发送前会清空终端中未发送的文字。',
     'approval/login interaction visible': 'Agent 正等待授权或登录，请到实际终端处理后再试。',
     'current error marker': '终端出现错误，请到实际窗口检查。',
   }
@@ -98,7 +99,7 @@ export function canSend(terminal: Terminal, minimumConfidence = 0.9): boolean {
     !terminal.current_task_id &&
     freshObservation(terminal) &&
     terminal.confidence >= minimumConfidence &&
-    terminal.screen_state === 'ready' &&
+    (terminal.screen_state === 'ready' || terminal.reason === 'verified agent input draft') &&
     terminal.agent !== 'unknown'
   )
 }

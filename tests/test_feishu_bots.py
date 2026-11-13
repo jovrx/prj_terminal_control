@@ -244,6 +244,28 @@ def test_connections_expose_all_bot_identities(fleet):
     assert connections[1]["state"] == "disabled" and not connections[1]["enabled"]
 
 
+def test_runtime_processes_rescan_outbox_without_replying_raw_operation(fleet, monkeypatch):
+    from .test_feishu_cards import click
+
+    client, _, store, manager = fleet
+    client.patch(BASE, headers=AUTH, json={"app_id": "cli_scan"})
+    runtime = client.app.state.feishu_fleet.get("default")
+    store.bind_feishu("cli_scan", "ou_owner", "oc_private")
+    content = runtime.cards._listing(runtime.settings, "ou_owner", "oc_private")
+    delivered = []
+    monkeypatch.setattr(
+        runtime.notifier, "send_card", lambda chat, content, **kw: delivered.append(content)
+    )
+    monkeypatch.setattr(
+        runtime.notifier, "reply", lambda *a, **kw: pytest.fail("must process operation")
+    )
+    click(runtime.cards, runtime.settings, content, "刷新终端")
+    runtime.flush()
+    assert store.list_terminals()[0]["screen_state"] == "ready"
+    assert len(delivered) == 1 and not runtime.reply_failed
+    assert manager.backend.sent == []
+
+
 def test_same_message_ids_on_two_bots_are_independent_and_results_use_origin(fleet, monkeypatch):
     client, _, store, _ = fleet
     credentials = {

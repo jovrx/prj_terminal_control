@@ -26,7 +26,7 @@ class FakeWindows:
             raise RuntimeError("window disappeared")
         return self.screen
 
-    def send(self, window, text, guard):
+    def send(self, window, text, guard, *, detector_rules=None):
         if not guard(self.capture(window)):
             raise RuntimeError("input guard rejected current screen")
         if self.fail_send:

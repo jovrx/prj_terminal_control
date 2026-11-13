@@ -305,6 +305,9 @@ def test_native_setup_failure_closes_controller_and_preserves_original_error(mon
     )
     name = "TrayFailureTest" + uuid.uuid4().hex
     monkeypatch.setattr(tray_windows, "WINDOW_CLASS", name)
+    # Exercise native setup even when the user's real resident tray is running.
+    instance = tray_windows.TrayInstance
+    monkeypatch.setattr(tray_windows, "TrayInstance", lambda: instance("Local\\" + name))
     icon = tray_windows.WindowsTray(managed)
     icon.show_icon = lambda **kwargs: (_ for _ in ()).throw(RuntimeError("simulated icon failure"))
     with pytest.raises(RuntimeError, match="simulated icon failure"):

@@ -204,6 +204,8 @@ def test_unassigned_project_is_explicit_and_grouped_paging_keeps_targets(cards_c
 
 
 def test_project_context_in_both_screenshot_cards_and_clear_confirmation(cards_context):
+    from terminal_agent.scrollshot import CaptureResult
+
     store, target, settings, cards, outgoing = cards_context
     assign_project(store, target)
     content = workspace(cards_context)
@@ -224,7 +226,7 @@ def test_project_context_in_both_screenshot_cards_and_clear_confirmation(cards_c
         settings,
         outgoing[-1][2],
         notifier,
-        SimpleNamespace(history_screenshot=lambda *a: SimpleNamespace(png=b"image", pages=3)),
+        SimpleNamespace(history_screenshot=lambda *a: CaptureResult(b"image", 3)),
     )
     assert len(sent) == 2
     assert all("服务项目" in json.dumps(card, ensure_ascii=False) for card in sent)

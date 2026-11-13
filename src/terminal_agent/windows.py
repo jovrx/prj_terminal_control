@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from ctypes import wintypes
+from dataclasses import asdict
 
 from .models import RawWindow, Screen
 
@@ -281,14 +282,39 @@ class WindowsBackend:
             raise InputError("window screenshot is invalid or oversized")
         return result.stdout
 
+    def bring_to_front(self, window):
+        import win32con
+        import win32gui
+
+        with INPUT_LOCK:
+            if not self.validate(window):
+                raise InputError("foreground target identity changed")
+            try:
+                # Clear any persistent flag left by an older card before activation.
+                win32gui.SetWindowPos(
+                    window.hwnd,
+                    win32con.HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+                )
+            except Exception as exc:
+                raise InputError("无法将终端调到前台。") from exc
+            self._activate_window(window)
+            self._foreground_guard(window)
+            if win32gui.GetWindowLong(window.hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST:
+                raise InputError("窗口仍处于始终置顶状态，请在电脑上取消置顶后重试。")
+
     def _foreground_guard(self, window):
         import win32gui
 
         if not self.validate(window) or win32gui.GetForegroundWindow() != window.hwnd:
             raise InputError("foreground target identity could not be verified")
 
-    def history_screenshot(self, window):
-        from .scrollshot import MAX_BYTES, CaptureResult, RestoreError
+    def history_screenshot(self, window, *, cursor=None):
+        from .scrollshot import MAX_BYTES, CaptureResult, HistoryChanged, RestoreError
 
         if not self.validate(window):
             raise InputError("history screenshot target identity changed")
@@ -302,6 +328,8 @@ class WindowsBackend:
             str(window.window_token),
             window.process_name,
         ]
+        if cursor is not None:
+            args += ["--cursor", json.dumps(cursor)]
         with INPUT_LOCK:
             output = b""
             try:
@@ -316,6 +344,12 @@ class WindowsBackend:
                 _, header, png = output.split(b"\n", 2)
                 metadata = json.loads(header)
                 if (
+                    metadata.get("error") == "history_changed"
+                    and metadata.get("restored") is True
+                    and self.validate(window)
+                ):
+                    raise HistoryChanged()
+                if (
                     metadata.get("restored") is not True
                     or type(metadata.get("pages")) is not int
                     or not 1 <= metadata["pages"] <= 3
@@ -324,7 +358,14 @@ class WindowsBackend:
                     or not self.validate(window)
                 ):
                     raise InputError("invalid history screenshot")
-                return CaptureResult(png, metadata["pages"])
+                return CaptureResult(
+                    png,
+                    metadata["pages"],
+                    metadata.get("cursor"),
+                    metadata.get("reached_top", False),
+                )
+            except HistoryChanged:
+                raise  # The helper's finally already verified restoration.
             except Exception as exc:
                 # A killed/hung helper may never reach its finally. Restore independently.
                 output = getattr(exc, "stdout", None) or output
@@ -465,7 +506,121 @@ class WindowsBackend:
             send_input(len(releases), releases, ctypes.sizeof(Input))
             raise InputError("SendInput was rejected or only partially inserted")
 
-    def send(self, window, text, guard):
+    def send(self, window, text, guard, *, detector_rules=None):
+        if not self.validate(window):
+            raise InputError("target identity no longer matches")
+        from .console_input_probe import safe_screen, screen_digest, validate_text
+
+        validate_text(text)  # Validate without side effects; never silently alter controls.
+        with INPUT_LOCK:
+            screen = self.capture(window)
+            if not window.visible or not safe_screen(screen) or not guard(screen):
+                raise InputError("终端已不适合接收此输入，未发送后台命令。")
+            request = {
+                "window": asdict(window),
+                "text": text,
+                "expected_digest": screen_digest(screen),
+                "uia_timeout": self.uia_timeout,
+                "settle": self.paste_settle,
+                "detector_rules": detector_rules or {},
+            }
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-m", "terminal_agent.console_input_probe"],
+                    input=json.dumps(request, ensure_ascii=True),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=2 * self.uia_timeout + self.paste_settle + 15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise InputError(
+                    "后台发送中断，输入可能已写入或提交，请手动检查；不会自动重试。"
+                ) from exc
+            try:
+                if len(result.stdout) > 10000:
+                    raise ValueError("oversized response")
+                reply = json.loads(result.stdout.splitlines()[-1])
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid response")
+            except (IndexError, TypeError, ValueError) as exc:
+                raise InputError("无法确认后台发送结果，请手动检查；不会自动重试。") from exc
+            if (
+                result.returncode
+                or reply.get("ok") is not True
+                or reply.get("submitted") is not True
+            ):
+                reason = reply.get("reason")
+                raise InputError(
+                    reason[:500]
+                    if isinstance(reason, str) and reason
+                    else "后台发送未确认，请手动检查；不会自动重试。"
+                )
+            if not self.validate(window):
+                raise InputError("后台输入已尝试提交，但窗口身份已变化；不会自动重试。")
+
+    def send_key(self, window, key, *, expected_agent=None):
+        from .console_input_probe import safe_screen, screen_digest
+
+        if key not in {"up", "down", "esc", "enter"}:
+            raise InputError("不支持的终端快捷键。")
+        if not self.validate(window):
+            raise InputError("target identity no longer matches")
+        screen = self.capture(window)
+        if not safe_screen(screen):
+            raise InputError("终端当前不可接收快捷键。")
+        if key == "enter":
+            from .detector import Detector
+
+            observation = Detector().detect(screen)
+            if (
+                observation.agent not in {"codex", "claude"}
+                or (expected_agent is not None and observation.agent != expected_agent)
+                or observation.confidence < 0.9
+            ):
+                raise InputError("无法确认当前 Agent 输入区，未发送回车，请刷新状态。")
+        request = {
+            "window": asdict(window),
+            "key": key,
+            "expected_digest": screen_digest(screen),
+            "uia_timeout": self.uia_timeout,
+            "settle": self.paste_settle,
+        }
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "terminal_agent.console_input_probe"],
+                input=json.dumps(request, ensure_ascii=True),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=2 * self.uia_timeout + 15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise InputError("后台快捷键发送中断，请手动检查；不会自动重试。") from exc
+        try:
+            if len(result.stdout) > 10000:
+                raise ValueError("oversized response")
+            reply = json.loads(result.stdout.splitlines()[-1])
+            if not isinstance(reply, dict):
+                raise ValueError("invalid response")
+        except (IndexError, TypeError, ValueError) as exc:
+            raise InputError("无法确认后台快捷键结果，请手动检查；不会自动重试。") from exc
+        if result.returncode or reply.get("ok") is not True or reply.get("submitted") is not True:
+            reason = reply.get("reason")
+            raise InputError(
+                reason[:500]
+                if isinstance(reason, str) and reason
+                else "后台快捷键未确认，请手动检查；不会自动重试。"
+            )
+        if not self.validate(window):
+            raise InputError("后台快捷键已尝试发送，但窗口身份已变化；不会自动重试。")
+
+    def send_foreground(self, window, text, guard):
+        """Legacy explicit sender; the default background path never falls back here."""
         # Identity check precedes imports, clipboard access, focus, and all key events.
         if not self.validate(window):
             raise InputError("target identity no longer matches")

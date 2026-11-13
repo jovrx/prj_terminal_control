@@ -12,7 +12,7 @@ from .feishu_chat import AGENTS, Conversation
 from .feishu_projects import FeishuProjectControls
 from .feishu_terminal_controls import TerminalControls
 from .models import TaskRequest
-from .scrollshot import RestoreError
+from .scrollshot import HistoryChanged, RestoreError
 from .service import raw_window
 from .storage import Conflict, NotFound
 
@@ -166,15 +166,24 @@ class FeishuCards:
     def _terminal_name(terminal):
         return terminal.get("display_name") or terminal["title"] or terminal["terminal_id"]
 
+    def _short_terminal_name(self, terminal):
+        name = " ".join(self._terminal_name(terminal).split())
+        return name if len(name) <= 20 else name[:19] + "…"
+
     def _summary(self, terminal, *, agent=None):
         return (
-            f"{self._project_name(terminal)} · {self._terminal_name(terminal)[:60]}\n"
+            f"{self._project_name(terminal)} · {self._short_terminal_name(terminal)}\n"
             f"{AGENTS.get(agent or terminal['agent'], '未识别')}"
         )
 
     def _management(self, settings, user_id, chat_id, target, token, *, release_task_id=None):
         controls = actions(
+            button("重新识别", token, "rescan"),
             button("多屏截图（最近3屏）", token, "history_screenshot"),
+            button("↑ 上一条历史", token, "key", key="up"),
+            button("↓ 下一条历史", token, "key", key="down"),
+            button("Esc", token, "key", key="esc"),
+            button("临时置顶", token, "topmost"),
             button("切换终端", token, "list"),
             button("新建终端", token, "new_terminal"),
             button("新建项目", token, "new_project"),
@@ -192,6 +201,21 @@ class FeishuCards:
 
     def _details(self, target, *, task=None):
         text = f"{self._project_text(target)}\n终端：{self._terminal_name(target)}"
+        text += f"\n识别状态：{STATES.get(target['screen_state'], '待识别')}"
+        if target.get("reason"):
+            reason = {
+                "verified agent input draft": "输入框已有文字；发送新命令或任务前会自动清空。",
+                "Codex input is not empty or cursor unavailable": (
+                    "Codex 输入框已有草稿或无法读取光标，请在电脑确认后重新识别。"
+                ),
+                "agent identity not established from UIA": (
+                    "当前文字无法确认 Agent 类型，请重新识别。"
+                ),
+                "UIA window sampling failed": "窗口读取失败，请重新识别。",
+            }.get(target["reason"], target["reason"])
+            text += f"\n识别原因：{reason}"
+        if blocked := self.chat.submit_block_reason(target, target["agent"]):
+            text += f"\n发送限制：{blocked}"
         if target.get("display_name") and target.get("title"):
             text += f"\n窗口标题：{target['title']}"
         if task:
@@ -229,7 +253,7 @@ class FeishuCards:
                 previous_project = item.get("project_id")
             if item.get("project_id"):
                 project_details[item["project_id"]] = self._project_text(item)
-            name = self._terminal_name(item)
+            name = self._short_terminal_name(item)
             label = (
                 "已预留"
                 if item.get("current_task_id")
@@ -237,9 +261,7 @@ class FeishuCards:
             )
             elements.append(
                 row(
-                    text_block(
-                        f"{index}. {name[:100]}\n{AGENTS.get(item['agent'], '未识别')} · {label}"
-                    ),
+                    text_block(f"{index}. {name}\n{AGENTS.get(item['agent'], '未识别')} · {label}"),
                     button("选择此终端", token, "select", terminal_id=item["terminal_id"]),
                 )
             )
@@ -252,7 +274,7 @@ class FeishuCards:
         controls = [
             button("新建终端", token, "new_terminal"),
             button("新建项目", token, "new_project"),
-            button("刷新终端", token, "list", page=page),
+            button("刷新终端", token, "rescan", page=page),
             button("最近任务", token, "tasks"),
         ]
         if page:
@@ -281,7 +303,7 @@ class FeishuCards:
             elements.append(
                 row(
                     text_block(
-                        f"{self._project_name(terminal)} · {self._terminal_name(terminal)[:50]}\n"
+                        f"{self._project_name(terminal)} · {self._short_terminal_name(terminal)}\n"
                         f"{TASK_STATES.get(task['status'], task['status'])} · "
                         f"{task['task_id'][:12]}"
                     ),
@@ -312,15 +334,7 @@ class FeishuCards:
         if not task_id:
             return False
         task = self.store.get_task(task_id)
-        route = self.store.feishu_task_route(task_id)
-        return task["terminal_id"] == terminal_id and (
-            (not route and not task["feishu_managed"])
-            or (
-                route is not None
-                and (route["app_id"], route["user_id"], route["chat_id"])
-                == (settings.app_id, user_id, chat_id)
-            )
-        )
+        return task["terminal_id"] == terminal_id and self._bound(settings, user_id, chat_id)
 
     def _release_control(self, settings, user_id, chat_id, task_id, terminal_id, token):
         if self._release_allowed(settings, user_id, chat_id, task_id, terminal_id):
@@ -371,8 +385,7 @@ class FeishuCards:
         available = not blocked
         elements = [
             text_block(
-                f"{self._summary(target)} · "
-                f"{'可发送任务' if available else '暂不可发送：' + blocked}"
+                f"{self._summary(target)} · {'可发送任务' if available else '待处理 · 展开详情'}"
             )
         ]
         if task_id:
@@ -381,6 +394,7 @@ class FeishuCards:
                 text_block(f"最近任务 · {TASK_STATES.get(task['status'], task['status'])}")
             )
         controls = [
+            row(button("回车", token, "key", key="enter")),
             row(
                 select("shortcut_category", "快捷分类", CATEGORIES.items(), category),
                 form_button("应用分类", token, "category"),
@@ -579,6 +593,45 @@ class FeishuCards:
                 if not isinstance(page, int) or isinstance(page, bool):
                     raise ValueError("invalid page")
                 return response("终端列表已刷新", self._listing(settings, user_id, chat_id, page))
+            if operation == "rescan":
+                if context.get("kind") not in {"list", "workspace", "result"}:
+                    raise ValueError("wrong rescan context")
+                page = value.get("page", 0)
+                if not isinstance(page, int) or isinstance(page, bool) or page < 0:
+                    raise ValueError("invalid page")
+                self.send(
+                    settings,
+                    event["context"]["open_message_id"],
+                    {
+                        "rescan": token,
+                        "page": page,
+                        "request_id": header["event_id"],
+                        "queued_at": self.clock(),
+                    },
+                )
+                return response("已请求重新识别，完成后发送最新状态。")
+            if operation in {"key", "topmost"}:
+                if context.get("kind") not in {"workspace", "result"}:
+                    raise ValueError("wrong terminal action context")
+                request_id = header["event_id"]
+                if not isinstance(request_id, str) or not 1 <= len(request_id) <= 200:
+                    raise ValueError("invalid event id")
+                payload = {
+                    "terminal_key" if operation == "key" else "topmost": token,
+                    "request_id": request_id,
+                    "queued_at": self.clock(),
+                }
+                if operation == "key":
+                    key = value.get("key")
+                    if key not in {"up", "down", "esc", "enter"}:
+                        raise ValueError("invalid terminal key")
+                    payload["key"] = key
+                self.send(settings, event["context"]["open_message_id"], payload)
+                return response(
+                    "已请求发送快捷键，完成后刷新终端卡片。"
+                    if operation == "key"
+                    else "已请求将窗口临时调到前台，完成后刷新终端卡片。"
+                )
             if operation == "tasks":
                 return response("任务列表已刷新", self._recent(settings, user_id, chat_id))
             if operation in {"force_release", "confirm_force_release"}:
@@ -625,6 +678,7 @@ class FeishuCards:
                                 f"状态：{TASK_STATES.get(task['status'], task['status'])}"
                             ),
                             text_block(
+                                "可释放来自其他机器人或渠道的任务占用。"
                                 "将停止此任务的跟踪并解除窗口占用。不会中断终端中的执行，"
                                 "也不会重发任务。终端仍忙时无法发送新任务。"
                             ),
@@ -656,7 +710,9 @@ class FeishuCards:
                     context["instruction"],
                     reset_confirmed=True,
                 )
-            if context.get("kind") not in {"workspace", "result"}:
+            if context.get("kind") not in {"workspace", "result"} and not (
+                context.get("kind") == "history" and operation == "history_screenshot"
+            ):
                 raise ValueError("wrong card kind")
             if operation == "submit":
                 if context["kind"] != "workspace":
@@ -723,6 +779,8 @@ class FeishuCards:
                     ),
                 )
             if operation == "history_screenshot":
+                if context.get("kind") not in {"workspace", "result", "history"}:
+                    raise ValueError("wrong history context")
                 request_id = header["event_id"]
                 if not isinstance(request_id, str) or not 1 <= len(request_id) <= 200:
                     raise ValueError("invalid event id")
@@ -735,7 +793,11 @@ class FeishuCards:
                         "queued_at": self.clock(),
                     },
                 )
-                return response("已请求最近3屏长截图，完成后回到底部并发送到此私聊。")
+                return response(
+                    "已请求更早3屏，完成后回到底部并发送到此私聊。"
+                    if context.get("history_cursor")
+                    else "已请求最近3屏长截图，完成后回到底部并发送到此私聊。"
+                )
             if operation == "screenshot":
                 self.send(
                     settings,
@@ -914,7 +976,9 @@ class FeishuCards:
             manager.force_release(
                 context["release_task_id"],
                 context["terminal_id"],
-                "Feishu user confirmed force release; tracking stopped; terminal not interrupted",
+                f"Feishu user confirmed force release; app={settings.app_id}; "
+                f"user={context['user_id']}; chat={context['chat_id']}; "
+                "tracking stopped; terminal not interrupted",
             )
             target = next(
                 (
@@ -937,6 +1001,149 @@ class FeishuCards:
                 ),
             )
         notifier.send_card(context["chat_id"], content, uuid="release:" + payload["force_release"])
+
+    def deliver_rescan(self, settings, payload, notifier, manager):
+        now = self.clock()
+        context = self.store.feishu_card(payload["rescan"], now)
+
+        def authorized():
+            return (
+                context
+                and context.get("kind") in {"list", "workspace", "result"}
+                and context["app_id"] == settings.app_id
+                and self.store.feishu_card(payload["rescan"], self.clock())
+                and self._bound(settings, context["user_id"], context["chat_id"])
+            )
+
+        if not 0 <= now - payload["queued_at"] <= 120 or not authorized():
+            return
+        if not self.store.claim_capture_request(
+            f"rescan:{settings.app_id}:{payload['request_id']}", now
+        ):
+            return
+        try:
+            manager.rescan(context.get("terminal_id"))
+            if not authorized():
+                return
+            target = next(
+                (
+                    t
+                    for t in self.store.list_terminals()
+                    if t["terminal_id"] == context.get("terminal_id")
+                ),
+                None,
+            )
+            content = (
+                self._workspace(
+                    settings,
+                    context["user_id"],
+                    context["chat_id"],
+                    target,
+                    default=context.get("draft", ""),
+                    submission_token=context.get("submission_token", ""),
+                )
+                if target
+                else self._listing(
+                    settings, context["user_id"], context["chat_id"], payload["page"]
+                )
+            )
+            notifier.send_card(context["chat_id"], content, uuid="rescan:" + payload["request_id"])
+        except Conflict as exc:
+            if authorized():
+                notifier.send_text(
+                    context["chat_id"], str(exc), uuid="rescan-error:" + payload["request_id"]
+                )
+
+    def deliver_terminal_key(self, settings, payload, notifier, manager):
+        now = self.clock()
+        context = self.store.feishu_card(payload["terminal_key"], now)
+        if (
+            not context
+            or context.get("kind") not in {"workspace", "result"}
+            or context["app_id"] != settings.app_id
+            or not self._bound(settings, context["user_id"], context["chat_id"])
+            or not 0 <= now - payload["queued_at"] <= 120
+        ):
+            return
+        if not self.store.claim_capture_request(
+            f"terminal-key:{settings.app_id}:{payload['request_id']}", now
+        ):
+            return
+        try:
+
+            def authorized():
+                return (
+                    self.store.feishu_card(payload["terminal_key"], self.clock())
+                    and self._bound(settings, context["user_id"], context["chat_id"])
+                    and 0 <= self.clock() - payload["queued_at"] <= 120
+                )
+
+            manager.send_key(
+                context["terminal_id"], context["agent"], payload["key"], guard=authorized
+            )
+            if not self.store.feishu_card(payload["terminal_key"], self.clock()) or not self._bound(
+                settings, context["user_id"], context["chat_id"]
+            ):
+                return
+            target = self._target(context["terminal_id"], context["agent"])
+            content = self._workspace(
+                settings,
+                context["user_id"],
+                context["chat_id"],
+                target,
+                default=context.get("draft", ""),
+                task_id=context.get("task_id", ""),
+                submission_token=context.get("submission_token", ""),
+                catalog=context.get("shortcut_catalog"),
+            )
+            notifier.send_card(
+                context["chat_id"], content, uuid="terminal-key:" + payload["request_id"]
+            )
+        except Exception as exc:
+            if self._bound(settings, context["user_id"], context["chat_id"]):
+                notifier.send_text(
+                    context["chat_id"], str(exc), uuid="terminal-key-error:" + payload["request_id"]
+                )
+
+    def deliver_topmost(self, settings, payload, notifier, manager):
+        now = self.clock()
+        context = self.store.feishu_card(payload["topmost"], now)
+        if (
+            not context
+            or context.get("kind") not in {"workspace", "result"}
+            or context["app_id"] != settings.app_id
+            or not self._bound(settings, context["user_id"], context["chat_id"])
+            or not 0 <= now - payload["queued_at"] <= 120
+        ):
+            return
+        if not self.store.claim_capture_request(
+            f"topmost:{settings.app_id}:{payload['request_id']}", now
+        ):
+            return
+        try:
+            manager.bring_to_front(context["terminal_id"])
+            if not self.store.feishu_card(payload["topmost"], self.clock()) or not self._bound(
+                settings, context["user_id"], context["chat_id"]
+            ):
+                return
+            target = self._target(context["terminal_id"], context["agent"])
+            content = self._workspace(
+                settings,
+                context["user_id"],
+                context["chat_id"],
+                target,
+                default=context.get("draft", ""),
+                task_id=context.get("task_id", ""),
+                submission_token=context.get("submission_token", ""),
+                catalog=context.get("shortcut_catalog"),
+            )
+            content["body"]["elements"].insert(0, text_block("窗口已调到前台，不会保持始终置顶。"))
+            notifier.send_card(context["chat_id"], content, uuid="topmost:" + payload["request_id"])
+        except Exception as exc:
+            if self._bound(settings, context["user_id"], context["chat_id"]):
+                notifier.send_text(
+                    context["chat_id"], str(exc), uuid="topmost-error:" + payload["request_id"]
+                )
 
     def deliver_screenshot(self, settings, payload, notifier, backend):
         context = payload["screenshot"]
@@ -1005,7 +1212,7 @@ class FeishuCards:
         def authorized():
             if (
                 not context
-                or context.get("kind") not in {"workspace", "result"}
+                or context.get("kind") not in {"workspace", "result", "history"}
                 or context["app_id"] != settings.app_id
                 or not self._bound(settings, context["user_id"], context["chat_id"])
             ):
@@ -1022,14 +1229,37 @@ class FeishuCards:
             return
         if not self.store.claim_capture_request(f"{settings.app_id}:{payload['request_id']}", now):
             return
+        cursor = context.get("history_cursor")
+        page_claim = f"history-page:{settings.app_id}:{payload['history_screenshot']}"
+        if cursor is not None and not self.store.claim_capture_request(page_claim, now):
+            return
+        delivery_id = payload["history_screenshot"] if cursor is not None else payload["request_id"]
+        delivered = False
+
+        def history_token(next_cursor=None, total=0):
+            return self._context(
+                settings,
+                context["user_id"],
+                context["chat_id"],
+                kind="history",
+                terminal_id=context["terminal_id"],
+                agent=context["agent"],
+                task_id=context.get("task_id", ""),
+                history_cursor=next_cursor,
+                history_pages=total,
+            )
+
         try:
-            result = manager.history_screenshot(context["terminal_id"], context["agent"])
+            result = manager.history_screenshot(
+                context["terminal_id"], context["agent"], **({"cursor": cursor} if cursor else {})
+            )
             if not authorized():
                 return
             image_key = notifier.upload_image(result.png)
             if not authorized():
                 return
-            if result.pages == 1:
+            total = context.get("history_pages", 0) + result.pages
+            if result.pages == 1 and cursor is None:
                 description = (
                     "仅取得 1 屏，未生成多屏长图，已回到底部。\n"
                     "Windows 当前没有提供更早的可滚动历史，也可能是当前历史不足一屏。"
@@ -1041,13 +1271,20 @@ class FeishuCards:
                     )
             else:
                 description = (
-                    f"当前终端最近 {result.pages} 屏，按从上到下排列，已回到底部。\n"
+                    f"当前终端{'更早' if cursor else '最近'} {result.pages} 屏，"
+                    "按从上到下排列，已回到底部。\n"
                     "这是当前窗口的历史画面，可能包含此前任务内容。"
                 )
-                if result.pages == 2:
+                if result.reached_top or (result.pages == 2 and not result.cursor):
                     description += "\n已到历史顶部。"
+            description += f"\n累计已查看 {total} 屏。"
+            controls = (
+                [button("再往前截3屏", history_token(result.cursor, total), "history_screenshot")]
+                if result.cursor and not result.reached_top
+                else []
+            )
             content = card(
-                "终端截图（仅1屏）" if result.pages == 1 else "终端多屏长截图",
+                "终端截图（仅1屏）" if result.pages == 1 and not cursor else "终端多屏长截图",
                 [
                     text_block(self._terminal_project_text(context["terminal_id"])),
                     text_block(description),
@@ -1058,13 +1295,29 @@ class FeishuCards:
                         "preview": True,
                         "scale_type": "fit_horizontal",
                     },
+                    *controls,
                 ],
             )
             notifier.send_card(
-                context["chat_id"], content, uuid="history-screenshot:" + payload["request_id"]
+                context["chat_id"], content, uuid="history-screenshot:" + delivery_id
             )
+            delivered = True
         except Exception as exc:
             if not authorized():
+                return
+            if isinstance(exc, HistoryChanged):
+                notifier.send_card(
+                    context["chat_id"],
+                    card(
+                        "请重新截图",
+                        [
+                            text_block(str(exc)),
+                            button("重新截取最近3屏", history_token(), "history_screenshot"),
+                        ],
+                    ),
+                    uuid="history-screenshot-error:" + delivery_id,
+                )
+                delivered = True
                 return
             if isinstance(exc, (RestoreError, Conflict)):
                 explanation = str(exc)
@@ -1075,6 +1328,14 @@ class FeishuCards:
                 explanation,
                 uuid="history-screenshot-error:" + payload["request_id"],
             )
+        finally:
+            if cursor is not None and not delivered:
+                # Failed delivery must leave the button usable for a manual retry.
+                # Stable delivery UUIDs cover an ambiguous send response.
+                with self.store.transaction():
+                    self.store.db.execute(
+                        "DELETE FROM feishu_capture_requests WHERE request_id=?", (page_claim,)
+                    )
 
     def flush_results(self, settings, notifier):
         if not settings.enabled or not settings.app_id or not settings.app_secret:

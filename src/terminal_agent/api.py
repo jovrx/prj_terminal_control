@@ -260,7 +260,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     @app.post("/api/terminals/refresh", dependencies=protected)
     def refresh():
-        return manager.refresh()
+        return manager.rescan()
 
     @app.get("/api/tasks", dependencies=protected)
     def tasks(

@@ -56,6 +56,25 @@ def store_window(store, target):
     return raw_window(store.get_terminal(target))
 
 
+def test_long_multiline_title_stays_short_above_form_and_full_in_details(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    title = "这是一个很长很长的终端窗口标题，后面还有很多文字\n第二行也很长" * 4
+    store.db.execute("UPDATE terminals SET title=? WHERE terminal_id=?", (title, target))
+    listing = panel(cards, settings, outgoing)
+    selected = click(cards, settings, listing, "选择此终端")["card"]["data"]
+    summary = selected["body"]["elements"][0]["text"]["content"]
+    assert len(summary.splitlines()[0]) <= 28
+    assert "…" in summary
+    assert title not in summary
+    details = next(
+        e
+        for e in selected["body"]["elements"]
+        if e.get("tag") == "collapsible_panel" and e["header"]["title"]["content"] == "终端详情"
+    )
+    assert not details["expanded"]
+    assert title in details["elements"][0]["text"]["content"]
+
+
 def test_create_form_queues_then_launches_project_once_and_preserves_directory(
     cards_context, tmp_path
 ):

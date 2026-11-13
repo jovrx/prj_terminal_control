@@ -7,6 +7,9 @@ timeout_seconds = 1800
 startup_seconds = 45
 unknown_seconds = 30
 stable_samples = 2
+# Codex completion requires a new Worked for line, 3 stable samples, and 6 seconds of quiet output.
+completion_stable_samples = 3
+completion_quiet_seconds = 6
 minimum_confidence = 0.9
 uia_timeout_seconds = 10
 paste_settle_seconds = 0.5

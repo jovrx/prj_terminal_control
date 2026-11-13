@@ -28,6 +28,8 @@ const hint = computed(() => {
   if (!freshObservation(props.terminal)) return '窗口采样已过期，等待重新采集后才可发送任务。'
   if (props.terminal.agent === 'shell' && eligible.value)
     return 'Shell 已就绪，提交任务后将先启动所选 Agent。'
+  if (eligible.value && props.terminal.reason === 'verified agent input draft')
+    return terminalReason(props.terminal.reason)
   if (eligible.value) return 'Agent 已就绪，可以接收新的任务。'
   if (props.terminal.screen_state === 'busy') return 'Agent 正在执行其他任务，暂时无法接收新任务。'
   if (

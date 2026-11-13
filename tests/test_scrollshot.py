@@ -1,4 +1,5 @@
 import io
+import json
 import subprocess
 from types import SimpleNamespace
 
@@ -29,6 +30,12 @@ class Viewport:
 
     def at_bottom(self):
         return self.top == max(0, self.total - self.rows)
+
+    def at_top(self):
+        return self.top == 0
+
+    def seek_up(self, view, offset_rows):
+        self.top = max(0, view.top - offset_rows)
 
     def page_up(self, view, overlap_rows):
         self.moves.append(self.top)
@@ -67,6 +74,66 @@ def test_three_screens_are_chronological_without_duplicate_or_missing_rows():
     assert image.size == (4, 48)
     assert [image.getpixel((0, y))[0] for y in range(0, 48, 2)] == list(range(6, 30))
     assert viewport.at_bottom() and viewport.restores == 2
+
+
+def test_continuation_sends_only_earlier_rows_across_three_batches():
+    from terminal_agent.scrollshot import capture_history
+
+    viewport = Viewport(total=80)
+    batches = []
+    cursor = None
+    for _ in range(3):
+        result = capture_history(viewport, cursor=cursor)
+        image = Image.open(io.BytesIO(result.png))
+        batches.append([image.getpixel((0, y))[0] for y in range(0, image.height, 2)])
+        cursor = result.cursor
+        assert result.pages == 3 and cursor and not result.reached_top
+        assert viewport.at_bottom()
+    assert batches == [list(range(56, 80)), list(range(35, 56)), list(range(14, 35))]
+
+
+@pytest.mark.parametrize("total", [24, 45, 46])
+def test_continuation_stops_at_exact_or_partial_top(total):
+    from terminal_agent.scrollshot import capture_history
+
+    viewport = Viewport(total=total)
+    results = [capture_history(viewport)]
+    while results[-1].cursor:
+        results.append(capture_history(viewport, cursor=results[-1].cursor))
+        assert len(results) <= 3
+    assert results[-1].reached_top
+    rows = []
+    for result in reversed(results):
+        image = Image.open(io.BytesIO(result.png))
+        rows.extend(image.getpixel((0, y))[0] for y in range(0, image.height, 2))
+    assert rows == list(range(total))
+    assert viewport.at_bottom()
+
+
+@pytest.mark.parametrize("change", ["content", "size", "rows", "row_height"])
+def test_stale_continuation_is_rejected_and_restores_bottom(change):
+    from terminal_agent.scrollshot import HistoryChanged, capture_history
+
+    viewport = Viewport(total=80)
+    first = capture_history(viewport)
+    original = viewport.view
+
+    def changed_view():
+        result = original()
+        if change == "content":
+            result.content_token = "new-output"
+        elif change == "size":
+            result.image = Image.new("RGB", (5, 20))
+        elif change == "rows":
+            result.rows = 9
+        else:
+            result.row_height = 3
+        return result
+
+    viewport.view = changed_view
+    with pytest.raises(HistoryChanged, match="重新"):
+        capture_history(viewport, cursor=first.cursor)
+    assert viewport.at_bottom()
 
 
 def test_short_history_stops_at_top_without_repeating_screen():
@@ -154,6 +221,53 @@ def test_native_identity_change_never_scrolls(monkeypatch):
         backend.history_screenshot(RawWindow(1, 2, "WindowsTerminal.exe", 1, ""))
 
 
+def test_native_continuation_roundtrips_cursor_and_top_metadata(monkeypatch):
+    from terminal_agent.scrollshot import capture_history
+
+    first = capture_history(Viewport(total=80))
+    backend = WindowsBackend()
+    backend.validate = lambda _: True
+
+    def run(args, **kwargs):
+        assert json.loads(args[args.index("--cursor") + 1]) == first.cursor
+        return SimpleNamespace(
+            stdout=(
+                b'{"element_id":[1,2]}\n'
+                + json.dumps(
+                    {"pages": 2, "restored": True, "cursor": None, "reached_top": True}
+                ).encode()
+                + b"\n"
+                + first.png
+            )
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = backend.history_screenshot(
+        RawWindow(1, 2, "WindowsTerminal.exe", 1, ""), cursor=first.cursor
+    )
+    assert result.png == first.png and result.pages == 2
+    assert result.reached_top and result.cursor is None
+
+
+def test_native_content_change_preserves_restart_error_without_extra_scroll(monkeypatch):
+    from terminal_agent.scrollshot import HistoryChanged
+
+    backend = WindowsBackend()
+    backend.validate = lambda _: True
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(
+            stdout=(b'{"element_id":[1,2]}\n{"error":"history_changed","restored":true}\n')
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(HistoryChanged, match="重新"):
+        backend.history_screenshot(RawWindow(1, 2, "WindowsTerminal.exe", 1, ""))
+    assert len(calls) == 1
+
+
 def test_manager_blocks_tasks_during_scroll_then_releases_guard(tmp_path):
     from terminal_agent.config import Settings
     from terminal_agent.models import Agent, Observation, ScreenState, TaskRequest
@@ -184,9 +298,9 @@ def test_manager_blocks_tasks_during_scroll_then_releases_guard(tmp_path):
         store.close()
 
 
-def test_manager_rejects_busy_reserved_stale_and_changed_agent(tmp_path):
+def test_manager_allows_busy_reserved_but_rejects_stale_and_changed_agent(tmp_path):
     from terminal_agent.config import Settings
-    from terminal_agent.models import Agent, Observation, ScreenState, TaskRequest
+    from terminal_agent.models import Agent, Observation, Screen, ScreenState, TaskRequest
     from terminal_agent.service import Manager
     from terminal_agent.storage import Conflict, Store
 
@@ -194,15 +308,23 @@ def test_manager_rejects_busy_reserved_stale_and_changed_agent(tmp_path):
 
     store = Store(tmp_path / "blocked.db")
     backend = FakeWindows()
-    backend.history_screenshot = lambda _: pytest.fail("must not scroll")
+    captured = []
+    backend.history_screenshot = lambda window: captured.append(window) or "history"
     manager = Manager(Settings(), store, backend)
     manager.refresh()
     target = store.list_terminals()[0]["terminal_id"]
     try:
-        for state in (ScreenState.BUSY, ScreenState.APPROVAL, ScreenState.UNKNOWN):
+        for state, text in (
+            (ScreenState.BUSY, "OpenAI Codex v1\nWorking (esc to interrupt)"),
+            (ScreenState.APPROVAL, "OpenAI Codex v1\nDo you want to proceed?"),
+        ):
             store.observation(target, Observation(Agent.CODEX, state, 0.99, "test"))
-            with pytest.raises(Conflict):
-                manager.history_screenshot(target, "codex")
+            backend.screen = Screen(text=text)
+            assert manager.history_screenshot(target, "codex") == "history"
+        store.observation(target, Observation(Agent.CODEX, ScreenState.UNKNOWN, 0.99, "test"))
+        backend.screen = Screen(text="unrecognized output")
+        with pytest.raises(Conflict):
+            manager.history_screenshot(target, "codex")
         store.observation(target, Observation(Agent.CODEX, ScreenState.READY, 0.99, "test"))
         with pytest.raises(Conflict):
             manager.history_screenshot(target, "claude")
@@ -211,8 +333,8 @@ def test_manager_rejects_busy_reserved_stale_and_changed_agent(tmp_path):
             manager.history_screenshot(target, "codex")
         store.observation(target, Observation(Agent.CODEX, ScreenState.READY, 0.99, "test"))
         store.create_task(TaskRequest(agent="codex", terminal_id=target, instruction="reserved"))
-        with pytest.raises(Conflict):
-            manager.history_screenshot(target, "codex")
+        backend.screen = Screen(text="OpenAI Codex v1\n›")
+        assert manager.history_screenshot(target, "codex") == "history"
     finally:
         store.close()
 
@@ -236,7 +358,7 @@ def test_manager_rechecks_current_screen_instead_of_trusting_last_sample(tmp_pat
     from terminal_agent.config import Settings
     from terminal_agent.models import Agent, Observation, Screen, ScreenState
     from terminal_agent.service import Manager
-    from terminal_agent.storage import Conflict, Store
+    from terminal_agent.storage import Store
 
     from .helpers import FakeWindows
 
@@ -247,10 +369,9 @@ def test_manager_rechecks_current_screen_instead_of_trusting_last_sample(tmp_pat
     target = store.list_terminals()[0]["terminal_id"]
     store.observation(target, Observation(Agent.CODEX, ScreenState.READY, 0.99, "old ready"))
     backend.screen = Screen(text="OpenAI Codex v1\nWorking (esc to interrupt)")
-    backend.history_screenshot = lambda _: pytest.fail("newly busy screen must not scroll")
+    backend.history_screenshot = lambda _: "history"
     try:
-        with pytest.raises(Conflict):
-            manager.history_screenshot(target, "codex")
+        assert manager.history_screenshot(target, "codex") == "history"
     finally:
         store.close()
 

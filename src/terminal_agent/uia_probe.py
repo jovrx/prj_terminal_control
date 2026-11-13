@@ -32,9 +32,24 @@ def cursor_offset(pattern, text_range):
             return None
         prefix = text_range.Clone()
         prefix.MoveEndpointByRange(1, caret, 0)
-        return len(prefix.GetText(24000))
+        return len(prefix.GetText(-1))
     except Exception:
         return None
+
+
+def read_terminal_text(pattern, limit=24000):
+    # TextUnit_Character counts CRLF as one unit in WT, while GetText returns
+    # both characters. Reading with the same numeric limit truncates the END
+    # of this range, losing the current composer and its caret in long sessions.
+    end = pattern.DocumentRange.Clone()
+    end.MoveEndpointByRange(0, end, 1)
+    end.MoveEndpointByUnit(0, 0, -limit)
+    text = end.GetText(-1)  # The range itself is already bounded.
+    offset = cursor_offset(pattern, end)
+    trimmed = max(0, len(text) - limit)
+    if offset is not None:
+        offset = offset - trimmed if offset >= trimmed else None
+    return text[trimmed:], offset
 
 
 def probe(hwnd, pid, process_created, window_token):
@@ -69,12 +84,7 @@ def probe(hwnd, pid, process_created, window_token):
     for element in elements:
         try:
             pattern = element.iface_text
-            # Read only the tail, avoiding dumping arbitrarily large scrollback to stdout.
-            end = pattern.DocumentRange.Clone()
-            end.MoveEndpointByRange(0, end, 1)  # Start -> End (TextPatternRangeEndpoint).
-            end.MoveEndpointByUnit(0, 0, -24000)  # Start backwards in characters.
-            text = end.GetText(24000)
-            documents.append((text, cursor_offset(pattern, end)))
+            documents.append(read_terminal_text(pattern))
         except Exception:
             continue
     if len(documents) != 1 or len(elements) != 1:

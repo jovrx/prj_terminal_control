@@ -15,6 +15,11 @@ class RestoreError(InputError):
     pass
 
 
+class HistoryChanged(InputError):
+    def __init__(self):
+        super().__init__("终端内容、尺寸或窗格已变化，请重新截取最近3屏。")
+
+
 @dataclass
 class View:
     image: Image.Image
@@ -28,6 +33,8 @@ class View:
 class CaptureResult:
     png: bytes
     pages: int
+    cursor: dict | None = None
+    reached_top: bool = False
 
 
 def restore_bottom(viewport):
@@ -39,7 +46,7 @@ def restore_bottom(viewport):
         raise RestoreError("未能确认回到底部，请在电脑上手动回到底部。") from exc
 
 
-def capture_history(viewport, pages=3):
+def capture_history(viewport, pages=3, *, cursor=None):
     if pages != 3:
         raise ValueError("history capture uses three screens")
     strips = []
@@ -50,17 +57,46 @@ def capture_history(viewport, pages=3):
             raise InputError("终端可见区域过小，无法截取多屏。")
         if first.image.width * first.image.height * pages > MAX_PIXELS:
             raise InputError("终端画面过大，请缩小窗口后重试。")
-        strips.append(first.image)
+        signature = {
+            "content": first.content_token,
+            "size": list(first.image.size),
+            "rows": first.rows,
+            "row_height": first.row_height,
+        }
+        offset = 0
         previous = first
-        for _ in range(pages - 1):
+        if cursor is not None:
+            if (
+                not isinstance(cursor, dict)
+                or cursor.get("signature") != signature
+                or type(cursor.get("offset_rows")) is not int
+                or cursor["offset_rows"] < 0
+            ):
+                raise HistoryChanged()
+            offset = cursor["offset_rows"]
+            viewport.seek_up(first, offset)
+            previous = viewport.view()
+            if (
+                previous.content_token != first.content_token
+                or previous.image.size != first.image.size
+                or previous.rows != first.rows
+                or abs(previous.row_height - first.row_height) > 0.1
+            ):
+                raise HistoryChanged()
+        else:
+            strips.append(first.image)
+        for _ in range(pages if cursor is not None else pages - 1):
+            if viewport.at_top():
+                break
             viewport.page_up(previous, overlap_rows=min(3, first.rows - 1))
             current = viewport.view()
             if (
                 current.image.size != first.image.size
                 or abs(current.row_height - first.row_height) > 0.1
+                or current.rows != first.rows
                 or current.content_token != first.content_token
             ):
-                raise InputError("终端内容或窗口尺寸在截图时变化，请空闲后重试。")
+                raise HistoryChanged()
             delta = viewport.distance_rows(current.top, previous.top)
             if delta == 0:
                 break
@@ -70,6 +106,7 @@ def capture_history(viewport, pages=3):
             if not 0 < pixels < current.image.height:
                 raise InputError("无法确认截图接缝。")
             strips.append(current.image.crop((0, 0, current.image.width, pixels)))
+            offset += delta
             previous = current
         # Detect output or resize even if it arrived during the final image capture.
         final = viewport.view()
@@ -79,7 +116,11 @@ def capture_history(viewport, pages=3):
             or abs(final.row_height - first.row_height) > 0.1
             or final.rows != first.rows
         ):
-            raise InputError("终端内容或窗口尺寸在截图时变化，请稍后重试。")
+            raise HistoryChanged()
+        reached_top = viewport.at_top()
+        next_cursor = None if reached_top else {"signature": signature, "offset_rows": offset}
+        if not strips:
+            raise HistoryChanged()
     finally:
         restore_bottom(viewport)
     height = sum(strip.height for strip in strips)
@@ -92,4 +133,4 @@ def capture_history(viewport, pages=3):
     combined.save(output, format="PNG")
     if len(output.getvalue()) > MAX_BYTES:
         raise InputError("长截图超过图片上传限制，请缩小窗口后重试。")
-    return CaptureResult(output.getvalue(), len(strips))
+    return CaptureResult(output.getvalue(), len(strips), next_cursor, reached_top)

@@ -12,7 +12,7 @@ from PIL import Image
 
 from .models import RawWindow
 from .screenshot_probe import capture_window
-from .scrollshot import View, capture_history, restore_bottom
+from .scrollshot import HistoryChanged, View, capture_history, restore_bottom
 from .uia_probe import terminal_elements
 from .windows import InputError, WindowsBackend
 
@@ -76,6 +76,20 @@ class UiaViewport:
     def at_bottom(self):
         return self.visible().CompareEndpoints(1, self.pattern.DocumentRange, 1) >= 0
 
+    def at_top(self):
+        return self.visible().CompareEndpoints(0, self.pattern.DocumentRange, 0) <= 0
+
+    def seek_up(self, view, offset_rows):
+        self.validate()
+        start = view.top.Clone()
+        if start.MoveEndpointByUnit(0, 3, -offset_rows) != -offset_rows:
+            raise HistoryChanged()
+        start.MoveEndpointByRange(1, start, 0)
+        start.ScrollIntoView(True)
+        time.sleep(0.12)
+        if self.visible().CompareEndpoints(0, start, 0) != 0:
+            raise HistoryChanged()
+
     def page_up(self, view, overlap_rows):
         self.validate()
         start = view.top.Clone()
@@ -114,12 +128,14 @@ class UiaViewport:
         if len(rows) < 2:
             raise InputError("无法读取终端行高。")
         row_height = statistics.median(rows[i + 1][0] - rows[i][0] for i in range(len(rows) - 1))
-        token = self.pattern.DocumentRange.Clone()
-        token.MoveEndpointByRange(0, token, 1)
-        # Cover all three visual screens even for very wide/tall terminal windows.
-        # A fixed character suffix can omit captured rows above that suffix.
-        token.MoveEndpointByUnit(0, 3, -(len(rows) * 3 + 3))
-        content_token = hashlib.sha256(token.GetText(-1).encode()).digest()
+        # A continuation may reach any retained row. Hash the whole bounded document,
+        # including pane identity, so output/eviction/pane replacement invalidates it.
+        document = self.pattern.DocumentRange.GetText(2_000_001)
+        if len(document) > 2_000_000:
+            raise InputError("终端历史过大，无法校验多屏截图。")
+        content_token = hashlib.sha256(
+            (json.dumps(getattr(self, "element_id", [])) + "\n" + document).encode()
+        ).hexdigest()
         rectangle = self.element.rectangle()
         window_rectangle = win32gui.GetWindowRect(self.window.hwnd)
         image = Image.open(io.BytesIO(capture_window(self.window))).convert("RGB")
@@ -171,9 +187,27 @@ def main():
                 json.dumps({"element_id": viewport.element_id}).encode() + b"\n"
             )
             sys.stdout.buffer.flush()
-            result = capture_history(viewport)
+            cursor = (
+                json.loads(sys.argv[sys.argv.index("--cursor") + 1])
+                if "--cursor" in sys.argv
+                else None
+            )
+            try:
+                result = capture_history(viewport, cursor=cursor)
+            except HistoryChanged:
+                sys.stdout.buffer.write(b'{"error":"history_changed","restored":true}\n')
+                return
             sys.stdout.buffer.write(
-                json.dumps({"pages": result.pages, "restored": True}).encode() + b"\n" + result.png
+                json.dumps(
+                    {
+                        "pages": result.pages,
+                        "restored": True,
+                        "cursor": result.cursor,
+                        "reached_top": result.reached_top,
+                    }
+                ).encode()
+                + b"\n"
+                + result.png
             )
     except Exception as exc:
         print(f"History screenshot failed ({type(exc).__name__})", file=sys.stderr)

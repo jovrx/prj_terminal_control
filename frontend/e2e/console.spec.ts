@@ -80,6 +80,7 @@ async function backend(
     screenshot?: boolean
     screenshotFailed?: boolean
     notificationDraft?: boolean
+    terminalDraft?: boolean
   } = {},
 ) {
   const currentTerminal = {
@@ -88,6 +89,8 @@ async function backend(
     display_name: null as string | null,
     updated_at: new Date(Date.now() - (options.stale ? 120000 : 0)).toISOString(),
     agent: options.shell ? 'shell' : terminal.agent,
+    screen_state: options.terminalDraft ? 'unknown' : terminal.screen_state,
+    reason: options.terminalDraft ? 'verified agent input draft' : terminal.reason,
   }
   const tasks: Record<string, unknown>[] = []
   const projects: Record<string, unknown>[] = []
@@ -348,6 +351,18 @@ async function login(page: Page) {
   await page.getByRole('button', { name: '进入控制台' }).click()
   await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
 }
+
+test('verified terminal draft allows replacement through the task dialog', async ({ page }) => {
+  const api = await backend(page, { terminalDraft: true })
+  await login(page)
+  await expect(page.getByText('发送前会清空终端中未发送的文字。')).toBeVisible()
+  await page.getByRole('button', { name: '发送任务', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建任务', exact: true })
+  await dialog.getByLabel('任务内容').fill('replace old draft')
+  await dialog.getByRole('button', { name: '提交任务' }).click()
+  await expect.poll(() => api.tasks.length).toBe(1)
+  expect(api.tasks[0]?.instruction).toBe('replace old draft')
+})
 
 test('project tree configures projects and launches an independent terminal then sends a task', async ({
   page,

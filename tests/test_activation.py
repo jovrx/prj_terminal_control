@@ -154,5 +154,7 @@ def test_send_aborts_before_clipboard_or_keys_when_activation_is_refused(monkeyp
     backend._keys = lambda _: calls.append("keys")
     backend.capture = lambda _: calls.append("capture")
     with pytest.raises(InputError, match="task text was not pasted"):
-        backend.send(RawWindow(10, 100, "WindowsTerminal.exe", 1, ""), "task", lambda _: True)
+        backend.send_foreground(
+            RawWindow(10, 100, "WindowsTerminal.exe", 1, ""), "task", lambda _: True
+        )
     assert calls == ["uninitialize"]

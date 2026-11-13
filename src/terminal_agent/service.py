@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .config import Settings
-from .detector import Detector
+from .detector import DRAFT_REASON, Detector
 from .models import Agent, Observation, RawWindow, ScreenState, Status
 from .projects import normalize_directory
 from .storage import Conflict, Store
@@ -26,6 +26,9 @@ class Runtime:
     stable_text: str = ""
     stable_count: int = 0
     unknown_since: float | None = None
+    completion_text: str = ""
+    completion_count: int = 0
+    completion_since: float | None = None
 
     def stable(self, text):
         self.stable_count = self.stable_count + 1 if text == self.stable_text else 1
@@ -34,6 +37,11 @@ class Runtime:
 
     def reset(self):
         self.stable_text, self.stable_count = "", 0
+
+    def reset_completion(self):
+        self.completion_text = ""
+        self.completion_count = 0
+        self.completion_since = None
 
 
 def raw_window(row):
@@ -47,6 +55,7 @@ class Manager:
         self.lock = threading.RLock()
         self.launch_lock = threading.Lock()
         self.runtimes = {}
+        self.timeout_idle_samples = {}
         self.last_error = ""
         self.last_tick_at = None
         self.passive_cursor = 0
@@ -62,6 +71,24 @@ class Manager:
                     if self.backend.window_gone(RawWindow(**json.loads(request["identity"]))):
                         self.store.finish_close(request["request_id"], "closed")
             return terminals
+
+    def rescan(self, terminal_id=None):
+        """Read current windows now without advancing tasks or clearing reservations."""
+        with self.lock:
+            terminals = self.refresh()
+            if terminal_id is not None:
+                terminals = [t for t in terminals if t["terminal_id"] == terminal_id]
+                if not terminals:
+                    raise Conflict("终端已关闭或窗口身份已变化，请重新选择。")
+            for terminal in terminals:
+                try:
+                    observation = self.detector.detect(self.backend.capture(raw_window(terminal)))
+                except Exception:
+                    observation = Observation(
+                        Agent.UNKNOWN, ScreenState.UNKNOWN, 0, "UIA window sampling failed"
+                    )
+                self.store.observation(terminal["terminal_id"], observation)
+            return self.store.list_terminals()
 
     def create_terminal(
         self,
@@ -181,23 +208,23 @@ class Manager:
                 raise Conflict("请先在电脑上取消关闭提示，并确认终端输入区空闲。")
             return self.store.finish_close(request_id, "cancelled")
 
-    def history_screenshot(self, terminal_id, agent):
+    def history_screenshot(self, terminal_id, agent, *, cursor=None):
         with self.lock:
             with self.store.lock:
                 terminal = next(
                     (t for t in self.store.list_terminals() if t["terminal_id"] == terminal_id),
                     None,
                 )
-                if (
-                    not terminal
-                    or not terminal["visible"]
-                    or terminal["agent"] != agent
-                    or terminal["screen_state"] != ScreenState.READY
-                    or terminal["confidence"] < self.settings.minimum_confidence
-                    or terminal["current_task_id"]
-                    or self.store.closing_terminal(terminal_id)
-                ):
-                    raise Conflict("多屏截图需要终端空闲、没有任务占用，请稍后刷新再试。")
+                if not terminal:
+                    raise Conflict("终端已关闭或不可用，请重新选择终端。")
+                if not terminal["visible"]:
+                    raise Conflict("终端窗口不可见，请在电脑上显示窗口后重试。")
+                if self.store.closing_terminal(terminal_id):
+                    raise Conflict("终端存在关闭保护，请先在电脑上确认关闭状态或解除保护。")
+                if terminal["agent"] != agent:
+                    raise Conflict("终端 Agent 未识别或已变化，请刷新状态并重新选择终端。")
+                if terminal["confidence"] < self.settings.minimum_confidence:
+                    raise Conflict("无法确认终端身份，请刷新状态后再截取多屏。")
                 try:
                     age = (
                         datetime.now().astimezone() - datetime.fromisoformat(terminal["updated_at"])
@@ -208,23 +235,69 @@ class Manager:
                     raise Conflict("终端采样已过期，请刷新后再截取多屏。")
                 self.store.capturing_windows.add(terminal_id)
             try:
-                observation = self.detector.detect(self.backend.capture(raw_window(terminal)))
+                screen = self.backend.capture(raw_window(terminal))
+                if not screen.readable or screen.tabs != 1 or screen.panes != 1 or screen.blocked:
+                    raise Conflict("终端窗口结构或内容不可安全读取，请稍后重试。")
+                observation = self.detector.detect(screen)
                 if (
                     observation.agent != agent
-                    or observation.state != ScreenState.READY
                     or observation.confidence < self.settings.minimum_confidence
                 ):
-                    raise Conflict("终端当前未处于空闲状态，请稍后刷新再截取多屏。")
+                    raise Conflict("终端 Agent 身份已变化，请刷新状态后再截取多屏。")
+                if cursor is not None:
+                    return self.backend.history_screenshot(raw_window(terminal), cursor=cursor)
                 return self.backend.history_screenshot(raw_window(terminal))
             finally:
                 with self.store.lock:
                     self.store.capturing_windows.discard(terminal_id)
+
+    def bring_to_front(self, terminal_id):
+        with self.lock:
+            with self.store.lock:
+                terminal = next(
+                    (t for t in self.store.list_terminals() if t["terminal_id"] == terminal_id),
+                    None,
+                )
+                if not terminal or not terminal["present"]:
+                    raise Conflict("终端已关闭或不可用，请重新选择终端。")
+                if not terminal["visible"]:
+                    raise Conflict("终端窗口不可见，请在电脑上显示窗口后重试。")
+                if self.store.closing_terminal(terminal_id):
+                    raise Conflict("终端存在关闭保护，请先处理关闭状态。")
+                self.backend.bring_to_front(raw_window(terminal))
+
+    def send_key(self, terminal_id, agent, key, *, guard=None):
+        if key not in {"up", "down", "esc", "enter"}:
+            raise Conflict("不支持的终端快捷键。")
+        with self.lock:
+            with self.store.lock:
+                if guard is not None and not guard():
+                    raise Conflict("快捷键授权已撤销或请求已过期，请重新打开卡片。")
+                terminal = next(
+                    (t for t in self.store.list_terminals() if t["terminal_id"] == terminal_id),
+                    None,
+                )
+                if not terminal or not terminal["present"]:
+                    raise Conflict("终端已关闭或不可用，请重新选择终端。")
+                if not terminal["visible"]:
+                    raise Conflict("终端窗口不可见，请在电脑上显示窗口后重试。")
+                if self.store.closing_terminal(terminal_id):
+                    raise Conflict("终端存在关闭保护，请先处理关闭状态。")
+                if terminal["agent"] != agent:
+                    raise Conflict("终端 Agent 未识别或已变化，请刷新状态并重新选择终端。")
+                if terminal_id in self.store.capturing_windows:
+                    raise Conflict("终端正在截取多屏截图，请稍后再发送快捷键。")
+                if key == "enter":
+                    self.backend.send_key(raw_window(terminal), key, expected_agent=agent)
+                else:
+                    self.backend.send_key(raw_window(terminal), key)
 
     def tick(self):
         with self.lock:
             try:
                 terminals = self.refresh()
             except Exception as exc:
+                self.timeout_idle_samples.clear()
                 self.last_error = f"window enumeration failed ({type(exc).__name__})"
                 log.error(self.last_error)
                 for task in self.store.active_tasks():
@@ -237,6 +310,15 @@ class Manager:
             self.last_error = ""
             tasks = {task["terminal_id"]: task for task in self.store.active_tasks()}
             present = {terminal["terminal_id"] for terminal in terminals}
+            timeouts = {
+                task["terminal_id"]: task
+                for task in self.store.timed_out_reservations()
+                if task["terminal_id"] in present
+            }
+            timeout_ids = {task["task_id"] for task in timeouts.values()}
+            self.timeout_idle_samples = {
+                key: value for key, value in self.timeout_idle_samples.items() if key in timeout_ids
+            }
             for terminal_id, task in tasks.items():
                 if terminal_id not in present:
                     self._advance_safely(task, {})
@@ -251,11 +333,16 @@ class Manager:
                 passive = [passive[index]]
             observations = {}
             for terminal in priority + passive:
+                timed_out = timeouts.get(terminal["terminal_id"])
                 try:
                     observation = self.detector.detect(self.backend.capture(raw_window(terminal)))
                     self.store.observation(terminal["terminal_id"], observation)
                     observations[terminal["terminal_id"]] = observation
+                    if timed_out:
+                        self._release_idle_timeout(timed_out, terminal, observation)
                 except Exception:
+                    if timed_out:
+                        self.timeout_idle_samples.pop(timed_out["task_id"], None)
                     log.warning("Window sampling failed: %s", terminal["terminal_id"])
                 if task := tasks.get(terminal["terminal_id"]):
                     self._advance_safely(task, observations)
@@ -264,6 +351,38 @@ class Manager:
             from .models import now_iso
 
             self.last_tick_at = now_iso()
+
+    def _release_idle_timeout(self, task, terminal, observation):
+        """Reconcile occupancy from live samples without rewriting a timeout as success."""
+        task_id, terminal_id = task["task_id"], task["terminal_id"]
+        if (
+            not terminal["visible"]
+            or observation.agent != task["agent"]
+            or observation.state != ScreenState.READY
+            or observation.confidence < self.settings.minimum_confidence
+        ):
+            self.timeout_idle_samples.pop(task_id, None)
+            return
+        previous, count = self.timeout_idle_samples.get(task_id, (None, 0))
+        count = count + 1 if previous == observation.text else 1
+        self.timeout_idle_samples[task_id] = (observation.text, count)
+        if count < self.settings.stable_samples:
+            return
+        with self.store.lock:
+            current = self.store.get_task(task_id)
+            if (
+                current["status"] == Status.TIMEOUT
+                and current["reserved"]
+                and current["sent_at"]
+                and not self.store.closing_terminal(terminal_id)
+                and terminal_id not in self.store.capturing_windows
+            ):
+                self.store.release(
+                    task_id,
+                    "timeout reservation automatically released after stable idle agent samples; "
+                    "task outcome remains TIMEOUT",
+                )
+        self.timeout_idle_samples.pop(task_id, None)
 
     def _advance_safely(self, task, observations):
         task_id = task["task_id"]
@@ -303,6 +422,7 @@ class Manager:
             return
         if observation.state == ScreenState.APPROVAL:
             runtime.reset()
+            runtime.reset_completion()
             runtime.unknown_since = None
             if status in {
                 Status.STARTING_AGENT,
@@ -316,12 +436,13 @@ class Manager:
             return
         confident = observation.confidence >= self.settings.minimum_confidence
         ready = observation.state == ScreenState.READY and confident
+        replaceable = observation.reason == DRAFT_REASON and confident
         desired = observation.agent == task["agent"]
         if runtime.sent is not None and confident and observation.agent == Agent.SHELL:
             change(Status.FAILED, "agent exited to shell; inspect terminal")
             return
         if status == Status.LOCATING:
-            if not ready or observation.agent not in {Agent.SHELL, task["agent"]}:
+            if not (ready or replaceable) or observation.agent not in {Agent.SHELL, task["agent"]}:
                 change(Status.NEEDS_MANUAL_CHECK, "target busy, unknown, or different agent")
                 return
             if runtime.stable(observation.text) < self.settings.stable_samples:
@@ -343,7 +464,7 @@ class Manager:
                     Status.NEEDS_MANUAL_CHECK, "CLI did not become ready before startup deadline"
                 )
                 return
-            if ready and desired:
+            if (ready or replaceable) and desired:
                 if runtime.stable(observation.text) >= self.settings.stable_samples:
                     self._dispatch(task, terminal, runtime, observation)
             else:
@@ -359,6 +480,7 @@ class Manager:
             runtime.saw_running = True
             runtime.unknown_since = None
             runtime.reset()
+            runtime.reset_completion()
             change(Status.RUNNING, "agent execution observed")
             return
         completed_marker = (
@@ -373,7 +495,57 @@ class Manager:
         if (
             ready
             and desired
-            and (runtime.saw_running or completed_marker)
+            and runtime.sent is not None
+            and self.detector.has_new_error(runtime.baseline, observation.text)
+        ):
+            change(
+                Status.FAILED,
+                "new task error marker detected before ready prompt; inspect terminal",
+            )
+            return
+        if ready and desired and task["agent"] == Agent.CODEX and runtime.sent is not None:
+            if not completed_marker:
+                runtime.reset_completion()
+            else:
+                if runtime.completion_text != observation.text:
+                    runtime.completion_text = observation.text
+                    runtime.completion_count = 1
+                    runtime.completion_since = now
+                else:
+                    runtime.completion_count += 1
+                if (
+                    runtime.completion_count >= self.settings.completion_stable_samples
+                    and runtime.completion_since is not None
+                    and now - runtime.completion_since >= self.settings.completion_quiet_seconds
+                ):
+                    runtime.unknown_since = None
+                    screenshot, screenshot_error = None, ""
+                    try:
+                        screenshot = self.backend.screenshot(raw_window(terminal))
+                    except Exception as exc:
+                        screenshot_error = f"window screenshot unavailable ({type(exc).__name__})"
+                        log.warning("Task %s screenshot failed (%s)", task_id, type(exc).__name__)
+                    self.store.transition(
+                        task_id,
+                        Status.COMPLETED,
+                        (
+                            "new Codex Worked for marker, stable agent prompt, and quiet output "
+                            "confirmed"
+                        ),
+                        result_summary=self.detector.result_excerpt(
+                            runtime.baseline, observation.text, task["instruction"]
+                        ),
+                        screenshot=screenshot,
+                        screenshot_error=screenshot_error,
+                    )
+                    return
+                return
+
+        if (
+            ready
+            and desired
+            and task["agent"] != Agent.CODEX
+            and runtime.saw_running
             and observation.text != runtime.baseline
         ):
             if self.detector.has_new_error(runtime.baseline, observation.text):
@@ -415,13 +587,15 @@ class Manager:
         def guard(screen):
             current = self.detector.detect(screen)
             return (
-                current.state == ScreenState.READY
+                (current.state == ScreenState.READY or current.reason == DRAFT_REASON)
                 and current.agent == expected.agent
                 and current.confidence >= self.settings.minimum_confidence
                 and screen.text == expected.text
             )
 
-        self.backend.send(raw_window(terminal), text, guard)
+        self.backend.send(
+            raw_window(terminal), text, guard, detector_rules=self.settings.detector_rules
+        )
 
     def _dispatch(self, task, terminal, runtime, observation):
         task_id = task["task_id"]

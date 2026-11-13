@@ -10,6 +10,7 @@ from datetime import datetime
 
 from pydantic import ValidationError
 
+from .detector import DRAFT_REASON
 from .feishu import EventError
 from .models import TaskRequest
 from .storage import Conflict, NotFound
@@ -86,7 +87,7 @@ class FeishuChat:
             return "终端正在执行，请等待完成后点击「查看状态」。"
         if state == "approval":
             return "终端正在等待人工确认或登录，请先在电脑上处理。"
-        if state != "ready":
+        if state != "ready" and terminal.get("reason") != DRAFT_REASON:
             return "未确认终端输入区空闲，请清空未发送内容、关闭浮层后点击「查看状态」。"
         if terminal.get("confidence", 0) < self.minimum_confidence():
             return "识别置信度不足，请在电脑上确认 Agent 输入区可见后点击「查看状态」。"

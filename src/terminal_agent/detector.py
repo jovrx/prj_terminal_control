@@ -26,38 +26,67 @@ CODEX_MODEL_STATUS = re.compile(
     r"(?i)^GPT-[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+·\s+.+$"
 )
 CODEX_SHORTCUTS = re.compile(r"^(?:← for agents · )?\? for shortcuts(?:\s.*)?$")
+DRAFT_REASON = "verified agent input draft"
 
 
-def codex_input(screen, completion_rule):
-    """Recognize the current Codex composer, including its status footer."""
+def composer_range(screen, prompt, *, modern=False):
+    """Bound the composer by its prompt/footer and require a caret inside it."""
     lines = []
     offset = 0
     for part in screen.text.splitlines(keepends=True):
         if part.strip():
             lines.append((offset, part.rstrip("\r\n")))
         offset += len(part)
-    if len(lines) < 3:
+    if modern:
+        if lines and CODEX_MODEL_STATUS.fullmatch(lines[-1][1].strip()):
+            lines = lines[:-1]
+        elif (
+            len(lines) >= 2
+            and CODEX_MODEL_STATUS.fullmatch(lines[-2][1].strip())
+            and CODEX_SHORTCUTS.fullmatch(lines[-1][1].strip())
+        ):
+            lines = lines[:-2]
+        else:
+            return None
+    candidates = [
+        (index, offset, line, line.index(prompt))
+        for index, (offset, line) in enumerate(lines)
+        if re.fullmatch(r"[ \t]*" + re.escape(prompt) + r"(?: (.*))?", line.rstrip())
+    ]
+    if not candidates:
         return None
-    if not CODEX_MODEL_STATUS.fullmatch(lines[-2][1].strip()):
+    gutter = min(candidate[3] for candidate in candidates)
+    if gutter != 0:
+        return None  # UIA may have truncated the real prompt, leaving an indented continuation.
+    aligned = [candidate for candidate in candidates if candidate[3] == gutter]
+    index, offset, line, _ = aligned[-1]
+    if len(aligned) > 1 and not re.search(
+        r"\r?\n[ \t]*\r?\n", screen.text[aligned[-2][1] : offset]
+    ):
+        return None  # Adjacent prompts at the same gutter have no safe composer boundary.
+    start = offset + line.index(prompt) + 2
+    end = lines[-1][0] + len(lines[-1][1].rstrip())
+    return start, max(start, end), [value for _, value in lines[:index]]
+
+
+def codex_input(screen, completion_rule):
+    """Recognize the current Codex composer, including its status footer."""
+    region = composer_range(screen, "›", modern=True)
+    if region is None:
         return None
-    if not CODEX_SHORTCUTS.fullmatch(lines[-1][1].strip()):
-        return None
-    start, line = lines[-3]
-    prompt = re.fullmatch(r"[ \t]*›(?: (.*))?", line.rstrip())
-    if not prompt:
-        return None
-    value = (prompt.group(1) or "").strip()
-    empty = (
-        value in {"", "Ask Codex to do anything"}
-        and screen.cursor_offset == start + line.index("›") + 2
-    )
-    context_lines = [line for _, line in lines[:-3]]
+    start, end, context_lines = region
+    value = screen.text[start:end].strip()
+    empty = value in {"", "Ask Codex to do anything"} and screen.cursor_offset == start
     # A completion separator ends earlier execution/approval messages in scrollback.
     last_completion = max(
         (index for index, line in enumerate(context_lines) if completion_rule.fullmatch(line)),
         default=-1,
     )
-    context = "\n".join(context_lines[last_completion + 1 :][-5:])
+    # Once a completion separator is found, every following line belongs to
+    # the current turn. Do not truncate this context: a running indicator can
+    # be followed by enough streamed output to sit more than five lines above
+    # the composer.
+    context = "\n".join(context_lines[last_completion + 1 :])
     return empty, context
 
 
@@ -66,6 +95,30 @@ class Detector:
         self.rules = {
             key: re.compile(value) for key, value in (DEFAULT_RULES | (rules or {})).items()
         }
+
+    @staticmethod
+    def _draft_value(screen, agent, *, modern=False):
+        region = composer_range(screen, "›" if agent == Agent.CODEX else "❯", modern=modern)
+        if region is None or screen.cursor_offset is None:
+            return None
+        start, end, _ = region
+        value = screen.text[start:end]
+        if not start <= screen.cursor_offset <= end or not value.strip() or len(value) > 24000:
+            return None
+        return value
+
+    def draft(self, screen, *, include_placeholder=False):
+        observation = self.detect(screen)
+        modern = codex_input(screen, self.rules["codex_complete"]) is not None
+        if observation.reason != DRAFT_REASON and not (
+            include_placeholder
+            and modern
+            and observation.agent == Agent.CODEX
+            and observation.state == ScreenState.READY
+        ):
+            return None
+        value = self._draft_value(screen, observation.agent, modern=modern)
+        return (observation.agent, value) if value is not None else None
 
     def detect(self, screen: Screen) -> Observation:
         def result(agent, state, confidence, reason):
@@ -110,6 +163,8 @@ class Detector:
                     0.97,
                     "Codex empty input cursor and status footer",
                 )
+            if self._draft_value(screen, Agent.CODEX, modern=True) is not None:
+                return result(Agent.CODEX, ScreenState.UNKNOWN, 0.97, DRAFT_REASON)
             return result(
                 Agent.CODEX,
                 ScreenState.UNKNOWN,
@@ -130,7 +185,22 @@ class Detector:
             return result(
                 agent, ScreenState.UNKNOWN, 0.1, "agent identity not established from UIA"
             )
-        if self.rules[f"{agent}_ready"].fullmatch(last):
+        region = composer_range(screen, "›" if agent == Agent.CODEX else "❯")
+        last_completion = max(
+            (
+                index
+                for index, line in enumerate(lines)
+                if self.rules["codex_complete"].fullmatch(line)
+            ),
+            default=-1,
+        )
+        activity = "\n".join(lines[last_completion + 1 :])
+        if self.rules["busy"].search(activity):
+            return result(agent, ScreenState.BUSY, 0.95, "agent execution indicator")
+        if self.rules[f"{agent}_ready"].fullmatch(last) and (
+            screen.cursor_offset is None
+            or (region is not None and not screen.text[region[0] : region[1]].strip())
+        ):
             return result(agent, ScreenState.READY, 0.97, "agent banner and empty input prompt")
         tail = "\n".join(lines[-5:])
         if self.rules["approval"].search(tail):
@@ -139,6 +209,15 @@ class Detector:
             return result(agent, ScreenState.ERROR, 0.95, "current error marker")
         if self.rules["busy"].search(tail):
             return result(agent, ScreenState.BUSY, 0.95, "agent execution indicator")
+        if self._draft_value(screen, agent) is not None:
+            context = "\n".join(region[2][-5:])
+            if self.rules["approval"].search(context):
+                return result(
+                    agent, ScreenState.APPROVAL, 0.95, "approval/login interaction visible"
+                )
+            if self.rules["busy"].search(context):
+                return result(agent, ScreenState.BUSY, 0.95, "agent execution indicator")
+            return result(agent, ScreenState.UNKNOWN, 0.97, DRAFT_REASON)
         return result(agent, ScreenState.UNKNOWN, 0.5, "no current interactive state recognized")
 
     @staticmethod
@@ -157,11 +236,21 @@ class Detector:
     def has_new_completion(self, baseline, current, instruction=""):
         def markers(text):
             # Normalize decoration/spacing; redrawing an old line is not a new completion.
-            return Counter(
-                re.sub(r"\s+", "", match.group().strip(" \t─━═-")).casefold()
-                for line in text.splitlines()
-                if (match := self.rules["codex_complete"].fullmatch(line))
-            )
+            found = []
+            fenced = False
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("```"):
+                    fenced = not fenced
+                    continue
+                if fenced:
+                    continue
+                match = self.rules["codex_complete"].fullmatch(line)
+                if match:
+                    found.append(
+                        re.sub(r"\s+", "", match.group().strip(" \t─━═-")).casefold()
+                    )
+            return Counter(found)
 
         before, after = markers(baseline), markers(current)
         echoed = markers(instruction)

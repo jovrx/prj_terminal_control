@@ -80,6 +80,67 @@ def panel(cards, settings, outgoing):
     return outgoing[-1][2]["card"]
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_explicit_rescan_reads_live_state_in_worker_and_returns_new_card(cards_context, selected):
+    from types import SimpleNamespace
+
+    from terminal_agent.config import Settings
+    from terminal_agent.service import Manager
+
+    from .helpers import FakeWindows
+
+    store, target, settings, cards, outgoing = cards_context
+    store.observation(target, Observation(Agent.UNKNOWN, ScreenState.UNKNOWN, 0, "old unknown"))
+    content = panel(cards, settings, outgoing)
+    if selected:
+        content = click(cards, settings, content, "选择此终端")["card"]["data"]
+    click(cards, settings, content, "重新识别" if selected else "刷新终端")
+    payload = outgoing[-1][2]
+    assert store.get_terminal(target)["screen_state"] == "unknown", "callback must not read UIA"
+    backend = FakeWindows()
+    backend.windows = [RawWindow(10, 20, "WindowsTerminal.exe", 1, "Backend")]
+    manager = Manager(Settings(), store, backend)
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append(content))
+    cards.deliver_rescan(settings, payload, notifier, manager)
+    assert store.get_terminal(target)["screen_state"] == "ready"
+    assert len(sent) == 1 and "Codex" in json.dumps(sent[0])
+    assert backend.sent == []
+    cards.deliver_rescan(settings, payload, notifier, manager)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("invalid", ["revoked", "expired", "wrong_user", "revoked_during_scan"])
+def test_rescan_revalidates_authorization_and_does_not_deliver_stale_cards(cards_context, invalid):
+    from types import SimpleNamespace
+
+    store, _, settings, cards, outgoing = cards_context
+    content = panel(cards, settings, outgoing)
+    before = len(outgoing)
+    result = click(
+        cards,
+        settings,
+        content,
+        "刷新终端",
+        user="ou_other" if invalid == "wrong_user" else "ou_owner",
+    )
+    if invalid == "wrong_user":
+        assert result["toast"]["type"] == "error" and len(outgoing) == before
+        return
+    payload = outgoing[-1][2]
+    if invalid == "revoked":
+        store.revoke_feishu_bindings(settings.app_id)
+    elif invalid == "expired":
+        cards.clock = lambda: payload["queued_at"] + 121
+
+    def rescan(*args):
+        assert invalid == "revoked_during_scan", "invalid requests must not read UIA"
+        store.revoke_feishu_bindings(settings.app_id)
+
+    notifier = SimpleNamespace(send_card=lambda *a, **kw: pytest.fail("must not deliver"))
+    cards.deliver_rescan(settings, payload, notifier, SimpleNamespace(rescan=rescan))
+
+
 def test_click_select_preset_form_and_durable_submit_dedup(cards_context):
     store, target, settings, cards, outgoing = cards_context
     listing = panel(cards, settings, outgoing)
@@ -203,30 +264,72 @@ def test_force_release_requires_confirmation_queues_work_and_keeps_busy_gate(car
     assert store.get_task(replacement["task_id"])["reserved"] == 1
 
 
-def test_force_release_cannot_release_task_from_another_bound_conversation(cards_context):
+@pytest.mark.parametrize(
+    "origin", ["other_bot", "other_conversation", "legacy_event", "removed_bot"]
+)
+def test_force_release_can_release_tasks_from_other_channels(cards_context, origin):
+    from types import SimpleNamespace
+
+    from terminal_agent.config import Settings
     from terminal_agent.models import TaskRequest
+    from terminal_agent.service import Manager
 
     store, target, settings, cards, outgoing = cards_context
+    source = {
+        "app_id": settings.app_id if origin == "other_conversation" else "cli_source",
+        "user_id": "ou_source",
+        "chat_id": "oc_source",
+    }
+    store.bind_feishu(source["app_id"], source["user_id"], source["chat_id"])
     task, _ = store.create_task(
         TaskRequest(agent="codex", terminal_id=target, instruction="other private task"),
-        feishu_origin={"app_id": settings.app_id, "user_id": "ou_other", "chat_id": "oc_other"},
+        **(
+            {"event_id": "legacy-event", "message_id": "legacy-message"}
+            if origin == "legacy_event"
+            else {"feishu_origin": source}
+        ),
     )
+    store.transition(task["task_id"], Status.NEEDS_MANUAL_CHECK, "restart fixture")
+    if origin == "removed_bot":
+        store.revoke_feishu_bindings(source["app_id"])
+    route_before = store.feishu_task_route(task["task_id"])
     workspace = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
-    assert "强制释放占用" not in [b["text"]["content"] for b in buttons(workspace)]
-    # Forge the action, using the genuine workspace token for this conversation.
-    forged = copy.deepcopy(workspace)
-    control = next(b for b in buttons(forged) if b["text"]["content"] == "查看状态")
-    token = control.pop("name").split("_")[1]
-    control["behaviors"] = [
-        {"type": "callback", "value": {"action": "force_release", "token": token}}
-    ]
-    assert click(cards, settings, forged, "查看状态")["toast"]["type"] == "error"
-    assert store.get_task(task["task_id"])["reserved"]
+    assert "other private task" not in json.dumps(workspace)
+    confirmation = click(cards, settings, workspace, "强制释放占用")["card"]["data"]
+    assert store.get_task(task["task_id"])["reserved"] == 1
+    assert (
+        click(cards, settings, confirmation, "确认强制释放", user="ou_intruder")["toast"]["type"]
+        == "error"
+    )
+    click(cards, settings, confirmation, "确认强制释放")
+    payload = outgoing[-1][2]
+    manager = Manager(Settings(), store, SimpleNamespace())
+    sent = []
+    cards.deliver_force_release(
+        settings, payload, SimpleNamespace(send_card=lambda *args, **kw: sent.append(args)), manager
+    )
+    released = store.get_task(task["task_id"])
+    assert released["reserved"] == 0 and released["status"] == "NEEDS_MANUAL_CHECK"
+    assert released["feishu_managed"] == 1
+    assert store.feishu_task_route(task["task_id"]) == route_before
+    assert sent[-1][0] == "oc_private"
+    audit = store.db.execute(
+        "SELECT detail FROM audit WHERE task_id=? AND action='reservation_force_released'",
+        (task["task_id"],),
+    ).fetchone()[0]
+    assert settings.app_id in audit and "ou_owner" in audit and "oc_private" in audit
+    replacement, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="new reservation")
+    )
+    cards.deliver_force_release(
+        settings, payload, SimpleNamespace(send_card=lambda *a, **kw: None), manager
+    )
+    assert store.get_task(replacement["task_id"])["reserved"] == 1
 
 
-def test_rebinding_cannot_turn_previous_feishu_task_into_local_task(cards_context):
+def test_rebinding_can_release_previous_task_without_changing_its_provenance(cards_context):
     from terminal_agent.models import TaskRequest
 
     store, target, settings, cards, outgoing = cards_context
@@ -239,8 +342,10 @@ def test_rebinding_cannot_turn_previous_feishu_task_into_local_task(cards_contex
     workspace = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
-    assert "强制释放占用" not in [b["text"]["content"] for b in buttons(workspace)]
+    assert "强制释放占用" in [b["text"]["content"] for b in buttons(workspace)]
     assert store.get_task(task["task_id"])["reserved"]
+    assert store.get_task(task["task_id"])["feishu_managed"] == 1
+    assert store.feishu_task_route(task["task_id"]) is None
 
 
 @pytest.mark.parametrize("origin", ["routed", "legacy_event"])
@@ -411,6 +516,118 @@ def test_screenshot_callback_only_enqueues_and_menu_opens_bound_private_chat(car
     assert outgoing[-1][2]["card"]["schema"] == "2.0"
 
 
+@pytest.mark.parametrize(
+    ("label", "key"),
+    [("↑ 上一条历史", "up"), ("↓ 下一条历史", "down"), ("Esc", "esc"), ("回车", "enter")],
+)
+def test_terminal_key_buttons_enqueue_real_key_actions(cards_context, label, key):
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    result = click(cards, settings, selected, label, event_id=f"key-{key}")
+    assert "已请求" in result["toast"]["content"]
+    assert outgoing[-1][2]["terminal_key"]
+    assert outgoing[-1][2]["key"] == key
+
+
+@pytest.mark.parametrize("invalid", [None, "revoked", "expired"])
+def test_enter_worker_delivers_once_and_respects_authorization(cards_context, invalid):
+    from types import SimpleNamespace
+
+    store, target, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "回车", event_id="enter-once")
+    payload = outgoing[-1][2]
+    if invalid == "revoked":
+        store.revoke_feishu_bindings(settings.app_id)
+    elif invalid == "expired":
+        cards.clock = lambda: payload["queued_at"] + 121
+    calls, sent = [], []
+    manager = SimpleNamespace(
+        send_key=lambda terminal_id, key_agent, key, **kw: (
+            calls.append((terminal_id, key_agent, key)) if kw["guard"]() else None
+        )
+    )
+    notifier = SimpleNamespace(
+        send_card=lambda *a, **kw: sent.append(a), send_text=lambda *a, **kw: sent.append(a)
+    )
+    cards.deliver_terminal_key(settings, payload, notifier, manager)
+    cards.deliver_terminal_key(settings, payload, notifier, manager)
+    assert calls == ([] if invalid else [(target, "codex", "enter")])
+    assert not store.list_tasks()
+
+
+def test_enter_rechecks_revocation_after_waiting_for_manager(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.config import Settings
+    from terminal_agent.service import Manager
+
+    from .helpers import FakeWindows
+
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "回车", event_id="enter-revoked-wait")
+    backend = FakeWindows()
+    backend.send_key = lambda *a, **kw: pytest.fail("revoked Enter must not write")
+    manager = Manager(Settings(), store, backend)
+    original = manager.send_key
+
+    def after_wait(*args, **kwargs):
+        store.revoke_feishu_bindings(settings.app_id)
+        return original(*args, **kwargs)
+
+    manager.send_key = after_wait
+    notifier = SimpleNamespace(
+        send_card=lambda *a, **kw: pytest.fail("revoked delivery"), send_text=lambda *a, **kw: None
+    )
+    cards.deliver_terminal_key(settings, outgoing[-1][2], notifier, manager)
+
+
+def test_verified_terminal_draft_allows_feishu_submit(cards_context):
+    from terminal_agent.detector import Detector
+    from terminal_agent.models import Screen
+
+    store, target, settings, cards, outgoing = cards_context
+    store.observation(
+        target, Detector().detect(Screen(text="OpenAI Codex\n› old", cursor_offset=18))
+    )
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    result = click(cards, settings, selected, "发送任务", form="new instruction")
+    assert result["toast"]["type"] == "success"
+    assert store.list_tasks()[0]["instruction"] == "new instruction"
+
+
+def test_temporary_topmost_button_brings_to_front_and_worker_refreshes_card(cards_context):
+    from types import SimpleNamespace
+
+    store, target, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "临时置顶", event_id="topmost-1")
+    payload = outgoing[-1][2]
+    assert payload["topmost"]
+    sent, calls = [], []
+    manager = SimpleNamespace(
+        bring_to_front=lambda terminal_id: calls.append(terminal_id),
+    )
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append((chat, content)))
+    cards.deliver_topmost(settings, payload, notifier, manager)
+    assert calls == [target]
+    assert sent and "已调到前台" in json.dumps(sent[0][1], ensure_ascii=False)
+    assert "不会保持始终置顶" in json.dumps(sent[0][1], ensure_ascii=False)
+    cards.deliver_topmost(settings, payload, notifier, manager)
+    assert calls == [target]
+
+
 def test_ingress_routes_card_and_menu_events(cards_context):
     store, _, settings, cards, outgoing = cards_context
     listing = panel(cards, settings, outgoing)
@@ -576,6 +793,193 @@ def test_history_button_queues_then_captures_current_terminal_once(cards_context
     assert len(sent) == 1 and sent[0][0] == "oc_private"
     content = json.dumps(sent[0][1], ensure_ascii=False)
     assert "3 屏" in content and "已回到底部" in content and "当前" in content
+
+
+def test_history_continues_to_six_and_nine_without_reupload_or_double_click(cards_context):
+    import io
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_scrollshot import Viewport
+
+    _, target, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    viewport = Viewport(total=66)
+    captured, sent, uploaded = [], [], []
+
+    def capture(tid, agent, *, cursor=None):
+        assert (tid, agent) == (target, "codex")
+        captured.append(cursor)
+        return capture_history(viewport, cursor=cursor)
+
+    manager = SimpleNamespace(history_screenshot=capture)
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploaded.append(png) or "image",
+        send_card=lambda chat, content, **kw: sent.append(content),
+    )
+    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="batch-1")
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    for batch in [2, 3]:
+        previous = sent[-1]
+        click(cards, settings, previous, "再往前截3屏", event_id=f"batch-{batch}")
+        payload = outgoing[-1][2]
+        cards.deliver_history_screenshot(settings, payload, notifier, manager)
+        cards.deliver_history_screenshot(settings, payload, notifier, manager)
+        click(cards, settings, previous, "再往前截3屏", event_id=f"double-{batch}")
+        cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+        assert len(sent) == batch and len(captured) == batch
+        assert f"累计已查看 {batch * 3} 屏" in json.dumps(sent[-1], ensure_ascii=False)
+        assert viewport.at_bottom()
+    rows = []
+    for png in uploaded:
+        image = Image.open(io.BytesIO(png))
+        rows.append([image.getpixel((0, y))[0] for y in range(0, image.height, 2)])
+    assert rows == [list(range(42, 66)), list(range(21, 42)), list(range(21))]
+    assert not buttons(sent[-1])
+    assert "已到历史顶部" in json.dumps(sent[-1], ensure_ascii=False)
+
+
+def test_changed_history_offers_restart_instead_of_uploading_stale_content(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import HistoryChanged, capture_history
+
+    from .test_scrollshot import Viewport
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    sent, uploaded = [], []
+
+    def capture(tid, agent, *, cursor=None):
+        if cursor:
+            raise HistoryChanged()
+        return capture_history(Viewport(total=80))
+
+    manager = SimpleNamespace(history_screenshot=capture)
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploaded.append(png) or "image",
+        send_card=lambda chat, content, **kw: sent.append(content),
+    )
+    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="initial")
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    click(cards, settings, sent[-1], "再往前截3屏", event_id="changed")
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert len(uploaded) == 1
+    assert "变化" in json.dumps(sent[-1], ensure_ascii=False)
+    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["重新截取最近3屏"]
+    click(cards, settings, sent[-1], "重新截取最近3屏", event_id="restart")
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert len(uploaded) == 2
+    assert "累计已查看 3 屏" in json.dumps(sent[-1], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("failure", ["capture", "upload", "send"])
+def test_failed_continuation_can_be_retried_with_stable_delivery_id(cards_context, failure):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+    from terminal_agent.storage import Conflict
+
+    from .test_scrollshot import Viewport
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    sent, messages, delivery_ids = [], [], []
+    failing = False
+    viewport = Viewport(total=80)
+
+    def capture(tid, agent, *, cursor=None):
+        if failing and failure == "capture":
+            raise Conflict("暂时不可用，请重试。")
+        return capture_history(viewport, cursor=cursor)
+
+    def upload(png):
+        if failing and failure == "upload":
+            raise RuntimeError("transient upload error")
+        return "image"
+
+    def send(chat, content, *, uuid):
+        delivery_ids.append(uuid)
+        if failing and failure == "send":
+            raise RuntimeError("response lost after send")
+        sent.append(content)
+
+    notifier = SimpleNamespace(
+        upload_image=upload,
+        send_card=send,
+        send_text=lambda chat, message, **kw: messages.append(message),
+    )
+    manager = SimpleNamespace(history_screenshot=capture)
+    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="first")
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    previous = sent[-1]
+    failing = True
+    click(cards, settings, previous, "再往前截3屏", event_id="failed-page")
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert messages and len(sent) == 1
+    failing = False
+    click(cards, settings, previous, "再往前截3屏", event_id="retry-page")
+    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert len(sent) == 2
+    assert "累计已查看 6 屏" in json.dumps(sent[-1], ensure_ascii=False)
+    if failure == "send":
+        assert delivery_ids[-2] == delivery_ids[-1]
+
+
+@pytest.mark.parametrize("invalid", ["wrong_user", "expired", "revoked"])
+def test_continuation_rechecks_actor_expiration_and_binding(cards_context, invalid):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_scrollshot import Viewport
+
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    sent = []
+    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="initial")
+    cards.deliver_history_screenshot(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(
+            upload_image=lambda png: "image",
+            send_card=lambda chat, content, **kw: sent.append(content),
+        ),
+        SimpleNamespace(history_screenshot=lambda *args: capture_history(Viewport(total=80))),
+    )
+    if invalid == "expired":
+        now = cards.clock()
+        cards.clock = lambda: now + 601
+    before = len(outgoing)
+    response = click(
+        cards,
+        settings,
+        sent[0],
+        "再往前截3屏",
+        event_id="continue",
+        user="ou_other" if invalid == "wrong_user" else "ou_owner",
+    )
+    if invalid != "revoked":
+        assert response["toast"]["type"] == "error" and len(outgoing) == before
+        return
+    store.revoke_feishu_bindings(settings.app_id)
+    cards.deliver_history_screenshot(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(),
+        SimpleNamespace(history_screenshot=lambda *a, **kw: pytest.fail("revoked continuation")),
+    )
 
 
 def test_one_screen_capture_explains_missing_scrollback_and_codex_inline_mode(cards_context):

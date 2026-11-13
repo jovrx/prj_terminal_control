@@ -70,6 +70,74 @@ def test_modern_codex_placeholder_needs_verified_empty_cursor():
     assert Detector().detect(modern_codex_screen(cursor=False)).state != ScreenState.READY
 
 
+@pytest.mark.parametrize("agent,prompt", [(Agent.CODEX, "›"), (Agent.CLAUDE, "❯")])
+@pytest.mark.parametrize("position", [0, 2, 5])
+def test_verified_draft_can_be_replaced_but_is_never_ready(agent, prompt, position):
+    banner = "OpenAI Codex" if agent == Agent.CODEX else "Claude Code"
+    text = f"{banner}\n{prompt} draft"
+    screen = Screen(text=text, cursor_offset=text.index(prompt) + 2 + position)
+    observation = Detector().detect(screen)
+    assert observation.agent == agent and observation.state == ScreenState.UNKNOWN
+    assert observation.confidence >= 0.9
+    assert Detector().draft(screen) == (agent, "draft")
+
+
+def test_modern_multiline_draft_has_verified_cursor_and_status_footer():
+    screen = modern_codex_screen(entered="first\n  second")
+    assert Detector().draft(screen) == (Agent.CODEX, "first\n  second")
+    assert Detector().detect(screen).state == ScreenState.UNKNOWN
+
+
+@pytest.mark.parametrize("agent,prompt", [("OpenAI Codex", "›"), ("Claude Code", "❯")])
+@pytest.mark.parametrize("indicator", ["◦ Working (esc to interrupt)", "Do you want to proceed?"])
+def test_long_draft_cannot_hide_current_execution_or_approval(agent, prompt, indicator):
+    text = f"{agent}\n{indicator}\n{prompt} first\n  second\n  third\n  fourth\n  fifth\n  sixth"
+    screen = Screen(text=text, cursor_offset=len(text))
+    assert Detector().draft(screen) is None
+    assert Detector().detect(screen).state in {ScreenState.BUSY, ScreenState.APPROVAL}
+
+
+@pytest.mark.parametrize("prompt", ["›", "  ›"])
+def test_prompt_like_continuation_cannot_create_false_empty_composer(prompt):
+    text = f"OpenAI Codex\n› preserved old instruction\n{prompt} \nGPT-6.1-Sol high · D:\\work"
+    screen = Screen(text=text, cursor_offset=text.index(prompt + " \n") + len(prompt) + 1)
+    assert Detector().detect(screen).state != ScreenState.READY
+
+
+def test_truncated_outer_prompt_cannot_turn_indented_continuation_into_composer():
+    text = "  › partial\nGPT-6.1-Sol high · D:\\work"
+    screen = Screen(text=text, cursor_offset=11)
+    assert Detector().draft(screen) is None
+
+
+@pytest.mark.parametrize("kind", ["selection", "busy", "approval", "overlay", "outside"])
+def test_unsafe_composer_never_authorizes_draft_replacement(kind):
+    prefix = {"busy": "◦ Working (esc to interrupt)", "approval": "Do you want to proceed?"}.get(
+        kind, "Done"
+    )
+    screen = modern_codex_screen(prefix, entered="draft", cursor=kind != "selection")
+    if kind == "overlay":
+        screen.blocked = True
+    if kind == "outside":
+        screen.cursor_offset = 0
+    assert Detector().draft(screen) is None
+
+
+@pytest.mark.parametrize("entered", ["", "请继续", "Ask Codex to do anything"])
+def test_codex_merged_status_footer_preserves_input_guard(entered):
+    screen = modern_codex_screen(entered=entered)
+    screen.text = screen.text.rsplit("\n", 1)[0] + " · Main [default]  ⚠ 1 warning · f2 to view"
+    result = Detector().detect(screen)
+    assert result.agent == Agent.CODEX
+    assert result.state == (ScreenState.READY if not entered else ScreenState.UNKNOWN)
+
+
+def test_codex_merged_footer_running_indicator_still_blocks_input():
+    screen = modern_codex_screen("◦ Working (36m 46s • esc to interrupt)")
+    screen.text = screen.text.rsplit("\n", 1)[0] + " · ← for agents  ⚠ 2 warnings"
+    assert Detector().detect(screen).state == ScreenState.BUSY
+
+
 def test_modern_codex_running_indicator_wins_over_idle_placeholder():
     result = Detector().detect(
         modern_codex_screen("◦ Working (esc to interrupt)\n  └ Reading files")
@@ -172,3 +240,20 @@ def test_completion_separator_supersedes_previous_turn_activity(previous):
 def test_activity_after_completion_separator_still_blocks_readiness(current, state):
     result = Detector().detect(modern_codex_screen(f"Worked for 2s • 01:01\n{current}"))
     assert result.state == state
+
+
+def test_modern_running_indicator_farther_than_five_lines_blocks_readiness():
+    result = Detector().detect(
+        modern_codex_screen(
+            "Worked for 2s • 01:01\n"
+            "◦ Working (esc to interrupt)\n"
+            "Reading files\none\ntwo\nthree\nfour\nfive\nsix"
+        )
+    )
+    assert result.state == ScreenState.BUSY
+
+
+def test_worked_marker_inside_code_block_is_not_completion_evidence():
+    before = "OpenAI Codex\n›"
+    after = "OpenAI Codex\nHere is an example:\n```text\nWorked for 2s\n```\n›"
+    assert not Detector().has_new_completion(before, after)
