@@ -75,6 +75,21 @@ def click(
     )
 
 
+def legacy_history_card(content):
+    # Replay a previously issued card: the legacy callback remains supported.
+    import copy
+
+    from terminal_agent.feishu_cards import button
+
+    content = copy.deepcopy(content)
+    shot = next(b for b in buttons(content) if b["text"]["content"] == "查看截图")
+    token = (
+        shot["name"].split("_")[1] if shot.get("name") else shot["behaviors"][0]["value"]["token"]
+    )
+    content["body"]["elements"].append(button("多屏截图（最近3屏）", token, "history_screenshot"))
+    return content
+
+
 def panel(cards, settings, outgoing):
     cards.open(settings, "ou_owner", "oc_private", "om_incoming")
     return outgoing[-1][2]["card"]
@@ -772,6 +787,7 @@ def test_history_button_queues_then_captures_current_terminal_once(cards_context
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
+    selected = legacy_history_card(selected)
     label = "多屏截图（最近3屏）"
     assert any(b["text"]["content"] == label for b in buttons(selected))
     click(cards, settings, selected, label, event_id="history-1")
@@ -822,18 +838,18 @@ def test_history_continues_to_six_and_nine_without_reupload_or_double_click(card
         upload_image=lambda png: uploaded.append(png) or "image",
         send_card=lambda chat, content, **kw: sent.append(content),
     )
-    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="batch-1")
+    click(cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）", event_id="batch-1")
     cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
     for batch in [2, 3]:
         previous = sent[-1]
-        click(cards, settings, previous, "再往前截3屏", event_id=f"batch-{batch}")
+        click(cards, settings, previous, "再往上查3页截图", event_id=f"batch-{batch}")
         payload = outgoing[-1][2]
         cards.deliver_history_screenshot(settings, payload, notifier, manager)
         cards.deliver_history_screenshot(settings, payload, notifier, manager)
-        click(cards, settings, previous, "再往前截3屏", event_id=f"double-{batch}")
+        click(cards, settings, previous, "再往上查3页截图", event_id=f"double-{batch}")
         cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
         assert len(sent) == batch and len(captured) == batch
-        assert f"累计已查看 {batch * 3} 屏" in json.dumps(sent[-1], ensure_ascii=False)
+        assert f"累计已查看 {batch * 3} 页" in json.dumps(sent[-1], ensure_ascii=False)
         assert viewport.at_bottom()
     rows = []
     for png in uploaded:
@@ -867,17 +883,19 @@ def test_changed_history_offers_restart_instead_of_uploading_stale_content(cards
         upload_image=lambda png: uploaded.append(png) or "image",
         send_card=lambda chat, content, **kw: sent.append(content),
     )
-    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="initial")
+    click(cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）", event_id="initial")
     cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
-    click(cards, settings, sent[-1], "再往前截3屏", event_id="changed")
+    click(cards, settings, sent[-1], "再往上查3页截图", event_id="changed")
     cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
     assert len(uploaded) == 1
     assert "变化" in json.dumps(sent[-1], ensure_ascii=False)
-    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["重新截取最近3屏"]
-    click(cards, settings, sent[-1], "重新截取最近3屏", event_id="restart")
-    cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["查看截图"]
+    click(cards, settings, sent[-1], "查看截图", event_id="restart")
+    cards.deliver_screenshot(
+        settings, outgoing[-1][2], notifier, SimpleNamespace(screenshot=lambda _: b"fresh")
+    )
     assert len(uploaded) == 2
-    assert "累计已查看 3 屏" in json.dumps(sent[-1], ensure_ascii=False)
+    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["查看截图"]
 
 
 @pytest.mark.parametrize("failure", ["capture", "upload", "send"])
@@ -919,18 +937,18 @@ def test_failed_continuation_can_be_retried_with_stable_delivery_id(cards_contex
         send_text=lambda chat, message, **kw: messages.append(message),
     )
     manager = SimpleNamespace(history_screenshot=capture)
-    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="first")
+    click(cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）", event_id="first")
     cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
     previous = sent[-1]
     failing = True
-    click(cards, settings, previous, "再往前截3屏", event_id="failed-page")
+    click(cards, settings, previous, "再往上查3页截图", event_id="failed-page")
     cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
     assert messages and len(sent) == 1
     failing = False
-    click(cards, settings, previous, "再往前截3屏", event_id="retry-page")
+    click(cards, settings, previous, "再往上查3页截图", event_id="retry-page")
     cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
     assert len(sent) == 2
-    assert "累计已查看 6 屏" in json.dumps(sent[-1], ensure_ascii=False)
+    assert "累计已查看 6 页" in json.dumps(sent[-1], ensure_ascii=False)
     if failure == "send":
         assert delivery_ids[-2] == delivery_ids[-1]
 
@@ -948,7 +966,7 @@ def test_continuation_rechecks_actor_expiration_and_binding(cards_context, inval
         "data"
     ]
     sent = []
-    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="initial")
+    click(cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）", event_id="initial")
     cards.deliver_history_screenshot(
         settings,
         outgoing[-1][2],
@@ -966,7 +984,7 @@ def test_continuation_rechecks_actor_expiration_and_binding(cards_context, inval
         cards,
         settings,
         sent[0],
-        "再往前截3屏",
+        "再往上查3页截图",
         event_id="continue",
         user="ou_other" if invalid == "wrong_user" else "ou_owner",
     )
@@ -991,7 +1009,13 @@ def test_one_screen_capture_explains_missing_scrollback_and_codex_inline_mode(ca
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
-    click(cards, settings, selected, "多屏截图（最近3屏）", event_id="single-only")
+    click(
+        cards,
+        settings,
+        legacy_history_card(selected),
+        "多屏截图（最近3屏）",
+        event_id="single-only",
+    )
     sent = []
     cards.deliver_history_screenshot(
         settings,
@@ -1024,7 +1048,13 @@ def test_result_history_is_current_capture_and_single_screenshot_stays_saved(car
     saved = b"\x89PNG\r\n\x1a\noriginal saved screenshot"
     store.transition(task_id, Status.COMPLETED, "fixture", screenshot=saved)
     result = cards.result_card(settings, "ou_owner", "oc_private", task_id)
-    click(cards, settings, result, "多屏截图（最近3屏）", event_id="history-result")
+    click(
+        cards,
+        settings,
+        legacy_history_card(result),
+        "多屏截图（最近3屏）",
+        event_id="history-result",
+    )
     captured, uploaded = [], []
     manager = SimpleNamespace(
         history_screenshot=lambda tid, agent: (
@@ -1055,9 +1085,11 @@ def test_history_revocation_expiration_and_forwarding_never_capture(cards_contex
         "data"
     ]
     count = len(outgoing)
-    denied = click(cards, settings, selected, "多屏截图（最近3屏）", user="ou_other")
+    denied = click(
+        cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）", user="ou_other"
+    )
     assert denied["toast"]["type"] == "error" and len(outgoing) == count
-    click(cards, settings, selected, "多屏截图（最近3屏）")
+    click(cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）")
     payload = outgoing[-1][2]
     manager = SimpleNamespace(
         history_screenshot=lambda *a: pytest.fail("revoked or stale request must not scroll")
@@ -1079,7 +1111,7 @@ def test_history_restore_failure_is_reported_and_not_uploaded(cards_context):
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
-    click(cards, settings, selected, "多屏截图（最近3屏）")
+    click(cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）")
     messages = []
     manager = SimpleNamespace(
         history_screenshot=lambda *a: (_ for _ in ()).throw(RestoreError("请手动回到底部"))
@@ -1101,7 +1133,7 @@ def test_history_revocation_after_capture_prevents_image_upload(cards_context):
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
-    click(cards, settings, selected, "多屏截图（最近3屏）")
+    click(cards, settings, legacy_history_card(selected), "多屏截图（最近3屏）")
 
     def capture(*args):
         store.revoke_feishu_bindings(settings.app_id)
@@ -1113,3 +1145,246 @@ def test_history_revocation_after_capture_prevents_image_upload(cards_context):
         SimpleNamespace(upload_image=lambda _: pytest.fail("binding revoked")),
         SimpleNamespace(history_screenshot=capture),
     )
+
+
+def test_single_screenshot_is_only_entry_and_offers_three_older_pages(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_scrollshot import Viewport
+
+    _, target, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    assert [b["text"]["content"] for b in buttons(selected) if "截图" in b["text"]["content"]] == [
+        "查看截图"
+    ]
+    click(cards, settings, selected, "查看截图", event_id="single-first")
+    sent, uploaded = [], []
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploaded.append(png) or "image",
+        send_card=lambda chat, content, **kw: sent.append(content),
+    )
+    viewport = Viewport(total=66)
+    cards.deliver_screenshot(
+        settings,
+        outgoing[-1][2],
+        notifier,
+        SimpleNamespace(history_screenshot=lambda window, **kw: capture_history(viewport, **kw)),
+    )
+    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["再往上查3页截图"]
+    manager = SimpleNamespace(
+        history_screenshot=lambda tid, agent, **kw: capture_history(viewport, **kw)
+    )
+    for total in (4, 7, 9):
+        click(cards, settings, sent[-1], "再往上查3页截图", event_id=f"older-{total}")
+        cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+        assert f"累计已查看 {total} 页" in json.dumps(sent[-1], ensure_ascii=False)
+    assert len(uploaded) == 4 and not buttons(sent[-1])
+
+
+def test_first_older_page_rejects_output_changed_since_single_screen(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_scrollshot import Viewport
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    sent, uploads = [], []
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploads.append(png) or "image",
+        send_card=lambda chat, content, **kw: sent.append(content),
+    )
+    viewport = Viewport(total=66)
+    click(cards, settings, selected, "查看截图")
+    cards.deliver_screenshot(
+        settings,
+        outgoing[-1][2],
+        notifier,
+        SimpleNamespace(history_screenshot=lambda window, **kw: capture_history(viewport, **kw)),
+    )
+    viewport.total += 1
+    original = viewport.view
+
+    def changed():
+        view = original()
+        view.content_token = "new output"
+        return view
+
+    viewport.view = changed
+    click(cards, settings, sent[-1], "再往上查3页截图", event_id="new-output")
+    cards.deliver_history_screenshot(
+        settings,
+        outgoing[-1][2],
+        notifier,
+        SimpleNamespace(
+            history_screenshot=lambda tid, agent, **kw: capture_history(viewport, **kw)
+        ),
+    )
+    assert len(uploads) == 1
+    assert "变化" in json.dumps(sent[-1], ensure_ascii=False)
+    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["查看截图"]
+
+
+def test_first_older_page_is_consumed_once_and_partial_top_is_reported(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_scrollshot import Viewport
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    sent, uploads = [], []
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploads.append(png) or "image",
+        send_card=lambda chat, content, **kw: sent.append(content),
+    )
+    viewport = Viewport(total=11)
+    click(cards, settings, selected, "查看截图")
+    cards.deliver_screenshot(
+        settings,
+        outgoing[-1][2],
+        notifier,
+        SimpleNamespace(history_screenshot=lambda window, **kw: capture_history(viewport, **kw)),
+    )
+    first = sent[-1]
+    manager = SimpleNamespace(
+        history_screenshot=lambda tid, agent, **kw: capture_history(viewport, **kw)
+    )
+    for event in ["older-one", "older-double"]:
+        click(cards, settings, first, "再往上查3页截图", event_id=event)
+        cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
+    assert len(sent) == len(uploads) == 2 and not buttons(sent[-1])
+    text = json.dumps(sent[-1], ensure_ascii=False)
+    assert "已到历史顶部" in text and "累计已查看 2 页" in text
+    assert "未生成多屏长图" not in text
+
+
+def test_single_screen_at_top_has_no_older_button(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_scrollshot import Viewport
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "查看截图")
+    sent = []
+    cards.deliver_screenshot(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(
+            upload_image=lambda _: "image",
+            send_card=lambda chat, content, **kw: sent.append(content),
+        ),
+        SimpleNamespace(
+            history_screenshot=lambda window, **kw: capture_history(Viewport(total=10), **kw)
+        ),
+    )
+    assert not buttons(sent[-1])
+    assert "已到历史顶部" in json.dumps(sent[-1], ensure_ascii=False)
+
+
+def test_unverified_single_screen_offers_refresh_instead_of_unanchored_history(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.windows import InputError
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "查看截图")
+    sent = []
+
+    def capture(*a, **kw):
+        raise InputError("cannot verify history")
+
+    cards.deliver_screenshot(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(
+            upload_image=lambda _: "image",
+            send_card=lambda chat, content, **kw: sent.append(content),
+        ),
+        SimpleNamespace(history_screenshot=capture, screenshot=lambda window: b"single"),
+    )
+    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["查看截图"]
+    assert "无法校验历史位置" in json.dumps(sent[-1], ensure_ascii=False)
+
+
+def test_saved_result_continuation_starts_current_history_without_skipping_bottom(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_scrollshot import Viewport
+
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "发送任务", form="test")
+    task_id = store.list_tasks()[0]["task_id"]
+    for state in [Status.LOCATING, Status.READY, Status.SENDING]:
+        store.transition(task_id, state, "fixture")
+    saved = b"\x89PNG\r\n\x1a\nsaved"
+    store.transition(task_id, Status.COMPLETED, "fixture", screenshot=saved)
+    result = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    click(cards, settings, result, "查看截图")
+    sent, uploads = [], []
+    notifier = SimpleNamespace(
+        upload_image=lambda png: uploads.append(png) or "image",
+        send_card=lambda chat, content, **kw: sent.append(content),
+    )
+    cards.deliver_screenshot(settings, outgoing[-1][2], notifier, SimpleNamespace())
+    assert uploads == [saved]
+    click(cards, settings, sent[-1], "再往上查3页截图", event_id="current-history")
+    expected = capture_history(Viewport(total=66))
+    cards.deliver_history_screenshot(
+        settings,
+        outgoing[-1][2],
+        notifier,
+        SimpleNamespace(
+            history_screenshot=lambda tid, agent, **kw: capture_history(Viewport(total=66), **kw)
+        ),
+    )
+    assert uploads[-1] == expected.png and store.task_screenshot(task_id) == saved
+    assert "累计已查看 3 页" in json.dumps(sent[-1], ensure_ascii=False)
+
+
+def test_single_screen_restore_failure_reports_manual_recovery(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import RestoreError
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "查看截图")
+    messages = []
+
+    def capture(*args, **kw):
+        raise RestoreError("请手动回到底部")
+
+    with pytest.raises(RestoreError):
+        cards.deliver_screenshot(
+            settings,
+            outgoing[-1][2],
+            SimpleNamespace(send_text=lambda chat, text, **kw: messages.append(text)),
+            SimpleNamespace(history_screenshot=capture),
+        )
+    assert "手动回到底部" in messages[0]

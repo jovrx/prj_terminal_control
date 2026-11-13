@@ -23,8 +23,11 @@ defineEmits<{ inspect: [id: string] }>()
         <tr v-for="task in tasks" :key="task.task_id" @click="$emit('inspect', task.task_id)">
           <td class="task-title-cell">
             <button class="task-title" @click.stop="$emit('inspect', task.task_id)">
-              {{ task.instruction.split('\n')[0] }}</button
-            ><code>{{ task.terminal_id }}</code>
+              {{ task.pool_title || task.instruction.split('\n')[0] }}</button
+            ><code>{{ task.terminal_id }}</code
+            ><small v-if="task.source === 'task_pool'"
+              >任务池 · {{ task.pool_project_name || '未分组' }}</small
+            >
           </td>
           <td><StatusBadge :label="statusNames[task.status]" :tone="statusTone(task.status)" /></td>
           <td v-if="!compact">

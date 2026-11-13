@@ -17,7 +17,7 @@ class RestoreError(InputError):
 
 class HistoryChanged(InputError):
     def __init__(self):
-        super().__init__("终端内容、尺寸或窗格已变化，请重新截取最近3屏。")
+        super().__init__("终端内容、尺寸或窗格已变化，请点击「查看截图」重新开始。")
 
 
 @dataclass
@@ -47,8 +47,8 @@ def restore_bottom(viewport):
 
 
 def capture_history(viewport, pages=3, *, cursor=None):
-    if pages != 3:
-        raise ValueError("history capture uses three screens")
+    if type(pages) is not int or pages not in {1, 3}:
+        raise ValueError("history capture uses one or three screens")
     strips = []
     try:
         viewport.bottom()

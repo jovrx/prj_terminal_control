@@ -247,6 +247,7 @@ async function backend(
         },
       })
     }
+    if (path === '/api/task-pool') return route.fulfill({ json: [] })
     if (path.startsWith('/api/terminals'))
       return route.fulfill({
         json: options.empty
@@ -1016,4 +1017,95 @@ test('webhook bot can generate a private-chat pairing command after credentials 
   await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
   await page.getByRole('button', { name: '生成绑定码', exact: true }).click()
   await expect(page.getByText('绑定 0123456789AB', { exact: true })).toBeVisible()
+})
+
+test('theme defaults to system, follows live changes, and persists a manual palette', async ({
+  page,
+}) => {
+  const api = await backend(page)
+  api.tasks.push({
+    task_id: 'theme-layout-task',
+    terminal_id: 'terminal-codex',
+    agent: 'codex',
+    instruction: '已完成的主题配色验收任务',
+    status: 'COMPLETED',
+    reserved: 0,
+    created_at: '2026-11-13T18:00:00+08:00',
+    duration_seconds: 60,
+  })
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.goto('/')
+  const picker = page.getByRole('combobox', { name: '界面配色' })
+  await expect(picker).toHaveValue('system')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  await page.emulateMedia({ colorScheme: 'light' })
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+  await picker.selectOption('blue')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'blue')
+  await page.reload()
+  await expect(picker).toHaveValue('blue')
+  await page.getByLabel('访问令牌').fill('browser-test-token')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await expect(page.getByRole('combobox', { name: '界面配色' })).toHaveValue('blue')
+  for (const theme of ['blue', 'purple', 'sand', 'dark', 'light']) {
+    await page.getByRole('combobox', { name: '界面配色' }).selectOption(theme)
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    const colors = await page.evaluate(() => ({
+      text: getComputedStyle(document.body).color,
+      background: getComputedStyle(document.documentElement).backgroundColor,
+      panel: getComputedStyle(document.querySelector('.topbar')!).backgroundColor,
+    }))
+    const contrast = await page.locator('.page-actions .el-button--primary').evaluate((button) => {
+      const color = getComputedStyle(button)
+      function luminance(value: string) {
+        const values = value
+          .match(/[\d.]+/g)!
+          .slice(0, 3)
+          .map(Number)
+          .map((c) => {
+            c /= 255
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+          })
+        return values[0] * 0.2126 + values[1] * 0.7152 + values[2] * 0.0722
+      }
+      const a = luminance(color.color),
+        b = luminance(color.backgroundColor)
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+    })
+    expect(contrast).toBeGreaterThanOrEqual(4.5)
+    const success = await page.locator('.live-connection .live-dot').evaluate((node) =>
+      getComputedStyle(node)
+        .backgroundColor.match(/[\d.]+/g)!
+        .slice(0, 3)
+        .map(Number),
+    )
+    expect(success[1]).toBeGreaterThan(success[0])
+    expect(success[1]).toBeGreaterThan(success[2])
+    await page.screenshot({ path: test.info().outputPath(`theme-${theme}.png`) })
+    expect(colors.text).not.toBe(colors.background)
+    expect(colors.panel).not.toBe('rgba(0, 0, 0, 0)')
+  }
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(390)
+  await page.getByRole('combobox', { name: '界面配色' }).selectOption('system')
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+})
+
+test('theme remains usable without local storage and on narrow screens', async ({ page }) => {
+  await page.addInitScript(() => {
+    Storage.prototype.getItem = () => {
+      throw new Error('storage denied')
+    }
+    Storage.prototype.setItem = () => {
+      throw new Error('storage denied')
+    }
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/')
+  await page.getByRole('combobox', { name: '界面配色' }).selectOption('dark')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 })

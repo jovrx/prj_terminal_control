@@ -117,6 +117,28 @@ class Store:
                 identity TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL, error TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS task_pool_items (
+                pool_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                instruction TEXT NOT NULL,
+                project_id TEXT REFERENCES projects(project_id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS task_pool_items_project_created
+                ON task_pool_items(project_id, created_at, pool_id);
+            CREATE TABLE IF NOT EXISTS task_pool_history (
+                id INTEGER PRIMARY KEY,
+                pool_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                instruction TEXT NOT NULL,
+                project_id TEXT,
+                project_name TEXT NOT NULL DEFAULT '',
+                task_id TEXT REFERENCES tasks(task_id),
+                action TEXT NOT NULL,
+                at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS task_pool_history_task ON task_pool_history(task_id);
         """)
         launch_columns = {r[1] for r in self.db.execute("PRAGMA table_info(terminal_launches)")}
         for name, definition in (
@@ -169,6 +191,11 @@ class Store:
             ("screenshot_status", "TEXT NOT NULL DEFAULT 'not_captured'"),
             ("screenshot_at", "TEXT"),
             ("screenshot_error", "TEXT NOT NULL DEFAULT ''"),
+            ("pool_id", "TEXT"),
+            ("pool_title", "TEXT"),
+            ("pool_project_id", "TEXT"),
+            ("pool_project_name", "TEXT"),
+            ("source", "TEXT NOT NULL DEFAULT 'manual'"),
         ):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -391,6 +418,10 @@ class Store:
                 (project_id,),
             ):
                 raise Conflict("项目仍有打开或被任务预留的终端，请先关闭并释放")
+            self.db.execute(
+                "UPDATE task_pool_items SET project_id=NULL,updated_at=? WHERE project_id=?",
+                (now_iso(), project_id),
+            )
             self.db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
         return {"deleted": True}
 
@@ -404,6 +435,89 @@ class Store:
                 (project_id, terminal_id),
             )
         return self.get_terminal(terminal_id)
+
+    @staticmethod
+    def _validate_pool_text(title, instruction):
+        if not isinstance(title, str) or not title.strip() or len(title) > 120:
+            raise ValueError("任务池标题不能为空且不能超过120字")
+        if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1000:
+            raise ValueError("任务池正文不能为空且不能超过1000字")
+        if any(ord(char) < 32 and char not in "\r\n\t" for char in title + instruction):
+            raise ValueError("任务池内容不能包含终端控制字符")
+
+    def _pool_record(self, pool_id):
+        rows = self._rows(
+            "SELECT i.*, COALESCE(p.name, '未分组') AS project_name "
+            "FROM task_pool_items i LEFT JOIN projects p ON p.project_id=i.project_id "
+            "WHERE i.pool_id=?",
+            (pool_id,),
+        )
+        if not rows:
+            raise NotFound("任务池模板不存在")
+        return rows[0]
+
+    def list_task_pool(self, *, terminal_id=None):
+        parameters = []
+        where = ""
+        if terminal_id:
+            terminals = self._rows(
+                "SELECT project_id FROM terminals WHERE terminal_id=?", (terminal_id,)
+            )
+            if not terminals:
+                return []
+            where = "WHERE i.project_id IS NULL OR i.project_id=?"
+            parameters.append(terminals[0]["project_id"])
+        return self._rows(
+            "SELECT i.*, COALESCE(p.name, '未分组') AS project_name "
+            "FROM task_pool_items i LEFT JOIN projects p ON p.project_id=i.project_id "
+            f"{where} ORDER BY i.project_id IS NULL, i.created_at, i.rowid",
+            parameters,
+        )
+
+    def create_task_pool(self, title, instruction, project_id=None):
+        self._validate_pool_text(title, instruction)
+        with self.transaction():
+            if project_id is not None:
+                self.get_project(project_id)
+            pool_id = f"pool-{uuid.uuid4().hex[:12]}"
+            timestamp = now_iso()
+            self.db.execute(
+                "INSERT INTO task_pool_items(pool_id,title,instruction,project_id,created_at,"
+                "updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (pool_id, title, instruction, project_id, timestamp, timestamp),
+            )
+        return self._pool_record(pool_id)
+
+    def update_task_pool(self, pool_id, changes):
+        with self.transaction():
+            current = self._pool_record(pool_id)
+            values = {key: current[key] for key in ("title", "instruction", "project_id")}
+            unknown = set(changes) - set(values)
+            if unknown:
+                raise ValueError("不支持修改的任务池字段")
+            values.update(changes)
+            self._validate_pool_text(values["title"], values["instruction"])
+            if values["project_id"] is not None:
+                self.get_project(values["project_id"])
+            self.db.execute(
+                "UPDATE task_pool_items SET title=?,instruction=?,project_id=?,updated_at=? "
+                "WHERE pool_id=?",
+                (
+                    values["title"],
+                    values["instruction"],
+                    values["project_id"],
+                    now_iso(),
+                    pool_id,
+                ),
+            )
+        return self._pool_record(pool_id)
+
+    def delete_task_pool(self, pool_id):
+        with self.transaction():
+            self._pool_record(pool_id)
+            self.db.execute("DELETE FROM task_pool_items WHERE pool_id=?", (pool_id,))
+        return {"deleted": True, "pool_id": pool_id}
 
     def get_launch(self, request_id):
         rows = self._rows("SELECT * FROM terminal_launches WHERE request_id=?", (request_id,))
@@ -560,6 +674,7 @@ class Store:
         self,
         request: TaskRequest,
         *,
+        pool_id=None,
         event_id=None,
         message_id=None,
         feishu_origin=None,
@@ -578,6 +693,24 @@ class Store:
                 )
                 if rows:
                     return self.get_task(rows[0]["task_id"]), False
+            effective_pool_id = pool_id if pool_id is not None else request.pool_id
+            if request.task_id:
+                existing = self._rows("SELECT * FROM tasks WHERE task_id=?", (request.task_id,))
+                if existing:
+                    previous = existing[0]
+                    if (
+                        previous["terminal_id"],
+                        previous["agent"],
+                        previous["instruction"],
+                        previous["pool_id"] if "pool_id" in previous.keys() else None,
+                    ) != (
+                        request.terminal_id,
+                        request.agent,
+                        request.instruction,
+                        effective_pool_id,
+                    ):
+                        raise Conflict("task_id 已用于其他任务")
+                    return previous, False
             terminal = self.get_terminal(request.terminal_id)
             if request.terminal_id in self.capturing_windows:
                 raise Conflict("终端正在截取多屏截图，请稍后再发送任务。")
@@ -585,13 +718,22 @@ class Store:
                 raise Conflict("终端正在关闭，请先在电脑上确认窗口已关闭。")
             if not terminal["present"]:
                 raise Conflict("terminal is closed")
+            pool = None
+            if effective_pool_id is not None:
+                pool = self._pool_record(effective_pool_id)
+                if terminal["agent"] not in ("shell", request.agent) or not terminal["visible"]:
+                    raise Conflict("终端 Agent 或可见状态已变化，请刷新后重试")
+                if pool["project_id"] != terminal["project_id"] and pool["project_id"] is not None:
+                    raise Conflict("任务池模板不属于当前终端项目，请刷新后重试")
+            source = "task_pool" if pool else "manual"
             task_id = request.task_id or uuid.uuid4().hex
             timestamp = now_iso()
             try:
                 self.db.execute(
                     "INSERT INTO tasks(task_id,terminal_id,agent,instruction,status,"
-                    "created_at,updated_at,timeout_seconds,feishu_managed,input_kind) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "created_at,updated_at,timeout_seconds,feishu_managed,input_kind,"
+                    "pool_id,pool_title,pool_project_id,pool_project_name,source) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         task_id,
                         request.terminal_id,
@@ -603,6 +745,11 @@ class Store:
                         request.timeout_seconds,
                         int(feishu_origin is not None or event_id is not None),
                         input_kind(request.agent, request.instruction),
+                        pool["pool_id"] if pool else None,
+                        pool["title"] if pool else None,
+                        pool["project_id"] if pool else None,
+                        pool["project_name"] if pool else None,
+                        source,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -623,13 +770,43 @@ class Store:
                     ),
                 )
             self._record(task_id, Status.RECEIVED, "task accepted", timestamp)
+            if pool:
+                self.db.execute(
+                    "INSERT INTO task_pool_history(pool_id,title,instruction,project_id,"
+                    "project_name,"
+                    "task_id,action,at) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        pool["pool_id"],
+                        pool["title"],
+                        pool["instruction"],
+                        pool["project_id"],
+                        pool["project_name"],
+                        task_id,
+                        "consumed",
+                        timestamp,
+                    ),
+                )
+                if (
+                    self.db.execute(
+                        "DELETE FROM task_pool_items WHERE pool_id=?", (pool["pool_id"],)
+                    ).rowcount
+                    != 1
+                ):
+                    raise Conflict("任务池模板已被领取，请刷新后重试")
             return self.get_task(task_id), True
 
     def get_task(self, task_id):
         rows = self._rows("SELECT * FROM tasks WHERE task_id=?", (task_id,))
         if not rows:
             raise NotFound("task not found")
-        return rows[0]
+        task = rows[0]
+        if task["pool_id"]:
+            snapshots = self._rows(
+                "SELECT * FROM task_pool_history WHERE task_id=? AND action='consumed' ORDER BY id",
+                (task_id,),
+            )
+            task["pool_snapshot"] = snapshots[0] if snapshots else None
+        return task
 
     def feishu_task(self, event_id, message_id, *, event_namespace=None):
         if event_namespace:

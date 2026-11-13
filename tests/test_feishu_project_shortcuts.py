@@ -219,14 +219,21 @@ def test_project_context_in_both_screenshot_cards_and_clear_confirmation(cards_c
     )
     click(cards, settings, content, "查看截图", event_id="project-single")
     cards.deliver_screenshot(
-        settings, outgoing[-1][2], notifier, SimpleNamespace(screenshot=lambda _: b"image")
+        settings,
+        outgoing[-1][2],
+        notifier,
+        SimpleNamespace(
+            history_screenshot=lambda *a, **kw: CaptureResult(
+                b"image", 1, {"signature": "fixture", "offset_rows": 0}
+            )
+        ),
     )
-    click(cards, settings, content, "多屏截图（最近3屏）", event_id="project-history")
+    click(cards, settings, sent[-1], "再往上查3页截图", event_id="project-history")
     cards.deliver_history_screenshot(
         settings,
         outgoing[-1][2],
         notifier,
-        SimpleNamespace(history_screenshot=lambda *a: CaptureResult(b"image", 3)),
+        SimpleNamespace(history_screenshot=lambda *a, **kw: CaptureResult(b"image", 3)),
     )
     assert len(sent) == 2
     assert all("服务项目" in json.dumps(card, ensure_ascii=False) for card in sent)

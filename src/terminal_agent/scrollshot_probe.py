@@ -193,7 +193,8 @@ def main():
                 else None
             )
             try:
-                result = capture_history(viewport, cursor=cursor)
+                pages = int(sys.argv[sys.argv.index("--pages") + 1]) if "--pages" in sys.argv else 3
+                result = capture_history(viewport, pages=pages, cursor=cursor)
             except HistoryChanged:
                 sys.stdout.buffer.write(b'{"error":"history_changed","restored":true}\n')
                 return

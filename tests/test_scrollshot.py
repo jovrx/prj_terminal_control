@@ -460,3 +460,57 @@ def test_oversized_image_is_rejected_after_restoring_bottom(monkeypatch, limit):
     with pytest.raises(InputError):
         scrollshot.capture_history(viewport)
     assert viewport.at_bottom()
+
+
+def test_single_screen_cursor_starts_above_viewed_screen_and_continues():
+    from terminal_agent.scrollshot import capture_history
+
+    viewport = Viewport(total=66)
+    single = capture_history(viewport, pages=1)
+    first = capture_history(viewport, cursor=single.cursor)
+    second = capture_history(viewport, cursor=first.cursor)
+
+    def rows(result):
+        image = Image.open(io.BytesIO(result.png))
+        return [image.getpixel((0, y))[0] for y in range(0, image.height, 2)]
+
+    assert rows(single) == list(range(56, 66))
+    assert rows(first) == list(range(35, 56))
+    assert rows(second) == list(range(14, 35))
+    assert single.pages == 1 and first.pages == second.pages == 3
+    assert viewport.at_bottom()
+
+
+def test_single_screen_at_top_has_no_continuation():
+    from terminal_agent.scrollshot import capture_history
+
+    result = capture_history(Viewport(total=10), pages=1)
+    assert result.pages == 1 and result.reached_top and result.cursor is None
+
+
+def test_native_single_screen_roundtrips_page_limit_and_cursor(monkeypatch):
+    from terminal_agent.scrollshot import capture_history
+
+    result = capture_history(Viewport(total=66), pages=1)
+    backend = WindowsBackend()
+    backend.validate = lambda _: True
+
+    def run(args, **kwargs):
+        assert args[args.index("--pages") + 1] == "1"
+        return SimpleNamespace(
+            stdout=b'{"element_id":[1,2]}\n'
+            + json.dumps(
+                {
+                    "pages": result.pages,
+                    "restored": True,
+                    "cursor": result.cursor,
+                    "reached_top": result.reached_top,
+                }
+            ).encode()
+            + b"\n"
+            + result.png
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    actual = backend.history_screenshot(RawWindow(1, 2, "WindowsTerminal.exe", 1, ""), pages=1)
+    assert actual == result

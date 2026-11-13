@@ -95,6 +95,85 @@ def test_invalid_task_and_missing_task(client):
     assert session.post("/feishu/events", content=b"{}").status_code == 503
 
 
+def test_task_pool_endpoints_require_auth_and_support_crud_and_consumption(client):
+    session, store, _ = client
+    session.post("/api/terminals/refresh", headers=AUTH)
+    assert session.get("/api/task-pool").status_code == 401
+    assert session.post("/api/task-pool", json={}).status_code == 401
+    response = session.post(
+        "/api/task-pool",
+        headers=AUTH,
+        json={"title": "模板", "instruction": "原始正文"},
+    )
+    assert response.status_code == 201
+    pool = response.json()
+    assert pool["project_name"] == "未分组"
+    assert (
+        session.patch(
+            f"/api/task-pool/{pool['pool_id']}",
+            headers=AUTH,
+            json={"title": "新模板"},
+        ).json()["title"]
+        == "新模板"
+    )
+    terminal_id = store.list_terminals()[0]["terminal_id"]
+    task = session.post(
+        "/api/tasks",
+        headers=AUTH,
+        json={
+            "task_id": "api-pool-retry",
+            "agent": "codex",
+            "terminal_id": terminal_id,
+            "instruction": "用户修改后的正文",
+            "pool_id": pool["pool_id"],
+        },
+    )
+    assert task.status_code == 201
+    assert task.json()["source"] == "task_pool"
+    assert task.json()["pool_title"] == "新模板"
+    assert session.get("/api/task-pool", headers=AUTH).json() == []
+    retry = session.post(
+        "/api/tasks",
+        headers=AUTH,
+        json={
+            "task_id": "api-pool-retry",
+            "agent": "codex",
+            "terminal_id": terminal_id,
+            "instruction": "用户修改后的正文",
+            "pool_id": pool["pool_id"],
+        },
+    )
+    assert retry.status_code == 201
+    assert retry.json()["task_id"] == task.json()["task_id"]
+
+
+def test_task_pool_endpoint_validation_and_missing_records(client):
+    session, _, _ = client
+    assert (
+        session.post(
+            "/api/task-pool", headers=AUTH, json={"title": "x" * 121, "instruction": "body"}
+        ).status_code
+        == 422
+    )
+    assert (
+        session.post(
+            "/api/task-pool", headers=AUTH, json={"title": "title", "instruction": "x" * 1001}
+        ).status_code
+        == 422
+    )
+    assert (
+        session.post(
+            "/api/task-pool", headers=AUTH, json={"title": "title", "instruction": ""}
+        ).status_code
+        == 422
+    )
+    assert (
+        session.patch("/api/task-pool/missing", headers=AUTH, json={"title": "updated"}).status_code
+        == 404
+    )
+    assert session.delete("/api/task-pool/missing", headers=AUTH).status_code == 404
+
+
 def test_startup_recovery_keeps_reservation_and_never_sends(client):
     session, store, manager = client
     terminal_id = store.list_terminals()[0]["terminal_id"]
