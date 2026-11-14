@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ChevronDown,
   ChevronRight,
@@ -12,7 +12,14 @@ import {
 } from 'lucide-vue-next'
 import { ElButton, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
 import { canSend, message, terminalState } from '../domain'
-import type { Project, RequestApi, Task, Terminal, TerminalLaunch } from '../types'
+import type {
+  Project,
+  ProjectAgentStatus,
+  RequestApi,
+  Task,
+  Terminal,
+  TerminalLaunch,
+} from '../types'
 import ProjectDialog from './ProjectDialog.vue'
 import TerminalCard from './TerminalCard.vue'
 
@@ -55,6 +62,42 @@ const project = computed(
 const terminal = computed(
   () => props.terminals.find((t) => t.terminal_id === selectedTerminal.value) || null,
 )
+const agentStatus = ref<ProjectAgentStatus | null>(null)
+const hookBusy = ref(false)
+let statusVersion = 0
+async function loadAgentStatus() {
+  const id = project.value?.project_id
+  const version = ++statusVersion
+  if (!id) {
+    agentStatus.value = null
+    return
+  }
+  if (agentStatus.value?.project_id !== id) agentStatus.value = null
+  try {
+    const result = await props.request<ProjectAgentStatus>(`/api/projects/${id}/status`)
+    if (version === statusVersion) agentStatus.value = result
+  } catch {
+    if (version === statusVersion) agentStatus.value = null
+  }
+}
+watch([selectedProject, () => props.terminals], () => void loadAgentStatus(), { immediate: true })
+onBeforeUnmount(() => {
+  statusVersion++
+})
+async function enableHooks() {
+  const id = project.value?.project_id
+  if (!id || !props.online || hookBusy.value) return
+  hookBusy.value = true
+  try {
+    await props.request(`/api/projects/${id}/hooks`, { method: 'POST' })
+    await loadAgentStatus()
+    ElMessage.success('项目局部 Hook 已配置')
+  } catch (err) {
+    ElMessage.error(message(err))
+  } finally {
+    hookBusy.value = false
+  }
+}
 function matchesState(t: Terminal) {
   return (
     props.filter === 'all' ||
@@ -306,8 +349,19 @@ async function remove() {
           <h2>{{ project?.name || '未分组终端' }}</h2>
           <p v-if="project">{{ project.directory }}</p>
           <p v-else>将已有窗口归入项目，便于统一管理。</p>
+          <p v-if="agentStatus" aria-label="项目 Agent 状态">
+            空闲 {{ agentStatus.counts.ready }} · 执行中 {{ agentStatus.counts.running }} · 等待确认
+            {{ agentStatus.counts.waiting_approval }} · 已完成 {{ agentStatus.counts.completed }} ·
+            失败/超时 {{ agentStatus.counts.failed }} · 未知 {{ agentStatus.counts.unknown }} · 离线
+            {{ agentStatus.counts.offline }}
+          </p>
+          <p v-if="agentStatus?.hook.enabled">项目 Hook 已启用；新启动的 Agent 会话生效</p>
+          <p v-else-if="project">尚未启用项目 Hook，使用终端状态检测</p>
         </div>
         <div v-if="project" class="project-actions">
+          <ElButton :disabled="!online || busy" :loading="hookBusy" @click="enableHooks">{{
+            agentStatus?.hook.enabled ? '更新项目 Hook' : '启用项目 Hook'
+          }}</ElButton>
           <ElButton :disabled="!online || busy" aria-label="配置项目" @click="configure(project)"
             ><Settings2 :size="15" />配置项目</ElButton
           ><ElButton type="primary" :disabled="!online || starting" @click="launch"

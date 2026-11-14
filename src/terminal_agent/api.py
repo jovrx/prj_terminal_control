@@ -10,7 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .config import Settings
 from .console import SettingsPatch, apply_overrides, public_settings, update_settings
@@ -18,6 +18,7 @@ from .feishu import EventError
 from .feishu_runtime import FeishuFleet
 from .feishu_settings import FeishuBotPatch, FeishuPatch, FeishuSharedPatch, restore_feishu
 from .feishu_ws import FeishuWebsocket
+from .hook_store import HookEvent
 from .models import Status, TaskRequest
 from .projects import (
     ProjectPatch,
@@ -221,6 +222,40 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.get("/api/projects", dependencies=protected)
     def projects():
         return store.list_projects()
+
+    @app.post("/api/projects/{project_id}/hooks", dependencies=protected)
+    def install_project_hooks(project_id: str):
+        from .project_hooks import install_hooks
+
+        with manager.lock:
+            return install_hooks(store.get_project(project_id), settings)
+
+    @app.get("/api/projects/{project_id}/status", dependencies=protected)
+    def project_status(project_id: str):
+        return manager.hooks.project_status(project_id)
+
+    def hook_authorize(
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    ):
+        if not credentials or not manager.hooks.authenticated(credentials.credentials):
+            raise HTTPException(401, "Project Hook session required")
+        return credentials.credentials
+
+    @app.post("/api/agent-hooks/events")
+    async def agent_hook_event(request: Request, token: Annotated[str, Depends(hook_authorize)]):
+        # Never acquire manager.lock: a synchronous CLI Hook may run during dispatch/UIA capture.
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 16384:
+                raise HTTPException(413, "Project Hook payload too large")
+        try:
+            event = HookEvent.model_validate_json(body)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from exc
+        from starlette.concurrency import run_in_threadpool
+
+        return await run_in_threadpool(manager.hooks.receive, token, event)
 
     def project_directory(value):
         try:

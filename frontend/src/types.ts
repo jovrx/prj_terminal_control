@@ -39,6 +39,15 @@ export interface Project {
   created_at: string
   updated_at: string
 }
+export interface ProjectAgentStatus {
+  project_id: string
+  hook: { enabled: boolean; config_path?: string; fallback: 'keyword' }
+  counts: Record<
+    'ready' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'unknown' | 'offline',
+    number
+  >
+  terminals: Terminal[]
+}
 export interface TerminalLaunch {
   request_id: string
   project_id: string
@@ -65,6 +74,7 @@ export interface Task {
   timeout_seconds: number | null
   summary: string
   result_summary: string
+  completion_source?: 'hook' | 'keyword' | 'manual' | ''
   screenshot_status: 'not_captured' | 'captured' | 'failed'
   screenshot_at: string | null
   screenshot_error: string

@@ -249,6 +249,15 @@ async function release() {
               task.pool_snapshot.instruction
             }}</pre>
           </template>
+          <p v-if="task.completion_source" class="detail-reason">
+            完成依据：{{
+              task.completion_source === 'hook'
+                ? '项目 Agent Hook'
+                : task.completion_source === 'manual'
+                  ? '人工确认'
+                  : '终端关键字与状态检测'
+            }}
+          </p>
           <h4 class="detail-label">完成时的终端截图</h4>
           <div v-if="task.screenshot_status === 'captured'" class="result-screenshot">
             <ElSkeleton v-if="imageLoading && !screenshotUrl" :rows="4" animated />

@@ -8,6 +8,7 @@ from datetime import datetime
 
 from .config import Settings
 from .detector import DRAFT_REASON, Detector
+from .hook_store import HookStore
 from .models import Agent, Observation, RawWindow, ScreenState, Status
 from .projects import normalize_directory
 from .storage import Conflict, Store
@@ -59,6 +60,7 @@ class Manager:
         self.last_error = ""
         self.last_tick_at = None
         self.passive_cursor = 0
+        self.hooks = HookStore(store)
 
     def refresh(self):
         with self.lock:
@@ -128,8 +130,14 @@ class Manager:
             if new:
                 try:
                     if launch["agent"]:
+                        command = self.hooks.command(
+                            launch["startup_command"],
+                            launch["project_id"],
+                            launch["agent"],
+                            launch_id=request_id,
+                        )
                         self.backend.launch_terminal(
-                            launch["directory"], launch["marker"], command=launch["startup_command"]
+                            launch["directory"], launch["marker"], command=command
                         )
                     else:
                         self.backend.launch_terminal(launch["directory"], launch["marker"])
@@ -410,6 +418,11 @@ class Manager:
         if not terminal["present"]:
             change(Status.FAILED, "target terminal closed")
             return
+        if runtime.sent is not None:
+            turn = self.hooks.turn(task_id)
+            if turn and turn["fresh"]:
+                if self._advance_hook(task, runtime, observations.get(task["terminal_id"]), turn):
+                    return
         observation = observations.get(task["terminal_id"])
         if observation is None:
             change(Status.NEEDS_MANUAL_CHECK, "cannot read target terminal")
@@ -451,7 +464,14 @@ class Manager:
                 change(Status.STARTING_AGENT, "starting requested CLI in verified shell")
                 runtime.phase_started = now
                 self._send(
-                    terminal, getattr(self.settings, f"{task['agent']}_command"), observation
+                    terminal,
+                    self.hooks.command(
+                        getattr(self.settings, f"{task['agent']}_command"),
+                        terminal["project_id"],
+                        task["agent"],
+                        terminal_id=task["terminal_id"],
+                    ),
+                    observation,
                 )
                 self.store.audit(task_id, task["terminal_id"], "agent_start_command", task["agent"])
                 runtime.reset()
@@ -582,6 +602,86 @@ class Manager:
             runtime.unknown_since = now
         if now - runtime.unknown_since >= self.settings.unknown_seconds:
             change(Status.NEEDS_MANUAL_CHECK, "execution/completion cannot be reliably confirmed")
+
+    def _advance_hook(self, task, runtime, observation, turn):
+        """Return True when a fresh, correlated Hook owns execution monitoring."""
+        event, task_id = turn["event"], task["task_id"]
+        if event in {"failed", "interrupted"}:
+            self.store.transition(
+                task_id,
+                Status.FAILED if event == "failed" else Status.NEEDS_MANUAL_CHECK,
+                f"project Agent Hook: {event}",
+            )
+            return True
+        runtime.unknown_since = None
+        if observation and (
+            observation.state == ScreenState.ERROR
+            or self.detector.has_new_error(runtime.baseline, observation.text)
+        ):
+            self.store.transition(task_id, Status.FAILED, "new Agent error observed despite Hook")
+            return True
+        if event == "waiting_approval":
+            runtime.reset_completion()
+            self.store.transition(
+                task_id, Status.WAITING_APPROVAL, "project Agent Hook: waiting approval"
+            )
+            return True
+        if observation and observation.state == ScreenState.APPROVAL:
+            runtime.reset_completion()
+            self.store.transition(task_id, Status.WAITING_APPROVAL, "live Agent approval observed")
+            return True
+        if (
+            observation
+            and observation.agent == Agent.SHELL
+            and observation.confidence >= self.settings.minimum_confidence
+        ):
+            self.store.transition(task_id, Status.FAILED, "agent exited to shell; inspect terminal")
+            return True
+        runtime.saw_running = True
+        self.store.transition(task_id, Status.RUNNING, "project Agent Hook: execution started")
+        if event != "completed":
+            runtime.reset_completion()
+            return True
+        if (
+            not observation
+            or observation.agent != task["agent"]
+            or observation.state != ScreenState.READY
+            or observation.confidence < self.settings.minimum_confidence
+        ):
+            runtime.reset_completion()
+            return True
+        now = self.clock()
+        if runtime.completion_text != observation.text:
+            runtime.completion_text = observation.text
+            runtime.completion_count = 1
+            runtime.completion_since = now
+        else:
+            runtime.completion_count += 1
+        if (
+            runtime.completion_count < self.settings.completion_stable_samples
+            or runtime.completion_since is None
+            or now - runtime.completion_since < self.settings.completion_quiet_seconds
+        ):
+            return True
+        screenshot, screenshot_error = None, ""
+        try:
+            screenshot = self.backend.screenshot(
+                raw_window(self.store.get_terminal(task["terminal_id"]))
+            )
+        except Exception as exc:
+            screenshot_error = f"window screenshot unavailable ({type(exc).__name__})"
+        self.store.transition(
+            task_id,
+            Status.COMPLETED,
+            "project Agent Stop Hook and stable ready window confirmed",
+            completion_source="hook",
+            result_summary=self.detector.result_excerpt(
+                runtime.baseline, observation.text, task["instruction"]
+            ),
+            screenshot=screenshot,
+            screenshot_error=screenshot_error,
+        )
+        return True
 
     def _send(self, terminal, text, expected):
         def guard(screen):

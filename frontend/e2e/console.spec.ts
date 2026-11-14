@@ -125,6 +125,30 @@ async function backend(
     }
     if (path.startsWith('/api/projects/')) {
       const project = projects.find((p) => p.project_id === path.split('/')[3])!
+      if (path.endsWith('/hooks')) {
+        project.hookEnabled = true
+        changes.push({ project_hook: project.project_id })
+        return route.fulfill({ json: { enabled: true } })
+      }
+      if (path.endsWith('/status')) {
+        const scoped = currentTerminal.project_id === project.project_id ? [currentTerminal] : []
+        return route.fulfill({
+          json: {
+            project_id: project.project_id,
+            hook: { enabled: !!project.hookEnabled, fallback: 'keyword' },
+            terminals: scoped,
+            counts: {
+              ready: scoped.length,
+              running: 0,
+              waiting_approval: 0,
+              completed: 0,
+              failed: 0,
+              unknown: 0,
+              offline: 0,
+            },
+          },
+        })
+      }
       if (path.endsWith('/terminals')) {
         const body = route.request().postDataJSON()
         const existing = launches.find((l) => l.request_id === body.request_id)
@@ -363,6 +387,21 @@ test('verified terminal draft allows replacement through the task dialog', async
   await dialog.getByRole('button', { name: '提交任务' }).click()
   await expect.poll(() => api.tasks.length).toBe(1)
   expect(api.tasks[0]?.instruction).toBe('replace old draft')
+})
+
+test('project hooks are enabled only for the selected project', async ({ page }) => {
+  const state = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '终端管理', exact: true }).click()
+  await page.getByRole('button', { name: '新建项目', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建项目', exact: true })
+  await dialog.getByLabel('项目名称').fill('Hook 项目')
+  await dialog.getByLabel('项目目录').fill('D:\\work\\hook-project')
+  await dialog.getByRole('button', { name: '保存项目', exact: true }).click()
+  await expect(page.getByLabel('项目 Agent 状态')).toContainText('空闲 0')
+  await page.getByRole('button', { name: '启用项目 Hook', exact: true }).click()
+  await expect(page.getByText('项目 Hook 已启用；新启动的 Agent 会话生效')).toBeVisible()
+  expect(state.changes.filter((c) => c.project_hook)).toEqual([{ project_hook: 'project-1' }])
 })
 
 test('project tree configures projects and launches an independent terminal then sends a task', async ({

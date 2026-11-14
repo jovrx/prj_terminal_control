@@ -196,6 +196,7 @@ class Store:
             ("pool_project_id", "TEXT"),
             ("pool_project_name", "TEXT"),
             ("source", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("completion_source", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -997,6 +998,7 @@ class Store:
         result_summary=None,
         screenshot=None,
         screenshot_error="",
+        completion_source="keyword",
     ):
         with self.transaction():
             task = self.get_task(task_id)
@@ -1046,6 +1048,13 @@ class Store:
                 self.db.execute(
                     "UPDATE tasks SET result_summary=? WHERE task_id=?",
                     (result_summary[:2000], task_id),
+                )
+            if status == Status.COMPLETED:
+                if completion_source not in {"hook", "keyword", "manual"}:
+                    raise ValueError("invalid completion source")
+                self.db.execute(
+                    "UPDATE tasks SET completion_source=? WHERE task_id=?",
+                    (completion_source, task_id),
                 )
             if screenshot is not None or screenshot_error:
                 if status != Status.COMPLETED:
