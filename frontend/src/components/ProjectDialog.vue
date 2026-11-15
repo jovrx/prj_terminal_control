@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { ElButton, ElDialog, ElForm, ElFormItem, ElInput } from 'element-plus'
+import { ElButton, ElDialog, ElForm, ElFormItem, ElInput, ElInputNumber } from 'element-plus'
 import { message } from '../domain'
 import type { Project, RequestApi } from '../types'
 
@@ -11,7 +11,7 @@ const props = defineProps<{
   request: RequestApi
 }>()
 const emit = defineEmits<{ close: []; saved: [project: Project] }>()
-const form = reactive({ name: '', directory: '' })
+const form = reactive({ name: '', directory: '', sort_order: 0 })
 const busy = ref(false),
   error = ref('')
 watch(
@@ -20,6 +20,7 @@ watch(
     if (!open) return
     form.name = props.project?.name || ''
     form.directory = props.project?.directory || ''
+    form.sort_order = props.project?.sort_order ?? 0
     error.value = ''
   },
 )
@@ -32,7 +33,11 @@ async function save() {
       props.project ? `/api/projects/${props.project.project_id}` : '/api/projects',
       {
         method: props.project ? 'PATCH' : 'POST',
-        body: JSON.stringify({ name: form.name.trim(), directory: form.directory }),
+        body: JSON.stringify({
+          name: form.name.trim(),
+          directory: form.directory,
+          sort_order: form.sort_order,
+        }),
       },
     )
     emit('saved', project)
@@ -70,6 +75,16 @@ async function save() {
       /></ElFormItem>
       <p class="project-form-hint">填写本机已存在的绝对目录。新建终端将在此目录启动。</p>
       <p v-if="project" class="project-form-hint">修改目录只影响以后新建的终端。</p>
+      <ElFormItem label="项目排序值">
+        <ElInputNumber
+          v-model="form.sort_order"
+          aria-label="项目排序值"
+          :min="-2147483648"
+          :max="2147483647"
+          :precision="0"
+        />
+        <span class="field-help">数值越小越靠前；相同值按创建顺序。Web 与飞书同步生效。</span>
+      </ElFormItem>
       <p v-if="error" class="project-error" role="alert">{{ error }}</p>
     </ElForm>
     <template #footer

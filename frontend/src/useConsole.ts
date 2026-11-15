@@ -47,6 +47,7 @@ export function useConsole() {
     token.value = ''
     sessionStorage.removeItem(TOKEN_KEY)
     sessionStorage.removeItem('terminal-agent-launch-requests')
+    sessionStorage.removeItem('terminal-agent-launch-requests-agents')
     authenticated.value = false
     online.value = false
     terminals.value = []

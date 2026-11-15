@@ -274,6 +274,7 @@ class FeishuCards:
         controls = [
             button("新建终端", token, "new_terminal"),
             button("新建项目", token, "new_project"),
+            button("项目排序", token, "project_sorting"),
             button("刷新终端", token, "rescan", page=page),
             button("最近任务", token, "tasks"),
         ]
@@ -601,7 +602,8 @@ class FeishuCards:
                 raise ValueError("invalid action")
             form_action = re.fullmatch(
                 r"(submit|category|more|shortcut|pool_task|status|screenshot|create_terminal|assign_project|"
-                r"project_open|project_up|project_jump|project_page|project_drive|project_create)"
+                r"project_open|project_up|project_jump|project_page|project_drive|project_create|"
+                r"project_sort_save)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name", ""),
             )

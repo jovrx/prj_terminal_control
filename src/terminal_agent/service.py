@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 
+from .agent_discovery import launch_command
 from .config import Settings
 from .detector import DRAFT_REASON, Detector
 from .hook_store import HookStore
@@ -126,7 +127,7 @@ class Manager:
                     display_name,
                     directory=directory,
                     agent=agent,
-                    startup_command=getattr(self.settings, f"{agent}_command") if agent else "",
+                    startup_command=launch_command(self.settings, agent) if agent else "",
                 )
             if new:
                 try:
@@ -474,7 +475,7 @@ class Manager:
                 self._send(
                     terminal,
                     self.hooks.command(
-                        getattr(self.settings, f"{task['agent']}_command"),
+                        launch_command(self.settings, task["agent"]),
                         terminal["project_id"],
                         task["agent"],
                         terminal_id=task["terminal_id"],

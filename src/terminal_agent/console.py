@@ -3,6 +3,7 @@
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from .agent_discovery import discover_agents
 from .config import Settings
 from .detector import Detector
 from .feishu_settings import public_feishu
@@ -44,6 +45,7 @@ def apply_overrides(settings, overrides):
 def public_settings(settings):
     feishu = settings.feishu
     return {
+        "agents": discover_agents(settings),
         "editable": {key: getattr(settings, key) for key in sorted(EDITABLE_KEYS)},
         "service": {
             key: getattr(settings, key)

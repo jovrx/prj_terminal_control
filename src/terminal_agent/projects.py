@@ -33,6 +33,7 @@ class ProjectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(default="", max_length=100)
     directory: str = Field(min_length=1, max_length=4096)
+    sort_order: int = Field(default=0, strict=True, ge=-2147483648, le=2147483647)
 
     @field_validator("name")
     @classmethod

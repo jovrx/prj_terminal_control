@@ -49,6 +49,28 @@ def use(context, content, label, **fields):
     return delivered(context)[-1]
 
 
+def test_project_sorting_card_updates_web_order_and_rejects_stale_forms(cards_context, tmp_path):
+    store, target, settings, cards, outgoing = cards_context
+    first = store.create_project("first", str(tmp_path), str(tmp_path))
+    second = store.create_project("second", str(tmp_path / "second"), str(tmp_path / "second"))
+    store.assign_project(target, first["project_id"])
+    content = panel(cards, settings, outgoing)
+    listing = click(cards, settings, content, "项目排序")["card"]["data"]
+    edit = click(cards, settings, listing, "设置排序")["card"]["data"]
+    result = click(cards, settings, edit, "保存排序", fields={"sort_order": "10"})
+    assert result["toast"]["type"] == "success"
+    assert [p["project_id"] for p in store.list_projects()] == [
+        second["project_id"],
+        first["project_id"],
+    ]
+    assert (
+        click(cards, settings, edit, "保存排序", fields={"sort_order": "-10"})["toast"]["type"]
+        == "error"
+    )
+    assert store.get_project(first["project_id"])["sort_order"] == 10
+    assert click(cards, settings, content, "项目排序", user="ou_other")["toast"]["type"] == "error"
+
+
 def test_create_project_browses_host_directory_and_remembers_after_restart(
     cards_context, tmp_path, monkeypatch
 ):

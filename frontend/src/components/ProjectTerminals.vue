@@ -14,6 +14,7 @@ import { ElButton, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-p
 import { canSend, message, terminalState } from '../domain'
 import type {
   Project,
+  InstalledAgent,
   ProjectAgentStatus,
   RequestApi,
   Task,
@@ -25,6 +26,7 @@ import TerminalCard from './TerminalCard.vue'
 
 const props = defineProps<{
   projects: Project[]
+  agents: InstalledAgent[]
   launches: TerminalLaunch[]
   terminals: Terminal[]
   tasks: Task[]
@@ -53,8 +55,20 @@ function storedRequests(): Record<string, string> {
   }
 }
 const requests = ref(storedRequests())
+const requestAgentsKey = `${storageKey}-agents`
+function storedAgents(): Record<string, string> {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(requestAgentsKey) || '{}')
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value
+  } catch {
+    /* A previous session may not have stored agent selections. */
+  }
+  return {}
+}
+const requestAgents = ref(storedAgents())
 function persistRequests() {
   sessionStorage.setItem(storageKey, JSON.stringify(requests.value))
+  sessionStorage.setItem(requestAgentsKey, JSON.stringify(requestAgents.value))
 }
 const project = computed(
   () => props.projects.find((p) => p.project_id === selectedProject.value) || null,
@@ -64,6 +78,17 @@ const terminal = computed(
 )
 const agentStatus = ref<ProjectAgentStatus | null>(null)
 const hookBusy = ref(false)
+const launchAgent = ref('shell')
+watch(
+  [selectedProject, () => props.launches],
+  () => {
+    const id = selectedProject.value
+    if (!requests.value[id]) return
+    const existing = props.launches.find((item) => item.request_id === requests.value[id])
+    launchAgent.value = existing ? existing.agent || 'shell' : requestAgents.value[id] || 'shell'
+  },
+  { immediate: true },
+)
 let statusVersion = 0
 async function loadAgentStatus() {
   const id = project.value?.project_id
@@ -171,10 +196,12 @@ watch(
         selectedTerminal.value = launch.terminal_id
         collapsed.value.delete(launch.project_id)
         delete requests.value[launch.project_id]
+        delete requestAgents.value[launch.project_id]
         persistRequests()
         error.value = ''
       } else if (launch.status === 'failed') {
         delete requests.value[launch.project_id]
+        delete requestAgents.value[launch.project_id]
         persistRequests()
       }
     }
@@ -210,17 +237,24 @@ async function launch() {
   if (!project.value || !props.online || starting.value) return
   const id = project.value.project_id
   const requestId = requests.value[id] || crypto.randomUUID()
+  const original = props.launches.find((item) => item.request_id === requestId)
+  const agent = original ? original.agent || 'shell' : requestAgents.value[id] || launchAgent.value
   requests.value[id] = requestId
+  requestAgents.value[id] = agent
   persistRequests()
   busy.value = true
   error.value = ''
   try {
     const result = await props.request<TerminalLaunch>(`/api/projects/${id}/terminals`, {
       method: 'POST',
-      body: JSON.stringify({ request_id: requestId }),
+      body: JSON.stringify({
+        request_id: requestId,
+        agent: agent === 'shell' ? null : agent,
+      }),
     })
     if (result.status === 'failed') {
       delete requests.value[id]
+      delete requestAgents.value[id]
       persistRequests()
     }
     emit('refresh')
@@ -348,6 +382,7 @@ async function remove() {
         <div class="project-detail-title">
           <h2>{{ project?.name || '未分组终端' }}</h2>
           <p v-if="project">{{ project.directory }}</p>
+          <p v-if="project">排序值：{{ project.sort_order ?? 0 }}（越小越靠前）</p>
           <p v-else>将已有窗口归入项目，便于统一管理。</p>
           <p v-if="agentStatus" aria-label="项目 Agent 状态">
             空闲 {{ agentStatus.counts.ready }} · 执行中 {{ agentStatus.counts.running }} · 等待确认
@@ -364,7 +399,23 @@ async function remove() {
           }}</ElButton>
           <ElButton :disabled="!online || busy" aria-label="配置项目" @click="configure(project)"
             ><Settings2 :size="15" />配置项目</ElButton
-          ><ElButton type="primary" :disabled="!online || starting" @click="launch"
+          >
+          <ElSelect
+            v-model="launchAgent"
+            aria-label="新终端 Agent"
+            :disabled="!online || starting || !!requests[project.project_id]"
+            class="launch-agent-select"
+          >
+            <ElOption label="仅打开终端" value="shell" />
+            <ElOption
+              v-for="item in agents"
+              :key="item.agent"
+              :value="item.agent"
+              :label="item.installed ? item.name : `${item.name}（未检测到）`"
+              :disabled="!item.installed"
+            />
+          </ElSelect>
+          <ElButton type="primary" :disabled="!online || starting" @click="launch"
             ><Plus :size="15" />{{
               requests[project.project_id] && !starting ? '重试创建请求' : '新建终端'
             }}</ElButton

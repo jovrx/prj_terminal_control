@@ -32,6 +32,33 @@ def test_project_crud_canonical_directory_and_restart(client, tmp_path):
         reopened.close()
 
 
+def test_project_sort_order_is_persisted_and_stable(client, tmp_path):
+    session, store, _ = client
+    first = create(session, tmp_path).json()
+    folder = tmp_path / "second"
+    folder.mkdir()
+    result = session.post(
+        "/api/projects",
+        headers=AUTH,
+        json={"name": "second", "directory": str(folder), "sort_order": -10},
+    )
+    assert result.status_code == 201
+    second = result.json()
+    assert [p["project_id"] for p in store.list_projects()] == [
+        second["project_id"],
+        first["project_id"],
+    ]
+    route = f"/api/projects/{first['project_id']}"
+    assert session.patch(route, headers=AUTH, json={"sort_order": -20}).status_code == 200
+    reopened = Store(store.db.execute("PRAGMA database_list").fetchone()[2])
+    try:
+        assert [p["sort_order"] for p in reopened.list_projects()] == [-20, -10]
+    finally:
+        reopened.close()
+    for invalid in [None, True, 1.5, "1", 2147483648]:
+        assert session.patch(route, headers=AUTH, json={"sort_order": invalid}).status_code == 422
+
+
 def test_project_edit_assign_and_delete_guard(client, tmp_path):
     session, store, _ = client
     response = create(session, tmp_path)

@@ -36,8 +36,29 @@ export interface Project {
   project_id: string
   name: string
   directory: string
+  sort_order: number
   created_at: string
   updated_at: string
+}
+export interface InstalledAgent {
+  agent: 'codex' | 'claude'
+  name: string
+  installed: boolean
+  executable: string | null
+  command: string
+}
+export interface HookHistoryEvent {
+  id: number
+  event_id: string
+  project_id: string
+  terminal_id: string
+  terminal_name: string
+  task_id: string
+  agent: 'codex' | 'claude'
+  session_id: string
+  event: 'started' | 'resumed' | 'waiting_approval' | 'completed' | 'failed' | 'interrupted'
+  occurred_at: number
+  received_at: number
 }
 export interface ProjectAgentStatus {
   project_id: string
@@ -51,6 +72,7 @@ export interface ProjectAgentStatus {
 export interface TerminalLaunch {
   request_id: string
   project_id: string
+  agent?: 'codex' | 'claude' | null
   display_name: string
   status: 'pending' | 'opened' | 'unassociated' | 'failed'
   terminal_id: string | null
@@ -144,6 +166,7 @@ export type ShortcutCatalogs = Record<
 >
 
 export interface Preferences {
+  agents?: InstalledAgent[]
   feishu_bots?: FeishuBot[]
   editable: EditableSettings
   service: {

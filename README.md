@@ -67,7 +67,9 @@ $env:TERMINAL_AGENT_API_TOKEN = .venv\Scripts\python -c "import secrets; print(s
 
 在「终端管理」点击「新建项目」，填写名称和本机已存在的绝对目录。项目按目录唯一区分，配置保存后在树的顶层显示；各终端显示在所属项目下面。支持搜索项目名称、目录、终端名称和 Agent。
 
-选择项目后点击「新建终端」，每次都会打开一个独立的 Windows Terminal 窗口，初始工作目录为该项目目录，Shell 为 PowerShell。识别到 Shell 就绪后，仍通过「发送任务」选择 Codex 或 Claude，沿用现有启动、发送、状态检测、占用释放和截图流程。需要本机已安装 Windows Terminal，且 `wt.exe` 可用。
+选择项目后，可在「新终端 Agent」选择本机已检测到的 Codex / Claude Code，或仅打开终端，再点击「新建终端」。每次打开一个独立的 Windows Terminal 窗口，初始工作目录为项目目录，Shell 为 PowerShell。也可在 Shell 就绪后通过「发送任务」选择 Agent。需要本机已安装 Windows Terminal，且 `wt.exe` 可用。「设置」自动展示检测结果，支持重新检测、选择并填入启动命令后保存；检测覆盖 PATH、配置命令路径和常见的用户安装目录，不执行 Agent 程序。
+
+新建或配置项目时可填写「项目排序值」，数值越小越靠前，相同值按创建顺序。已有项目默认为 0。飞书终端卡片提供「项目排序 → 设置排序」，两端共用排序配置，刷新列表后按相同顺序展示。
 
 已有窗口出现在「未分组终端」。选择终端，通过「终端所属项目」调整归属；调整归属不改变其当前工作目录。「配置项目」可修改名称和目录，新目录只用于以后新建的终端。项目仍有打开或被任务预留的窗口、或等待关联的新窗口时不能删除配置。
 
@@ -100,6 +102,8 @@ Codex 需要支持项目层生命周期 Hook（已验证本机 0.167.2 的配置
 `hooks.json` 的 `enabled` 设为 `false` 可停用；`fallback_seconds` 默认 15（范围 5～120 秒）。没有有效 Hook 或事件过期时回到原关键字/UIA 检测。脚本失败不会阻塞 Agent，且不会向服务发送完整提示词或终端输出。任务详情的「完成依据」记录 `hook` 或 `keyword`；历史任务未补判完成来源。
 
 项目接口（使用原管理 Bearer token）：`POST /api/projects/{project_id}/hooks` 安装/更新局部配置，`GET /api/projects/{project_id}/status` 查询项目内状态。`POST /api/agent-hooks/events` 仅接受受管会话凭证，不是通用任务写入口。服务端口、项目目录或 Python 安装路径改变后，应更新项目 Hook 并重新通过控制器启动 Agent。
+
+Web「Hook 事件历史」按终端、项目筛选已通过校验的事件，包括已关闭的窗口；显示事件时间、类型、Agent、关联任务和会话，支持加载更早记录。记录持久保存在本机数据库，重复上报只记录一次，不保存 Hook 凭证或回合密钥。历史页仅在 Web 提供；从此版本启用后开始积累记录，旧去重数据不补造事件。查询接口为 `GET /api/agent-hooks/history`（`terminal_id`、`project_id`、`before`、`limit`），Agent 检测接口为 `GET /api/agents`，均使用管理 Bearer token。
 
 ## 本地任务
 

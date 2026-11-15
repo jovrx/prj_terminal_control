@@ -47,6 +47,7 @@ import TerminalCard from './components/TerminalCard.vue'
 import ProjectTerminals from './components/ProjectTerminals.vue'
 import ThemePicker from './components/ThemePicker.vue'
 import TaskPoolPanel from './components/TaskPoolPanel.vue'
+import HookHistory from './components/HookHistory.vue'
 
 const {
   authenticated,
@@ -67,11 +68,12 @@ const {
   login,
   logout,
 } = useConsole()
-type View = 'overview' | 'terminals' | 'tasks' | 'task-pool' | 'channels' | 'settings'
+type View = 'overview' | 'terminals' | 'tasks' | 'task-pool' | 'hooks' | 'channels' | 'settings'
 const navigation = [
   { key: 'overview' as View, label: '工作台总览', icon: LayoutDashboard },
   { key: 'terminals' as View, label: '终端管理', icon: TerminalSquare },
   { key: 'tasks' as View, label: '任务记录', icon: ClipboardList },
+  { key: 'hooks' as View, label: 'Hook 事件历史', icon: Activity },
   { key: 'task-pool' as View, label: '任务池', icon: ClipboardList },
   { key: 'channels' as View, label: '渠道', icon: Plug },
   { key: 'settings' as View, label: '设置', icon: Settings2 },
@@ -84,6 +86,7 @@ const titles = {
   overview: '工作台总览',
   terminals: '终端管理',
   tasks: '任务记录',
+  hooks: 'Hook 事件历史',
   'task-pool': '任务池',
   channels: '渠道',
   settings: '设置',
@@ -92,6 +95,7 @@ const subtitles = {
   overview: '所有终端与任务，一目了然。',
   terminals: '按项目组织终端，在项目目录开启独立窗口。',
   tasks: '每个任务的执行过程，都有迹可循。',
+  hooks: '按终端查看 Hook 事件与关联任务。',
   'task-pool': '维护可重复使用的一次性任务模板。',
   channels: '管理消息渠道、任务接收与状态通知。',
   settings: '按你的工作方式，配置本地控制台。',
@@ -410,6 +414,7 @@ function retry() {
             </div>
             <ProjectTerminals
               :projects="projects"
+              :agents="preferences?.agents || []"
               :launches="launches"
               :terminals="terminals"
               :tasks="tasks"
@@ -461,6 +466,12 @@ function retry() {
             :online="online"
             :request="request"
             @changed="retry"
+          />
+          <HookHistory
+            v-else-if="view === 'hooks'"
+            :request="request"
+            :projects="projects"
+            :online="online"
           />
           <ChannelsPanel
             v-else-if="view === 'channels' && preferences"

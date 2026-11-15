@@ -140,6 +140,8 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS task_pool_history_task ON task_pool_history(task_id);
         """)
+        if "sort_order" not in {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}:
+            self.db.execute("ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
         launch_columns = {r[1] for r in self.db.execute("PRAGMA table_info(terminal_launches)")}
         for name, definition in (
             ("agent", "TEXT"),
@@ -311,7 +313,7 @@ class Store:
             )
 
     def list_projects(self):
-        return self._rows("SELECT * FROM projects ORDER BY created_at, project_id")
+        return self._rows("SELECT * FROM projects ORDER BY sort_order, created_at, project_id")
 
     def claim_capture_request(self, request_id, timestamp):
         with self.transaction():
@@ -332,18 +334,20 @@ class Store:
             raise NotFound("项目不存在")
         return rows[0]
 
-    def create_project(self, name, directory, directory_key):
+    def create_project(self, name, directory, directory_key, sort_order=0):
         with self.transaction():
-            project_id = self._insert_project(name, directory, directory_key)
+            project_id = self._insert_project(name, directory, directory_key, sort_order)
         return self.get_project(project_id)
 
-    def _insert_project(self, name, directory, directory_key):
+    def _insert_project(self, name, directory, directory_key, sort_order=0):
         project_id = f"project-{uuid.uuid4().hex[:12]}"
         timestamp = now_iso()
         try:
             self.db.execute(
-                "INSERT INTO projects VALUES(?,?,?,?,?,?)",
-                (project_id, name, directory, directory_key, timestamp, timestamp),
+                "INSERT INTO projects "
+                "(project_id,name,directory,directory_key,created_at,updated_at,sort_order) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (project_id, name, directory, directory_key, timestamp, timestamp, sort_order),
             )
         except sqlite3.IntegrityError as exc:
             raise Conflict("该目录已配置项目") from exc
@@ -389,13 +393,15 @@ class Store:
             project.update(changes)
             try:
                 self.db.execute(
-                    "UPDATE projects SET name=?,directory=?,directory_key=?,updated_at=? "
+                    "UPDATE projects SET name=?,directory=?,directory_key=?,"
+                    "updated_at=?,sort_order=? "
                     "WHERE project_id=?",
                     (
                         project["name"],
                         project["directory"],
                         project["directory_key"],
                         now_iso(),
+                        project["sort_order"],
                         project_id,
                     ),
                 )

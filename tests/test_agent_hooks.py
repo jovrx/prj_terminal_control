@@ -81,6 +81,50 @@ def test_hook_completes_without_keyword_and_preserves_results_and_notifications(
     )
 
 
+def test_hook_history_is_scoped_paginated_deduplicated_and_private(hooked):
+    from fastapi.testclient import TestClient
+
+    from terminal_agent.api import create_app
+
+    store, _, _, manager, project, task, token = hooked
+    timestamp = time.time()
+    context = event(hooked, "started", event_id="history-start", occurred_at=timestamp)
+    event(hooked, "started", event_id="history-start", occurred_at=timestamp)
+    event(hooked, "waiting_approval", context, event_id="history-wait")
+    route = "/api/agent-hooks/history"
+    manager.settings.api_token = "history-test"
+    app = create_app(manager.settings, store=store, manager=manager, background=False)
+    with TestClient(app) as session:
+        auth = {"Authorization": "Bearer history-test"}
+        assert session.get(route).status_code == 401
+        assert session.get(route, headers={"Authorization": f"Bearer {token}"}).status_code == 401
+        rows = session.get(
+            route,
+            headers=auth,
+            params={
+                "project_id": project["project_id"],
+                "terminal_id": task["terminal_id"],
+                "limit": 1,
+            },
+        ).json()
+        assert len(rows) == 1 and rows[0]["event"] == "waiting_approval"
+        assert rows[0]["task_id"] == task["task_id"]
+        assert rows[0]["terminal_id"] == task["terminal_id"]
+        assert not {"token_hash", "turn_key", "prompt_hash", "response"} & rows[0].keys()
+        older = session.get(route, headers=auth, params={"before": rows[0]["id"]}).json()
+        assert [r["event"] for r in older] == ["started"]
+        assert session.get(route, headers=auth, params={"terminal_id": "other"}).json() == []
+        assert session.get(route, headers=auth, params={"project_id": "other"}).json() == []
+        assert session.get(route, headers=auth, params={"limit": 0}).status_code == 422
+    from terminal_agent.hook_store import HookStore
+
+    reopened = Store(store.db.execute("PRAGMA database_list").fetchone()[2])
+    try:
+        assert len(HookStore(reopened).history(terminal_id=task["terminal_id"])) == 2
+    finally:
+        reopened.close()
+
+
 def test_native_command_accepts_correlated_stop_and_notifies_completion(hooked):
     store, backend, _, manager, _, old_task, _ = hooked
     store.force_release(old_task["task_id"], old_task["terminal_id"], "test fixture")

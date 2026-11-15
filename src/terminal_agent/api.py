@@ -223,6 +223,23 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     def projects():
         return store.list_projects()
 
+    @app.get("/api/agents", dependencies=protected)
+    def installed_agents():
+        from .agent_discovery import discover_agents
+
+        return discover_agents(settings)
+
+    @app.get("/api/agent-hooks/history", dependencies=protected)
+    def hook_history(
+        terminal_id: str | None = None,
+        project_id: str | None = None,
+        before: Annotated[int | None, Query(ge=1)] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ):
+        return manager.hooks.history(
+            terminal_id=terminal_id, project_id=project_id, before=before, limit=limit
+        )
+
     @app.post("/api/projects/{project_id}/hooks", dependencies=protected)
     def install_project_hooks(project_id: str):
         from .project_hooks import install_hooks
@@ -266,7 +283,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.post("/api/projects", status_code=201, dependencies=protected)
     def create_project(body: ProjectRequest):
         directory, key = project_directory(body.directory)
-        return store.create_project(body.name or Path(directory).name or directory, directory, key)
+        return store.create_project(
+            body.name or Path(directory).name or directory, directory, key, body.sort_order
+        )
 
     @app.patch("/api/projects/{project_id}", dependencies=protected)
     def update_project(project_id: str, body: ProjectPatch):

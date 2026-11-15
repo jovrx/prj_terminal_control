@@ -17,6 +17,16 @@ const terminal = {
   current_task_id: null,
 }
 const preferences = {
+  agents: [
+    {
+      agent: 'codex',
+      name: 'Codex',
+      installed: true,
+      executable: 'C:/tools/codex.cmd',
+      command: "& 'C:/tools/codex.cmd'",
+    },
+    { agent: 'claude', name: 'Claude Code', installed: false, executable: null, command: 'claude' },
+  ],
   editable: {
     poll_seconds: 2,
     stable_samples: 2,
@@ -109,6 +119,8 @@ async function backend(
     if (unauthorized || route.request().headers().authorization !== 'Bearer browser-test-token')
       return route.fulfill({ status: 401, json: { detail: 'Bearer token required' } })
     const path = new URL(route.request().url()).pathname
+    if (path === '/api/agents') return route.fulfill({ json: preferences.agents })
+    if (path === '/api/agent-hooks/history') return route.fulfill({ json: [] })
     if (path === '/api/projects') {
       if (route.request().method() === 'POST') {
         const body = route.request().postDataJSON()
@@ -121,7 +133,9 @@ async function backend(
         projects.push(project)
         return route.fulfill({ status: 201, json: project })
       }
-      return route.fulfill({ json: projects })
+      return route.fulfill({
+        json: [...projects].sort((a, b) => Number(a.sort_order || 0) - Number(b.sort_order || 0)),
+      })
     }
     if (path.startsWith('/api/projects/')) {
       const project = projects.find((p) => p.project_id === path.split('/')[3])!
@@ -402,6 +416,94 @@ test('project hooks are enabled only for the selected project', async ({ page })
   await page.getByRole('button', { name: '启用项目 Hook', exact: true }).click()
   await expect(page.getByText('项目 Hook 已启用；新启动的 Agent 会话生效')).toBeVisible()
   expect(state.changes.filter((c) => c.project_hook)).toEqual([{ project_hook: 'project-1' }])
+})
+
+test('projects save sort values and launch the selected detected agent', async ({ page }) => {
+  const state = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '终端管理', exact: true }).click()
+  for (const [name, order] of [
+    ['项目 A', '10'],
+    ['项目 B', '-10'],
+  ]) {
+    await page.getByRole('button', { name: '新建项目', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '新建项目', exact: true })
+    await dialog.getByLabel('项目名称').fill(name!)
+    await dialog.getByLabel('项目目录').fill(`D:/work/${order}`)
+    await dialog.getByLabel('项目排序值').fill(order!)
+    await dialog.getByRole('button', { name: '保存项目', exact: true }).click()
+    await expect(dialog).not.toBeVisible()
+  }
+  await expect(page.locator('.project-node-label strong')).toHaveText([
+    '项目 B',
+    '项目 A',
+    '未分组终端',
+  ])
+  await page.locator('.launch-agent-select').getByText('仅打开终端', { exact: true }).click()
+  await expect(
+    page.getByRole('option', { name: 'Claude Code（未检测到）', exact: true }),
+  ).toHaveAttribute('aria-disabled', 'true')
+  await page.getByRole('option', { name: 'Codex', exact: true }).click()
+  await page.getByRole('button', { name: '新建终端', exact: true }).click()
+  await expect.poll(() => state.launches[0]?.agent).toBe('codex')
+  expect(state.projects.map((p) => p.sort_order)).toEqual([10, -10])
+})
+
+test('hook history filters closed terminals and displays event details', async ({ page }) => {
+  await backend(page)
+  const requests: URL[] = []
+  await page.route('**/api/terminals?include_closed=true', (route) =>
+    route.fulfill({
+      json: [
+        { ...terminal, terminal_id: 'closed-terminal', title: '已关闭窗口', present: 0 },
+        terminal,
+      ],
+    }),
+  )
+  await page.route('**/api/agent-hooks/history**', (route) => {
+    const url = new URL(route.request().url())
+    requests.push(url)
+    return route.fulfill({
+      json:
+        url.searchParams.get('terminal_id') === 'closed-terminal'
+          ? []
+          : [
+              {
+                id: 2,
+                event_id: 'event-2',
+                terminal_id: terminal.terminal_id,
+                terminal_name: terminal.title,
+                project_id: 'project-1',
+                task_id: 'task-history',
+                agent: 'codex',
+                event: 'completed',
+                session_id: 'session-1',
+                occurred_at: Date.now() / 1000,
+                received_at: Date.now() / 1000,
+              },
+            ],
+    })
+  })
+  await login(page)
+  await page.getByRole('button', { name: 'Hook 事件历史', exact: true }).click()
+  await expect(page.getByRole('cell', { name: '已完成', exact: true })).toBeVisible()
+  await expect(page.getByText('task-history', { exact: true })).toBeVisible()
+  await page.getByRole('combobox', { name: '筛选 Hook 终端', exact: true }).click()
+  await page.getByRole('option', { name: '已关闭窗口（已关闭）', exact: true }).click()
+  await expect(page.getByText('暂无 Hook 事件')).toBeVisible()
+  expect(requests.at(-1)?.searchParams.get('terminal_id')).toBe('closed-terminal')
+})
+
+test('settings can adopt an installed agent command', async ({ page }) => {
+  const state = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByText('选择本机 Agent', { exact: true }).click()
+  await page.getByRole('option', { name: 'Codex', exact: true }).click()
+  await page.getByRole('button', { name: '使用检测命令', exact: true }).click()
+  await expect(page.locator('#codex-command')).toHaveValue("& 'C:/tools/codex.cmd'")
+  await page.getByRole('button', { name: '保存设置', exact: true }).click()
+  await expect.poll(() => state.changes.at(-1)?.codex_command).toBe("& 'C:/tools/codex.cmd'")
 })
 
 test('project tree configures projects and launches an independent terminal then sends a task', async ({

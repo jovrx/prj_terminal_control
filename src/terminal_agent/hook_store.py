@@ -53,6 +53,16 @@ class HookStore:
                 event_id TEXT PRIMARY KEY, body_hash TEXT NOT NULL,
                 response TEXT NOT NULL, received_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS agent_hook_history (
+                id INTEGER PRIMARY KEY,
+                event_id TEXT NOT NULL UNIQUE,
+                project_id TEXT NOT NULL, terminal_id TEXT NOT NULL,
+                terminal_name TEXT NOT NULL, task_id TEXT NOT NULL,
+                agent TEXT NOT NULL, session_id TEXT NOT NULL, event TEXT NOT NULL,
+                occurred_at REAL NOT NULL, received_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS hook_history_terminal ON agent_hook_history(terminal_id,id);
+            CREATE INDEX IF NOT EXISTS hook_history_project ON agent_hook_history(project_id,id);
         """)
 
     def bind(self, project, agent, *, terminal_id=None, launch_id=None):
@@ -235,7 +245,39 @@ class HookStore:
                 (event.event_id, body_hash, json.dumps(response), time.time()),
             )
             self.store.audit(task["task_id"], task["terminal_id"], "agent_hook", event.event)
+            self.store.db.execute(
+                "INSERT INTO agent_hook_history "
+                "(event_id,project_id,terminal_id,terminal_name,task_id,agent,session_id,event,"
+                "occurred_at,received_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    event.event_id,
+                    event.project_id,
+                    terminal["terminal_id"],
+                    terminal["display_name"] or terminal["title"] or terminal["terminal_id"],
+                    task["task_id"],
+                    event.agent,
+                    event.session_id,
+                    event.event,
+                    event.occurred_at,
+                    time.time(),
+                ),
+            )
         return response
+
+    def history(self, *, terminal_id=None, project_id=None, before=None, limit=50):
+        clauses, values = [], []
+        for field, value in (("terminal_id", terminal_id), ("project_id", project_id)):
+            if value is not None:
+                clauses.append(f"{field}=?")
+                values.append(value)
+        if before is not None:
+            clauses.append("id<?")
+            values.append(before)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        return self.store._rows(
+            "SELECT * FROM agent_hook_history" + where + " ORDER BY id DESC LIMIT ?",
+            (*values, limit),
+        )
 
     def turn(self, task_id):
         rows = self.store._rows("SELECT * FROM agent_hook_turns WHERE task_id=?", (task_id,))

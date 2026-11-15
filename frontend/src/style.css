@@ -3019,6 +3019,34 @@ button svg,
   font-size: 12px;
   line-height: 1.6;
 }
+.hook-history-panel {
+  padding: 20px;
+  min-width: 0;
+}
+.hook-history-controls,
+.agent-discovery-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: 100%;
+}
+.hook-history-controls .el-select {
+  width: 240px;
+  max-width: 100%;
+}
+.agent-discovery-controls .el-select {
+  width: 220px;
+  max-width: 100%;
+}
+.launch-agent-select {
+  width: 180px;
+}
+.hook-detail {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--tone-7d887d);
+  margin-top: 4px;
+}
 @media (max-width: 600px) {
   .task-pool-panel {
     padding: 18px 16px;

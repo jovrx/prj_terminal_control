@@ -1,10 +1,11 @@
 """Feishu project forms. Filesystem access runs only in the reply worker."""
 
 import os
+import re
 import secrets
 from pathlib import Path
 
-from .projects import ProjectRequest, normalize_directory
+from .projects import ProjectPatch, ProjectRequest, normalize_directory
 from .storage import Conflict
 
 DIRECTORIES_PER_PAGE = 10
@@ -27,6 +28,13 @@ class FeishuProjectControls:
     def handle(self, settings, header, event, context, token, operation):
         from .feishu_cards import response
 
+        if operation in {
+            "project_sorting",
+            "project_sort_page",
+            "project_sort_edit",
+            "project_sort_save",
+        }:
+            return self.handle_sort(settings, event, context, token, operation)
         if operation != "new_project" and operation not in PROJECT_OPERATIONS:
             return None
         if operation == "new_project":
@@ -95,6 +103,113 @@ class FeishuProjectControls:
         return response(
             "正在创建项目…" if operation == "project_create" else "正在读取托管机器目录…"
         )
+
+    def sorting(self, settings, user, chat, page=0):
+        from .feishu_cards import actions, button, card, row, text_block
+
+        projects = self.store.list_projects()
+        page = min(page, max(0, (len(projects) - 1) // 10))
+        shown = projects[page * 10 : (page + 1) * 10]
+        token = self.cards._context(
+            settings,
+            user,
+            chat,
+            kind="project_sorting",
+            projects=[p["project_id"] for p in shown],
+        )
+        elements = [text_block("排序值越小越靠前，相同值按创建顺序。Web 与飞书共用此排序。")]
+        for project in shown:
+            elements.append(
+                row(
+                    text_block(f"{project['name']} · 排序 {project['sort_order']}"),
+                    button(
+                        "设置排序", token, "project_sort_edit", project_id=project["project_id"]
+                    ),
+                )
+            )
+        if not shown:
+            elements.append(text_block("暂无项目，请先新建项目。"))
+        controls = []
+        if page:
+            controls.append(button("上一页项目", token, "project_sort_page", page=page - 1))
+        if (page + 1) * 10 < len(projects):
+            controls.append(button("下一页项目", token, "project_sort_page", page=page + 1))
+        controls.append(button("返回终端列表", token, "list"))
+        elements.extend(actions(*controls))
+        return card(f"项目排序 · 第 {page + 1} 页", elements)
+
+    def handle_sort(self, settings, event, context, token, operation):
+        from .feishu_cards import button, card, form_button, plain, response, row, text_block
+
+        user, chat = context["user_id"], context["chat_id"]
+        if operation == "project_sorting":
+            if context["kind"] not in {"list", "project_sorting", "project_sort_form"}:
+                raise ValueError("wrong project sorting context")
+            return response("请选择要排序的项目", self.sorting(settings, user, chat))
+        if operation == "project_sort_page":
+            page = event["action"]["value"].get("page")
+            if context["kind"] != "project_sorting" or type(page) is not int or page < 0:
+                raise ValueError("invalid project sorting page")
+            return response("项目列表已更新", self.sorting(settings, user, chat, page))
+        if operation == "project_sort_edit":
+            project_id = event["action"]["value"].get("project_id")
+            if context["kind"] != "project_sorting" or project_id not in context["projects"]:
+                raise Conflict("请选择卡片中的项目。")
+            project = self.store.get_project(project_id)
+            edit_token = self.cards._context(
+                settings,
+                user,
+                chat,
+                kind="project_sort_form",
+                project_id=project_id,
+                sort_order=project["sort_order"],
+            )
+            return response(
+                "请输入排序值",
+                card(
+                    "设置项目排序",
+                    [
+                        text_block(project["name"]),
+                        {
+                            "tag": "form",
+                            "name": "project_sort_form",
+                            "elements": [
+                                {
+                                    "tag": "input",
+                                    "name": "sort_order",
+                                    "required": True,
+                                    "label": plain("排序值（越小越靠前）"),
+                                    "max_length": 11,
+                                    "default_value": str(project["sort_order"]),
+                                },
+                                form_button(
+                                    "保存排序",
+                                    edit_token,
+                                    "project_sort_save",
+                                    type="primary_filled",
+                                ),
+                            ],
+                        },
+                        row(button("返回项目排序", edit_token, "project_sorting")),
+                    ],
+                ),
+            )
+        if context["kind"] != "project_sort_form":
+            raise ValueError("wrong project sorting form")
+        value = (event["action"].get("form_value") or {}).get("sort_order")
+        if not isinstance(value, str) or not re.fullmatch(r"-?\d{1,10}", value.strip()):
+            raise Conflict("排序值必须是整数。")
+        patch = ProjectPatch(sort_order=int(value.strip()))
+        with self.store.lock:
+            current = self.store.get_project(context["project_id"])
+            if (
+                not self.store.feishu_card(token, self.cards.clock())
+                or current["sort_order"] != context["sort_order"]
+            ):
+                raise Conflict("项目排序已变化，请刷新卡片后重试。")
+            self.store.update_project(current["project_id"], {"sort_order": patch.sort_order})
+            self.store.db.execute("DELETE FROM feishu_card_contexts WHERE token=?", (token,))
+        return response("排序已保存", self.sorting(settings, user, chat))
 
     def _default_directory(self, context):
         previous = self.store.last_feishu_project_directory(

@@ -1,9 +1,18 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { Check, ExternalLink, Save, SlidersHorizontal } from 'lucide-vue-next'
-import { ElButton, ElCollapse, ElCollapseItem, ElForm, ElFormItem, ElInput } from 'element-plus'
+import {
+  ElButton,
+  ElCollapse,
+  ElCollapseItem,
+  ElForm,
+  ElFormItem,
+  ElInput,
+  ElSelect,
+  ElOption,
+} from 'element-plus'
 import { message } from '../domain'
-import type { Preferences, RequestApi } from '../types'
+import type { InstalledAgent, Preferences, RequestApi } from '../types'
 
 const props = defineProps<{
   data: Preferences
@@ -13,6 +22,26 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ saved: [] }>()
 const form = reactive({ ...props.data.editable })
+const detected = ref<InstalledAgent[] | null>(null)
+const agents = computed(() => detected.value ?? props.data.agents ?? [])
+const selectedAgent = ref('')
+const detecting = ref(false)
+const selected = computed(() => agents.value.find((item) => item.agent === selectedAgent.value))
+async function detect() {
+  detecting.value = true
+  try {
+    detected.value = await props.request<InstalledAgent[]>('/api/agents')
+  } catch (err) {
+    error.value = message(err)
+  } finally {
+    detecting.value = false
+  }
+}
+function useDetected() {
+  if (!selected.value?.installed) return
+  if (selected.value.agent === 'codex') form.codex_command = selected.value.command
+  else form.claude_command = selected.value.command
+}
 const rules = ref(JSON.stringify(props.data.editable.detector_rules, null, 2))
 const busy = ref(false),
   error = ref(''),
@@ -147,6 +176,33 @@ async function save() {
           ></ElFormItem
         >
         <div class="form-divider"></div>
+        <ElFormItem label="本机已安装的 Agent">
+          <div class="agent-discovery-controls">
+            <ElSelect
+              v-model="selectedAgent"
+              aria-label="检测到的 Agent"
+              placeholder="选择本机 Agent"
+            >
+              <ElOption
+                v-for="item in agents"
+                :key="item.agent"
+                :value="item.agent"
+                :label="item.installed ? item.name : `${item.name}（未检测到）`"
+                :disabled="!item.installed"
+              />
+            </ElSelect>
+            <ElButton :loading="detecting" :disabled="!online" @click="detect">重新检测</ElButton>
+            <ElButton
+              :disabled="!selected?.installed || hasActiveTasks || !online"
+              @click="useDetected"
+              >使用检测命令</ElButton
+            >
+          </div>
+          <span class="field-help"
+            >自动检测 Codex 和 Claude Code。选中后可填入启动命令并保存。</span
+          >
+          <span v-if="selected?.executable" class="field-help">{{ selected.executable }}</span>
+        </ElFormItem>
         <ElFormItem label="Codex 启动命令" for="codex-command"
           ><ElInput
             id="codex-command"
