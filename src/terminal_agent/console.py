@@ -16,6 +16,10 @@ EDITABLE_KEYS = {
     "timeout_seconds",
     "startup_seconds",
     "unknown_seconds",
+    "auto_recovery",
+    "recovery_min_minutes",
+    "recovery_max_minutes",
+    "recovery_max_wait_hours",
     "codex_command",
     "claude_command",
     "detector_rules",
@@ -30,6 +34,10 @@ class SettingsPatch(BaseModel):
     timeout_seconds: int | None = None
     startup_seconds: int | None = None
     unknown_seconds: int | None = None
+    auto_recovery: bool | None = None
+    recovery_min_minutes: int | None = None
+    recovery_max_minutes: int | None = None
+    recovery_max_wait_hours: int | None = None
     codex_command: str | None = None
     claude_command: str | None = None
     detector_rules: dict[str, str] | None = None

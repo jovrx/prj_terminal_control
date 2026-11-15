@@ -65,6 +65,8 @@ class FeishuChat:
                 "NEEDS_MANUAL_CHECK": "待人工检查",
                 "WAITING_APPROVAL": "等待人工确认",
                 "RUNNING": "执行中",
+                "WAITING_RECOVERY": "等待自动恢复",
+                "RECOVERING": "正在验证恢复",
                 "TIMEOUT": "已超时",
                 "FAILED": "已失败",
                 "CANCELLED": "已停止跟踪",

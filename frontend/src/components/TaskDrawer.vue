@@ -233,6 +233,23 @@ async function release() {
       <div v-if="task.status === 'WAITING_APPROVAL'" class="inline-notice">
         Agent 需要人工确认，请到对应终端处理。控制台会继续监控。
       </div>
+      <div
+        v-if="task.status === 'WAITING_RECOVERY' || task.status === 'RECOVERING'"
+        class="inline-notice"
+      >
+        {{
+          task.status === 'RECOVERING'
+            ? '继续指令已发送，正在确认有效执行进展。'
+            : '请求中断，已加入共用额度恢复队列。'
+        }}
+        已尝试 {{ task.recovery_attempts || 0 }} 次。
+        <template v-if="task.recovery_next_at != null">
+          全队下次尝试：{{
+            formatTime(new Date(task.recovery_next_at * 1000).toISOString())
+          }}，按中断顺序轮换。
+        </template>
+        等待期间暂停执行超时计时；取消跟踪可停止自动恢复。
+      </div>
       <div v-if="task.status === 'NEEDS_MANUAL_CHECK'" class="inline-notice">
         无法可靠确认执行状态。请检查实际终端，确认空闲后再释放窗口。
       </div>

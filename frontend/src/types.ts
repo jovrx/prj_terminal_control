@@ -8,6 +8,8 @@ export type TaskStatus =
   | 'SENDING'
   | 'RUNNING'
   | 'WAITING_APPROVAL'
+  | 'WAITING_RECOVERY'
+  | 'RECOVERING'
   | 'COMPLETED'
   | 'COMMAND_SENT'
   | 'FAILED'
@@ -64,7 +66,15 @@ export interface ProjectAgentStatus {
   project_id: string
   hook: { enabled: boolean; config_path?: string; fallback: 'keyword' }
   counts: Record<
-    'ready' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'unknown' | 'offline',
+    | 'ready'
+    | 'running'
+    | 'waiting_approval'
+    | 'waiting_recovery'
+    | 'recovering'
+    | 'completed'
+    | 'failed'
+    | 'unknown'
+    | 'offline',
     number
   >
   terminals: Terminal[]
@@ -94,6 +104,9 @@ export interface Task {
   duration_seconds: number | null
   time_basis: string | null
   timeout_seconds: number | null
+  recovery_started_at?: number | null
+  recovery_next_at?: number | null
+  recovery_attempts?: number
   summary: string
   result_summary: string
   completion_source?: 'hook' | 'keyword' | 'manual' | ''
@@ -148,6 +161,10 @@ export interface RuntimeStatus {
   notifications: { pending: number; retrying: number | null }
 }
 export interface EditableSettings {
+  auto_recovery: boolean
+  recovery_min_minutes: number
+  recovery_max_minutes: number
+  recovery_max_wait_hours: number
   poll_seconds: number
   stable_samples: number
   uia_timeout_seconds: number

@@ -167,7 +167,7 @@ class HookStore:
                 return json.loads(previous[0]["response"])
             tasks = self.store._rows(
                 "SELECT * FROM tasks WHERE terminal_id=? AND reserved=1 AND status IN "
-                "('SENDING','RUNNING','WAITING_APPROVAL')",
+                "('SENDING','RUNNING','WAITING_APPROVAL','RECOVERING')",
                 (terminal["terminal_id"],),
             )
             if not tasks or tasks[0]["agent"] != event.agent:
@@ -179,8 +179,8 @@ class HookStore:
             current = rows[0] if rows else None
             if event.event == "started":
                 dispatch = self.store._rows(
-                    "SELECT at FROM history WHERE task_id=? AND status='SENDING' "
-                    "ORDER BY id LIMIT 1",
+                    "SELECT at FROM history WHERE task_id=? AND status IN ('SENDING','RECOVERING') "
+                    "ORDER BY id DESC LIMIT 1",
                     (task["task_id"],),
                 )
                 if (
@@ -194,7 +194,12 @@ class HookStore:
                     (token_hash, event.session_id, event.native_turn, task["task_id"]),
                 ):
                     raise Conflict("Hook 回合已属于其他任务。")
-                if event.prompt_hash != prompt_digest(task["instruction"]):
+                from .recovery import CONTINUE_PROMPT
+
+                expected = (
+                    CONTINUE_PROMPT if task["status"] == "RECOVERING" else task["instruction"]
+                )
+                if event.prompt_hash != prompt_digest(expected):
                     raise Conflict("Hook 指令与当前任务不匹配。")
                 if current:
                     if (
@@ -299,7 +304,18 @@ class HookStore:
             if t["project_id"] == project_id
         ]
         counts = dict.fromkeys(
-            ["ready", "running", "waiting_approval", "completed", "failed", "unknown", "offline"], 0
+            [
+                "ready",
+                "running",
+                "waiting_approval",
+                "waiting_recovery",
+                "recovering",
+                "completed",
+                "failed",
+                "unknown",
+                "offline",
+            ],
+            0,
         )
         for terminal in terminals:
             state = "unknown"
@@ -310,6 +326,8 @@ class HookStore:
             task = tasks[0] if tasks else None
             if not terminal["present"]:
                 state = "offline"
+            elif task and task["status"] in {"WAITING_RECOVERY", "RECOVERING"}:
+                state = task["status"].lower()
             elif (
                 task and task["reserved"] and task["status"] in {"NEEDS_MANUAL_CHECK", "CANCELLED"}
             ):

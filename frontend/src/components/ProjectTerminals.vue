@@ -386,7 +386,9 @@ async function remove() {
           <p v-else>将已有窗口归入项目，便于统一管理。</p>
           <p v-if="agentStatus" aria-label="项目 Agent 状态">
             空闲 {{ agentStatus.counts.ready }} · 执行中 {{ agentStatus.counts.running }} · 等待确认
-            {{ agentStatus.counts.waiting_approval }} · 已完成 {{ agentStatus.counts.completed }} ·
+            {{ agentStatus.counts.waiting_approval }} · 等待恢复
+            {{ agentStatus.counts.waiting_recovery || 0 }} · 验证恢复
+            {{ agentStatus.counts.recovering || 0 }} · 已完成 {{ agentStatus.counts.completed }} ·
             失败/超时 {{ agentStatus.counts.failed }} · 未知 {{ agentStatus.counts.unknown }} · 离线
             {{ agentStatus.counts.offline }}
           </p>

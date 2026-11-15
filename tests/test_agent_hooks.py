@@ -63,6 +63,61 @@ def event(hooked, name, context=None, **changes):
     return manager.hooks.receive(token, HookEvent(**payload))
 
 
+def test_recovery_binds_new_prompt_and_rejects_old_turn_callbacks(hooked):
+    from terminal_agent.recovery import CONTINUE_PROMPT
+
+    store, backend, clock, manager, _, task, _ = hooked
+    manager.recovery.wall_clock = clock
+    old_context = event(hooked, "started")
+    event(hooked, "failed", old_context)
+    backend.screen = Screen(text="OpenAI Codex\nAPI Error: 429 Too Many Requests\n›")
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "WAITING_RECOVERY"
+    clock.advance(5)
+    manager.tick()
+    clock.value = 600
+    manager.tick()
+    assert backend.sent[-1] == CONTINUE_PROMPT
+    with pytest.raises(Conflict):
+        event(hooked, "completed", old_context)
+    new_context = event(
+        hooked, "started", native_turn="turn-2", prompt_hash=prompt_digest(CONTINUE_PROMPT)
+    )
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "RECOVERING"
+    event(hooked, "resumed", new_context, native_turn="turn-2")
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "RUNNING"
+
+
+def test_recovery_failure_callback_can_precede_the_error_prompt(hooked):
+    from terminal_agent.recovery import CONTINUE_PROMPT
+
+    store, backend, clock, manager, _, task, _ = hooked
+    manager.recovery.wall_clock = clock
+    old_context = event(hooked, "started")
+    event(hooked, "failed", old_context)
+    backend.screen = Screen(text="OpenAI Codex\nAPI Error: 429 Too Many Requests\n›")
+    manager.tick()
+    clock.advance(5)
+    manager.tick()
+    clock.value = 600
+    manager.tick()
+    new_context = event(
+        hooked, "started", native_turn="turn-2", prompt_hash=prompt_digest(CONTINUE_PROMPT)
+    )
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    event(hooked, "failed", new_context, native_turn="turn-2")
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "RECOVERING"
+    clock.advance(2)
+    backend.screen = Screen(text="OpenAI Codex\nAPI Error: 429 rate limit exceeded\n›")
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "WAITING_RECOVERY"
+    assert store.get_task(task["task_id"])["recovery_next_at"] == 1502
+
+
 def test_hook_completes_without_keyword_and_preserves_results_and_notifications(hooked):
     store, backend, _, manager, _, task, _ = hooked
     context = event(hooked, "started")

@@ -23,6 +23,8 @@ export const statusNames: Record<TaskStatus, string> = {
   SENDING: '正在发送',
   RUNNING: '执行中',
   WAITING_APPROVAL: '等待审批',
+  WAITING_RECOVERY: '等待自动恢复',
+  RECOVERING: '正在验证恢复',
   COMPLETED: '已完成',
   COMMAND_SENT: '命令已发送',
   FAILED: '执行失败',
@@ -33,7 +35,8 @@ export const statusNames: Record<TaskStatus, string> = {
 export function statusTone(status: TaskStatus): string {
   if (status === 'COMPLETED') return 'green'
   if (['FAILED', 'TIMEOUT'].includes(status)) return 'red'
-  if (['WAITING_APPROVAL', 'NEEDS_MANUAL_CHECK'].includes(status)) return 'amber'
+  if (['WAITING_APPROVAL', 'NEEDS_MANUAL_CHECK', 'WAITING_RECOVERY', 'RECOVERING'].includes(status))
+    return 'amber'
   if (status === 'CANCELLED') return 'neutral'
   return 'blue'
 }

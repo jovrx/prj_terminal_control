@@ -34,6 +34,10 @@ const preferences = {
     timeout_seconds: 1800,
     startup_seconds: 45,
     unknown_seconds: 30,
+    auto_recovery: true,
+    recovery_min_minutes: 10,
+    recovery_max_minutes: 30,
+    recovery_max_wait_hours: 24,
     codex_command: 'codex',
     claude_command: 'claude',
     detector_rules: {},
@@ -748,12 +752,20 @@ test('empty state, settings persist request and narrow layout', async ({ page })
   await page.getByLabel('检测间隔（秒）', { exact: true }).fill('1')
   await page.getByLabel('完成确认次数', { exact: true }).fill('3')
   await page.getByLabel('窗口读取超时（秒）', { exact: true }).fill('6')
+  await expect(page.getByRole('switch', { name: '临时请求错误自动恢复' })).toBeChecked()
+  await page.getByLabel('最小尝试间隔（分钟）', { exact: true }).fill('12')
+  await page.getByLabel('最大尝试间隔（分钟）', { exact: true }).fill('25')
+  await page.getByLabel('最长自动等待（小时）', { exact: true }).fill('48')
   await page.getByRole('button', { name: '保存设置' }).click()
   await expect(page.getByText('设置已保存', { exact: true })).toBeVisible()
   expect(api.changes[0].timeout_seconds).toBe(120)
   expect(api.changes[0].poll_seconds).toBe(1)
   expect(api.changes[0].stable_samples).toBe(3)
   expect(api.changes[0].uia_timeout_seconds).toBe(6)
+  expect(api.changes[0].auto_recovery).toBe(true)
+  expect(api.changes[0].recovery_min_minutes).toBe(12)
+  expect(api.changes[0].recovery_max_minutes).toBe(25)
+  expect(api.changes[0].recovery_max_wait_hours).toBe(48)
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(

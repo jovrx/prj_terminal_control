@@ -42,6 +42,34 @@ def test_settings_are_authenticated_and_do_not_expose_secrets(console):
     assert "console-token" not in response.text
 
 
+def test_recovery_settings_validate_limits_and_persist(console):
+    client, store, manager = console
+    defaults = client.get("/api/settings", headers=AUTH).json()["editable"]
+    assert defaults["auto_recovery"]
+    assert (defaults["recovery_min_minutes"], defaults["recovery_max_minutes"]) == (10, 30)
+    assert (
+        client.patch(
+            "/api/settings",
+            headers=AUTH,
+            json={"recovery_min_minutes": 40, "recovery_max_minutes": 20},
+        ).status_code
+        == 422
+    )
+    response = client.patch(
+        "/api/settings",
+        headers=AUTH,
+        json={
+            "auto_recovery": False,
+            "recovery_min_minutes": 12,
+            "recovery_max_minutes": 25,
+            "recovery_max_wait_hours": 48,
+        },
+    )
+    assert response.status_code == 200
+    assert not manager.settings.auto_recovery
+    assert store.get_runtime_settings()["recovery_max_minutes"] == 25
+
+
 def test_save_settings_applies_and_survives_recreation(console):
     client, store, manager = console
     response = client.patch(

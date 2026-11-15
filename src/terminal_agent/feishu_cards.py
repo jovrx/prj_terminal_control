@@ -1,5 +1,6 @@
 """Private terminal cards. Callback work is local; capture and HTTP run in the outbox worker."""
 
+import json
 import logging
 import re
 import secrets
@@ -28,6 +29,8 @@ STATES = {
     "error": "异常",
 }
 TASK_STATES = {
+    "WAITING_RECOVERY": "等待自动恢复",
+    "RECOVERING": "正在验证恢复",
     "COMMAND_SENT": "命令已发送",
     "COMPLETED": "已完成",
     "WAITING_APPROVAL": "等待人工确认",
@@ -1515,6 +1518,8 @@ class FeishuCards:
     def flush_results(self, settings, notifier):
         if not settings.enabled or not settings.app_id or not settings.app_secret:
             return
+        if self.flush_recovery_events(settings, notifier):
+            return True
         for route in self.store.pending_feishu_results(
             settings.app_id,
             self.clock(),
@@ -1553,3 +1558,53 @@ class FeishuCards:
                 )
                 log.warning("Feishu result delivery queued for retry")
                 return False
+
+    def flush_recovery_events(self, settings, notifier):
+        from .recovery import recovery_text
+
+        # Deliver snapshots in order; later state changes cannot overwrite an interruption.
+        rows = self.store._rows(
+            "SELECT * FROM recovery_notifications WHERE app_id=? AND delivered_at IS NULL "
+            "ORDER BY id LIMIT 1",
+            (settings.app_id,),
+        )
+        if not rows:
+            return False
+        event = rows[0]
+        if event["next_attempt"] > self.clock():
+            return True
+        route = self.store.feishu_task_route(event["task_id"])
+        authorized = self._bound(settings, event["user_id"], event["chat_id"]) or (
+            event["user_id"] in settings.allowed_users
+            and (not settings.allowed_chats or event["chat_id"] in settings.allowed_chats)
+        )
+        if (
+            not route
+            or any(route[k] != event[k] for k in ("app_id", "user_id", "chat_id"))
+            or not authorized
+        ):
+            self.store.db.execute(
+                "UPDATE recovery_notifications SET delivered_at='revoked' WHERE id=?",
+                (event["id"],),
+            )
+            return True
+        try:
+            notifier.send_text(
+                event["chat_id"],
+                recovery_text(json.loads(event["payload"])),
+                uuid=f"recovery:{event['id']}:{event['task_id']}",
+            )
+        except Exception:
+            self.store.db.execute(
+                "UPDATE recovery_notifications SET attempts=attempts+1,next_attempt=? WHERE id=?",
+                (self.clock() + min(300, 2 ** min(event["attempts"] + 1, 8)), event["id"]),
+            )
+            log.warning("Feishu recovery notification queued for retry")
+        else:
+            from .models import now_iso
+
+            self.store.db.execute(
+                "UPDATE recovery_notifications SET delivered_at=? WHERE id=?",
+                (now_iso(), event["id"]),
+            )
+        return True

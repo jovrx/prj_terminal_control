@@ -199,6 +199,9 @@ class Store:
             ("pool_project_name", "TEXT"),
             ("source", "TEXT NOT NULL DEFAULT 'manual'"),
             ("completion_source", "TEXT NOT NULL DEFAULT ''"),
+            ("recovery_started_at", "REAL"),
+            ("recovery_next_at", "REAL"),
+            ("recovery_attempts", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -208,6 +211,9 @@ class Store:
             "(task_id IN (SELECT task_id FROM feishu_task_routes) "
             "OR task_id IN (SELECT task_id FROM events))"
         )
+        from .recovery import initialize_recovery
+
+        initialize_recovery(self)
 
     @contextmanager
     def transaction(self):
@@ -967,13 +973,15 @@ class Store:
             "SELECT * FROM tasks WHERE status='TIMEOUT' AND reserved=1 AND sent_at IS NOT NULL"
         )
 
-    def _record(self, task_id, status, reason, timestamp):
+    def _record(self, task_id, status, reason, timestamp, *, notify=True):
         task = self.get_task(task_id)
         self.db.execute(
             "INSERT INTO history(task_id,status,at,reason) VALUES(?,?,?,?)",
             (task_id, status, timestamp, reason),
         )
         self.audit(task_id, task["terminal_id"], "state_changed", f"{status}: {reason}")
+        if not notify:
+            return
         # Fixed status summaries only: no instruction, terminal output, or exception text.
         payload = {
             key: task[key]
@@ -1005,6 +1013,8 @@ class Store:
         screenshot=None,
         screenshot_error="",
         completion_source="keyword",
+        notify=True,
+        recovery_notice=None,
     ):
         with self.transaction():
             task = self.get_task(task_id)
@@ -1085,7 +1095,11 @@ class Store:
                         task_id,
                     ),
                 )
-            self._record(task_id, status, reason, timestamp)
+            self._record(task_id, status, reason, timestamp, notify=notify)
+            if recovery_notice is not None:
+                from .recovery import record_notice
+
+                record_notice(self, task_id, **recovery_notice)
             return self.get_task(task_id)
 
     def task_screenshot(self, task_id):
@@ -1110,6 +1124,10 @@ class Store:
 
     def recover(self):
         for task in self.active_tasks():
+            if task["status"] == Status.WAITING_RECOVERY and self._rows(
+                "SELECT 1 FROM task_recoveries WHERE task_id=?", (task["task_id"],)
+            ):
+                continue
             self.transition(
                 task["task_id"],
                 Status.NEEDS_MANUAL_CHECK,

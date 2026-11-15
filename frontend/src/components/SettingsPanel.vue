@@ -10,6 +10,7 @@ import {
   ElInput,
   ElSelect,
   ElOption,
+  ElSwitch,
 } from 'element-plus'
 import { message } from '../domain'
 import type { InstalledAgent, Preferences, RequestApi } from '../types'
@@ -76,6 +77,9 @@ async function save() {
         timeout_seconds: Number(form.timeout_seconds),
         startup_seconds: Number(form.startup_seconds),
         unknown_seconds: Number(form.unknown_seconds),
+        recovery_min_minutes: Number(form.recovery_min_minutes),
+        recovery_max_minutes: Number(form.recovery_max_minutes),
+        recovery_max_wait_hours: Number(form.recovery_max_wait_hours),
         detector_rules: parsed,
       }),
     })
@@ -175,6 +179,46 @@ async function save() {
             >超过此时间仍无法可靠判断状态，任务将转为待人工检查。</span
           ></ElFormItem
         >
+        <div class="form-divider"></div>
+        <ElFormItem label="临时请求错误自动恢复">
+          <ElSwitch v-model="form.auto_recovery" aria-label="临时请求错误自动恢复" />
+          <span class="field-help"
+            >所有终端共用额度，按中断顺序轮换，每次仅尝试一个终端。取消任务跟踪可停止该任务的自动恢复。</span
+          >
+        </ElFormItem>
+        <div class="form-two-col">
+          <ElFormItem label="最小尝试间隔（分钟）">
+            <ElInput
+              v-model="form.recovery_min_minutes"
+              type="number"
+              min="1"
+              max="1440"
+              aria-label="最小尝试间隔（分钟）"
+            />
+          </ElFormItem>
+          <ElFormItem label="最大尝试间隔（分钟）">
+            <ElInput
+              v-model="form.recovery_max_minutes"
+              type="number"
+              min="1"
+              max="1440"
+              aria-label="最大尝试间隔（分钟）"
+            />
+          </ElFormItem>
+        </div>
+        <ElFormItem label="最长自动等待（小时）">
+          <ElInput
+            v-model="form.recovery_max_wait_hours"
+            type="number"
+            min="1"
+            max="168"
+            aria-label="最长自动等待（小时）"
+          />
+          <span class="field-help"
+            >默认间隔 10→15→20→30 分钟，此后每 30 分钟尝试。默认最多等待 24
+            小时，中断和确认恢复时推送飞书通知。</span
+          >
+        </ElFormItem>
         <div class="form-divider"></div>
         <ElFormItem label="本机已安装的 Agent">
           <div class="agent-discovery-controls">

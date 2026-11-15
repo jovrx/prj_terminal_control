@@ -92,6 +92,10 @@ class Settings(BaseModel):
     timeout_seconds: int = Field(default=1800, ge=1, le=86400)
     startup_seconds: int = Field(default=45, ge=1, le=300)
     unknown_seconds: int = Field(default=30, ge=1, le=600)
+    auto_recovery: bool = True
+    recovery_min_minutes: int = Field(default=10, ge=1, le=1440)
+    recovery_max_minutes: int = Field(default=30, ge=1, le=1440)
+    recovery_max_wait_hours: int = Field(default=24, ge=1, le=168)
     stable_samples: int = Field(default=2, ge=2, le=10)
     completion_stable_samples: int = Field(default=3, ge=2, le=10)
     completion_quiet_seconds: float = Field(default=6, ge=0, le=60)
@@ -106,6 +110,8 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def valid_commands_and_rules(self):
+        if self.recovery_max_minutes < self.recovery_min_minutes:
+            raise ValueError("自动恢复最大间隔不能小于最小间隔")
         app_ids = [
             bot.app_id.strip() for bot in [self.feishu, *self.feishu_bots] if bot.app_id.strip()
         ]

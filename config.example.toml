@@ -6,6 +6,11 @@ poll_seconds = 2
 timeout_seconds = 1800
 startup_seconds = 45
 unknown_seconds = 30
+# One shared allowance: round-robin attempts after 10, 15, 20, then 30 minutes.
+auto_recovery = true
+recovery_min_minutes = 10
+recovery_max_minutes = 30
+recovery_max_wait_hours = 24
 stable_samples = 2
 # Codex completion requires a new Worked for line, 3 stable samples, and 6 seconds of quiet output.
 completion_stable_samples = 3

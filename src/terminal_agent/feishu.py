@@ -230,6 +230,10 @@ class Notifier:
 
     @staticmethod
     def _text(payload):
+        if payload.get("recovery_event"):
+            from .recovery import recovery_text
+
+            return recovery_text(payload)
         duration = payload["duration_seconds"] if payload["duration_seconds"] is not None else "-"
         return "\n".join(
             [
@@ -356,6 +360,12 @@ class Notifier:
         if not self.configured:
             return  # Keep durable notifications for later configuration.
         for row in self.store.pending_notifications(self.clock(), limit=limit):
+            if self.store._rows(
+                "SELECT 1 FROM outbox WHERE task_id=? AND id<? AND delivered_at IS NULL "
+                "AND json_extract(payload,'$.recovery_event') IS NOT NULL LIMIT 1",
+                (row["task_id"], row["id"]),
+            ):
+                continue
             try:
                 self._deliver(row)
             except Exception as exc:

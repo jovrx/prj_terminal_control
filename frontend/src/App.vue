@@ -135,7 +135,9 @@ const available = computed(() =>
 )
 const activeTasks = computed(() => tasks.value.filter((task) => !stopped.has(task.status)))
 const runningTasks = computed(() =>
-  activeTasks.value.filter((task) => task.status !== 'WAITING_APPROVAL'),
+  activeTasks.value.filter(
+    (task) => !['WAITING_APPROVAL', 'WAITING_RECOVERY'].includes(task.status),
+  ),
 )
 const attentionTasks = computed(() =>
   tasks.value.filter((task) => attention.has(task.status) && task.reserved),

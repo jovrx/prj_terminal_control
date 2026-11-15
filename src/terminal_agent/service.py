@@ -32,6 +32,7 @@ class Runtime:
     completion_text: str = ""
     completion_count: int = 0
     completion_since: float | None = None
+    hook_failure_since: float | None = None
 
     def stable(self, text):
         self.stable_count = self.stable_count + 1 if text == self.stable_text else 1
@@ -52,7 +53,15 @@ def raw_window(row):
 
 
 class Manager:
-    def __init__(self, settings: Settings, store: Store, backend, *, clock=time.monotonic):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        backend,
+        *,
+        clock=time.monotonic,
+        wall_clock=time.time,
+    ):
         self.settings, self.store, self.backend, self.clock = settings, store, backend, clock
         self.detector = Detector(settings.detector_rules)
         self.lock = threading.RLock()
@@ -63,6 +72,9 @@ class Manager:
         self.last_tick_at = None
         self.passive_cursor = 0
         self.hooks = HookStore(store)
+        from .recovery import AutomaticRecovery
+
+        self.recovery = AutomaticRecovery(self, wall_clock)
 
     def refresh(self):
         with self.lock:
@@ -356,6 +368,7 @@ class Manager:
                     log.warning("Window sampling failed: %s", terminal["terminal_id"])
                 if task := tasks.get(terminal["terminal_id"]):
                     self._advance_safely(task, observations)
+            self.recovery.tick(observations)
             active = {task["task_id"] for task in self.store.active_tasks()}
             self.runtimes = {key: value for key, value in self.runtimes.items() if key in active}
             from .models import now_iso
@@ -413,6 +426,9 @@ class Manager:
             return self.store.transition(task_id, new_status, reason)
 
         now = self.clock()
+        observation = observations.get(task["terminal_id"])
+        if self.recovery.handle(task, runtime, observation):
+            return
         if now - runtime.created >= (task["timeout_seconds"] or self.settings.timeout_seconds):
             change(Status.TIMEOUT, "task time limit reached; agent may still be running")
             return
@@ -661,6 +677,23 @@ class Manager:
         """Return True when a fresh, correlated Hook owns execution monitoring."""
         event, task_id = turn["event"], task["task_id"]
         if event in {"failed", "interrupted"}:
+            if (
+                event == "failed"
+                and self.settings.auto_recovery
+                and task["input_kind"] == "task"
+                and (
+                    not observation
+                    or observation.state == ScreenState.BUSY
+                    or observation.text == runtime.baseline
+                )
+            ):
+                # The synchronous callback can arrive before the CLI redraws its error/prompt.
+                since = runtime.hook_failure_since
+                if since is None:
+                    runtime.hook_failure_since = self.clock()
+                    return True
+                if self.clock() - since < 10:
+                    return True
             self.store.transition(
                 task_id,
                 Status.FAILED if event == "failed" else Status.NEEDS_MANUAL_CHECK,
