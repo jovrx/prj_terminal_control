@@ -1,3 +1,6 @@
+import json
+import time
+
 import pytest
 
 from terminal_agent.config import Settings
@@ -675,17 +678,187 @@ def test_codex_worked_for_marker_does_not_apply_to_claude(setup):
     assert store.get_task(task_id)["status"] == "SENDING"
 
 
-@pytest.mark.parametrize("command", ["/status", "/diff", "/compact", "/clear", "/model", "/help"])
-def test_native_command_acknowledges_input_without_waiting_for_worked_for(setup, command):
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+@pytest.mark.parametrize(
+    "command", ["/status", "/diff", "/compact", "/clear", "/new", "/model", "/help"]
+)
+def test_native_command_waits_for_stable_response_then_notifies_completion(setup, command, agent):
+    store, backend, _, manager, target = setup
+    banner, prompt = ("OpenAI Codex", "›") if agent == "codex" else ("Claude Code", "❯")
+    backend.screen = Screen(text=f"{banner}\nPrevious conversation\n{prompt}")
+    task, _ = store.create_task(TaskRequest(agent=agent, terminal_id=target, instruction=command))
+    ticks(manager)
+    result = store.get_task(task["task_id"])
+    assert result["input_kind"] == "command" and result["status"] == "SENDING"
+    assert result["sent_at"] and result["reserved"] and store.active_tasks()
+    assert store.get_terminal(target)["screen_state"] == "unknown"
+    ticks(manager, 3)
+    assert store.get_task(task["task_id"])["status"] == "SENDING"
+    with pytest.raises(Conflict):
+        store.create_task(TaskRequest(agent=agent, terminal_id=target, instruction="next"))
+    response = "" if command in {"/clear", "/new"} else "Command response\n"
+    backend.screen = Screen(text=f"{banner}\n{response}{prompt}")
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] != "COMPLETED"
+    manager.tick()
+    result = store.get_task(task["task_id"])
+    assert result["status"] == "COMPLETED" and not result["reserved"]
+    assert result["screenshot_status"] == "captured" and backend.screenshots
+    assert result["completion_source"] == "keyword"
+    assert [h["status"] for h in store.history(task["task_id"])] == [
+        "RECEIVED",
+        "LOCATING",
+        "READY",
+        "SENDING",
+        "COMPLETED",
+    ]
+    statuses = [
+        json.loads(row["payload"])["status"] for row in store.pending_notifications(time.time())
+    ]
+    assert statuses.count("COMPLETED") == 1 and "COMMAND_SENT" not in statuses
+    ticks(manager, 3)
+    assert backend.sent == [command] and len(backend.screenshots) == 1
+
+
+def test_native_command_completion_waits_for_quiet_and_resets_on_interruption(setup):
+    store, backend, clock, manager, target = setup
+    manager.settings = manager.settings.model_copy(update={"completion_quiet_seconds": 6})
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="/compact")
+    )
+    ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\nCompacted conversation\n›")
+    ticks(manager, 2)
+    clock.advance(5)
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "SENDING"
+    backend.screen = Screen(readable=False)
+    manager.tick()
+    backend.screen = Screen(text="OpenAI Codex\nCompacted conversation\n›")
+    clock.advance(1)
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] != "COMPLETED"
+    clock.advance(6)
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("command", ["/compact", "/clear"])
+def test_native_command_echo_and_footer_redraw_are_not_completion_evidence(setup, command):
     store, backend, _, manager, target = setup
     task, _ = store.create_task(TaskRequest(agent="codex", terminal_id=target, instruction=command))
     ticks(manager)
+    backend.screen = Screen(text=f"OpenAI Codex v1\n› {command}\n\n›")
+    ticks(manager, 4)
+    assert store.get_task(task["task_id"])["status"] == "SENDING"
+
+
+def test_native_command_context_counter_redraw_is_not_completion_evidence(setup):
+    from .test_detector import modern_codex_screen
+
+    store, backend, _, manager, target = setup
+    baseline = modern_codex_screen("Previous conversation")
+    backend.screen = baseline
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="/compact")
+    )
+    ticks(manager)
+    backend.screen = Screen(
+        text=baseline.text.replace("·", "· 95% context left ·", 1),
+        cursor_offset=baseline.cursor_offset,
+    )
+    ticks(manager, 3)
+    assert store.get_task(task["task_id"])["status"] == "SENDING"
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_native_compact_can_complete_after_busy_even_with_unchanged_final_output(setup, agent):
+    store, backend, _, manager, target = setup
+    banner, prompt = ("OpenAI Codex", "›") if agent == "codex" else ("Claude Code", "❯")
+    baseline = Screen(text=f"{banner}\n{prompt}")
+    backend.screen = baseline
+    task, _ = store.create_task(
+        TaskRequest(agent=agent, terminal_id=target, instruction="/compact")
+    )
+    ticks(manager)
+    backend.screen = Screen(text=f"{banner}\nWorking (esc to interrupt)")
+    ticks(manager)
+    assert store.get_task(task["task_id"])["status"] == "RUNNING"
+    backend.screen = baseline
+    ticks(manager)
+    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_native_compact_progress_with_old_prompt_does_not_complete(setup, agent):
+    store, backend, clock, manager, target = setup
+    banner, prompt = ("OpenAI Codex", "›") if agent == "codex" else ("Claude Code", "❯")
+    backend.screen = Screen(text=f"{banner}\n{prompt}")
+    task, _ = store.create_task(
+        TaskRequest(agent=agent, terminal_id=target, instruction="/compact")
+    )
+    ticks(manager)
+    backend.screen = Screen(text=f"{banner}\n◦ Compacting conversation…\n{prompt}")
+    ticks(manager, 3)
+    clock.advance(8)
+    ticks(manager)
+    assert store.get_task(task["task_id"])["status"] == "RUNNING"
+    assert not backend.screenshots
+    backend.screen = Screen(text=f"{banner}\nContext compacted\n{prompt}")
+    ticks(manager)
+    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
+
+
+def test_native_model_menu_waits_for_user_even_with_old_prompt_visible(setup):
+    store, backend, clock, manager, target = setup
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="/model")
+    )
+    ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\nSelect model\nEnter to select · Esc to cancel\n›")
+    ticks(manager, 3)
+    assert store.get_task(task["task_id"])["status"] == "WAITING_APPROVAL"
+    clock.advance(12)
+    ticks(manager)
+    assert store.get_task(task["task_id"])["reserved"]
+    backend.screen = Screen(text="OpenAI Codex\nModel selected\n›")
+    ticks(manager)
+    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize(
+    "screen,expected",
+    [
+        (Screen(text="OpenAI Codex\nerror: command failed\n›"), "FAILED"),
+        (Screen(text="OpenAI Codex\nDo you want to proceed?"), "WAITING_APPROVAL"),
+        (Screen(text="PS D:\\work>"), "FAILED"),
+        (Screen(text="OpenAI Codex\nresponse\n› draft"), "SENDING"),
+        (Screen(text="OpenAI Codex\nresponse\n›", blocked=True), "SENDING"),
+    ],
+)
+def test_native_commands_do_not_complete_in_unsafe_or_failed_states(setup, screen, expected):
+    store, backend, _, manager, target = setup
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="/compact")
+    )
+    ticks(manager)
+    backend.screen = screen
+    ticks(manager, 3)
     result = store.get_task(task["task_id"])
-    assert result["input_kind"] == "command" and result["status"] == "COMMAND_SENT"
-    assert result["sent_at"] and not result["reserved"] and not store.active_tasks()
-    assert store.get_terminal(target)["screen_state"] == "unknown"
-    ticks(manager, 2)
-    assert backend.sent == [command]
+    assert result["status"] == expected and result["reserved"] and not backend.screenshots
+
+
+def test_native_command_without_response_times_out_without_resending(setup):
+    store, backend, clock, manager, target = setup
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="/clear")
+    )
+    ticks(manager)
+    clock.advance(31)
+    ticks(manager)
+    result = store.get_task(task["task_id"])
+    assert result["status"] == "TIMEOUT" and result["reserved"]
+    assert backend.sent == ["/clear"] and not backend.screenshots
 
 
 def test_native_review_keeps_normal_execution_tracking(setup):

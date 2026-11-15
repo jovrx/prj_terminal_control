@@ -1,4 +1,4 @@
-"""Small agent-specific shortcut lists and native input acknowledgement policy."""
+"""Small agent-specific shortcut lists and native command classification."""
 
 CATEGORIES = {"native": "原生命令", "tasks": "常用任务", "git": "Git"}
 NATIVE = {

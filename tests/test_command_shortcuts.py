@@ -115,7 +115,7 @@ def test_shortcut_controls_cannot_bypass_binding(cards_context, category):
     assert denied["toast"]["type"] == "error" and not store.list_tasks()
 
 
-def test_acknowledged_command_delivers_honest_status_and_can_capture_response(cards_context):
+def test_native_command_delivers_completion_card_and_saved_screenshot(cards_context):
     from types import SimpleNamespace
 
     from terminal_agent.config import Settings
@@ -131,27 +131,67 @@ def test_acknowledged_command_delivers_honest_status_and_can_capture_response(ca
     task = store.list_tasks()[0]
     backend = FakeWindows()
     # The service fixture uses the very same window identity as the card fixture.
-    from terminal_agent.models import RawWindow
+    from terminal_agent.models import RawWindow, Screen
 
     backend.window = RawWindow(10, 20, "WindowsTerminal.exe", 1, "Backend")
     backend.windows = [backend.window]
-    manager = Manager(Settings(), store, backend)
+    manager = Manager(
+        Settings(completion_stable_samples=2, completion_quiet_seconds=0), store, backend
+    )
     manager.tick()
     manager.tick()
-    assert store.get_task(task["task_id"])["status"] == "COMMAND_SENT"
+    assert store.get_task(task["task_id"])["status"] == "SENDING"
     assert store.get_terminal(target)["agent"] == "unknown"
     sent = []
     notifier = SimpleNamespace(
         send_card=lambda *a, **kw: sent.append(a), upload_image=lambda _: "img_command"
     )
     cards.flush_results(settings, notifier)
-    assert "命令已发送" in json.dumps(sent[-1][1], ensure_ascii=False)
-    assert "不代表命令执行成功" in json.dumps(sent[-1][1], ensure_ascii=False)
+    assert not sent
+    backend.screen = Screen(text="OpenAI Codex\nSession status: ready\n›")
+    manager.tick()
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
+    cards.flush_results(settings, notifier)
+    content = json.dumps(sent[-1][1], ensure_ascii=False)
+    assert "命令已完成" in content and "img_command" in content
+    assert "仅确认命令已发送" not in content
+    cards.flush_results(settings, notifier)
+    assert len(sent) == 1
     click(cards, settings, result["card"]["data"], "查看截图", event_id="command-shot")
     # Use the authenticated context produced by the ordinary screenshot button.
     outgoing = cards_context[-1]
     cards.deliver_screenshot(settings, outgoing[-1][2], notifier, backend)
     assert backend.screenshots and "img_command" in json.dumps(sent[-1][1])
+
+
+def test_legacy_command_sent_record_keeps_notice_and_live_screenshot(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.models import RawWindow, Status, TaskRequest
+
+    from .helpers import FakeWindows
+
+    store, target, settings, cards, _ = cards_context
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="/clear"),
+        feishu_origin={"app_id": settings.app_id, "user_id": "ou_owner", "chat_id": "oc_private"},
+    )
+    for status in (Status.LOCATING, Status.READY, Status.SENDING, Status.COMMAND_SENT):
+        store.transition(task["task_id"], status, "legacy record")
+    content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"])
+    assert "仅确认命令已发送" in json.dumps(content, ensure_ascii=False)
+    store.observation(target, Observation(Agent.UNKNOWN, ScreenState.UNKNOWN, 0, "new session"))
+    backend = FakeWindows()
+    backend.windows = [RawWindow(10, 20, "WindowsTerminal.exe", 1, "Backend")]
+    sent = []
+    notifier = SimpleNamespace(
+        send_card=lambda *a, **kw: sent.append(a), upload_image=lambda _: "img_legacy"
+    )
+    click(cards, settings, content, "查看截图", event_id="legacy-shot")
+    cards.deliver_screenshot(settings, cards_context[-1][-1][2], notifier, backend)
+    assert "img_legacy" in json.dumps(sent[-1][1])
+    assert store.get_task(task["task_id"])["status"] == "COMMAND_SENT"
 
 
 def test_more_tasks_and_status_refresh_preserve_prefill(cards_context):

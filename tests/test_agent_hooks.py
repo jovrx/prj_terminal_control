@@ -81,6 +81,93 @@ def test_hook_completes_without_keyword_and_preserves_results_and_notifications(
     )
 
 
+def test_native_command_accepts_correlated_stop_and_notifies_completion(hooked):
+    store, backend, _, manager, _, old_task, _ = hooked
+    store.force_release(old_task["task_id"], old_task["terminal_id"], "test fixture")
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=old_task["terminal_id"], instruction="/compact")
+    )
+    manager.tick()
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "SENDING"
+    context = event(hooked, "started", prompt_hash=prompt_digest("/compact"))
+    event(hooked, "completed", context)
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] != "COMPLETED"
+    manager.tick()
+    final = store.get_task(task["task_id"])
+    assert final["status"] == "COMPLETED" and final["completion_source"] == "hook"
+    assert final["screenshot_status"] == "captured" and not final["reserved"]
+
+
+@pytest.mark.parametrize(
+    "last_event,expected", [("completed", "WAITING_APPROVAL"), ("failed", "FAILED")]
+)
+def test_native_hook_menu_does_not_complete_or_hide_failure(hooked, last_event, expected):
+    store, backend, _, manager, _, old_task, _ = hooked
+    store.force_release(old_task["task_id"], old_task["terminal_id"], "test fixture")
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=old_task["terminal_id"], instruction="/model")
+    )
+    manager.tick()
+    manager.tick()
+    context = event(hooked, "started", prompt_hash=prompt_digest("/model"))
+    event(hooked, last_event, context)
+    backend.screen = Screen(text="OpenAI Codex\nEnter to select · Esc to cancel\n›")
+    manager.tick()
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == expected
+    assert not backend.screenshots
+
+
+def test_native_command_response_can_complete_when_hook_only_reports_started(hooked):
+    store, backend, _, manager, _, old_task, _ = hooked
+    store.force_release(old_task["task_id"], old_task["terminal_id"], "test fixture")
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=old_task["terminal_id"], instruction="/status")
+    )
+    manager.tick()
+    manager.tick()
+    event(hooked, "started", prompt_hash=prompt_digest("/status"))
+    backend.screen = Screen(text="OpenAI Codex\nSession status: ready\n›")
+    manager.tick()
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
+
+
+def test_clear_can_complete_and_next_task_can_bind_the_new_native_session(hooked):
+    store, backend, _, manager, _, original, _ = hooked
+    context = event(hooked, "started")
+    event(hooked, "completed", context)
+    backend.screen = Screen(text="OpenAI Codex\nPrevious result\n›")
+    manager.tick()
+    manager.tick()
+    clear, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=original["terminal_id"], instruction="/clear")
+    )
+    manager.tick()
+    manager.tick()
+    backend.screen = Screen(text="OpenAI Codex\n›")
+    manager.tick()
+    manager.tick()
+    assert store.get_task(clear["task_id"])["status"] == "COMPLETED"
+    next_task, _ = store.create_task(
+        TaskRequest(
+            agent="codex", terminal_id=original["terminal_id"], instruction=original["instruction"]
+        )
+    )
+    manager.tick()
+    manager.tick()
+    with pytest.raises(Conflict):
+        event(hooked, "completed", context)
+    new_context = event(hooked, "started", session_id="after-clear", native_turn="new-turn")
+    event(hooked, "completed", new_context, session_id="after-clear", native_turn="new-turn")
+    manager.tick()
+    manager.tick()
+    final = store.get_task(next_task["task_id"])
+    assert final["status"] == "COMPLETED" and final["completion_source"] == "hook"
+
+
 def test_hook_waiting_is_authoritative_and_cannot_be_completed_by_old_keywords(hooked):
     store, backend, _, manager, _, task, _ = hooked
     context = event(hooked, "started")

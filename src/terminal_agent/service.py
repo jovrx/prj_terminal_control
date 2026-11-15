@@ -24,6 +24,7 @@ class Runtime:
     sent: float | None = None
     baseline: str = ""
     saw_running: bool = False
+    saw_command_response: bool = False
     stable_text: str = ""
     stable_count: int = 0
     unknown_since: float | None = None
@@ -418,12 +419,17 @@ class Manager:
         if not terminal["present"]:
             change(Status.FAILED, "target terminal closed")
             return
+        observation = observations.get(task["terminal_id"])
+        native_command = task["input_kind"] == "command"
         if runtime.sent is not None:
             turn = self.hooks.turn(task_id)
-            if turn and turn["fresh"]:
+            if (
+                turn
+                and turn["fresh"]
+                and (not native_command or turn["event"] not in {"started", "resumed"})
+            ):
                 if self._advance_hook(task, runtime, observations.get(task["terminal_id"]), turn):
                     return
-        observation = observations.get(task["terminal_id"])
         if observation is None:
             change(Status.NEEDS_MANUAL_CHECK, "cannot read target terminal")
             return
@@ -432,6 +438,8 @@ class Manager:
             status = Status.LOCATING
         if observation.state == ScreenState.ERROR:
             change(Status.FAILED, "agent error marker detected; inspect terminal")
+            return
+        if self._wait_for_command_menu(task, runtime, observation):
             return
         if observation.state == ScreenState.APPROVAL:
             runtime.reset()
@@ -507,9 +515,24 @@ class Manager:
             ready
             and desired
             and runtime.sent is not None
-            and task["agent"] == Agent.CODEX
-            and self.detector.has_new_completion(
-                runtime.baseline, observation.text, task["instruction"]
+            and (
+                (
+                    native_command
+                    and (
+                        runtime.saw_running
+                        or runtime.saw_command_response
+                        or self.detector.has_command_response(
+                            runtime.baseline, observation.text, task["instruction"]
+                        )
+                    )
+                )
+                or (
+                    not native_command
+                    and task["agent"] == Agent.CODEX
+                    and self.detector.has_new_completion(
+                        runtime.baseline, observation.text, task["instruction"]
+                    )
+                )
             )
         )
         if (
@@ -523,7 +546,12 @@ class Manager:
                 "new task error marker detected before ready prompt; inspect terminal",
             )
             return
-        if ready and desired and task["agent"] == Agent.CODEX and runtime.sent is not None:
+        if (
+            ready
+            and desired
+            and (task["agent"] == Agent.CODEX or native_command)
+            and runtime.sent is not None
+        ):
             if not completed_marker:
                 runtime.reset_completion()
             else:
@@ -549,8 +577,11 @@ class Manager:
                         task_id,
                         Status.COMPLETED,
                         (
-                            "new Codex Worked for marker, stable agent prompt, and quiet output "
-                            "confirmed"
+                            "native command response, stable agent prompt, "
+                            "and quiet output confirmed"
+                            if native_command
+                            else "new Codex Worked for marker, stable agent prompt, "
+                            "and quiet output confirmed"
                         ),
                         result_summary=self.detector.result_excerpt(
                             runtime.baseline, observation.text, task["instruction"]
@@ -565,6 +596,7 @@ class Manager:
             ready
             and desired
             and task["agent"] != Agent.CODEX
+            and not native_command
             and runtime.saw_running
             and observation.text != runtime.baseline
         ):
@@ -598,10 +630,31 @@ class Manager:
                 )
             return
         runtime.reset()
+        runtime.reset_completion()
         if runtime.unknown_since is None:
             runtime.unknown_since = now
         if now - runtime.unknown_since >= self.settings.unknown_seconds:
             change(Status.NEEDS_MANUAL_CHECK, "execution/completion cannot be reliably confirmed")
+
+    def _wait_for_command_menu(self, task, runtime, observation):
+        if (
+            task["input_kind"] != "command"
+            or runtime.sent is None
+            or not observation
+            or observation.agent != task["agent"]
+            or observation.confidence < self.settings.minimum_confidence
+            or not self.detector.has_command_menu(runtime.baseline, observation.text)
+        ):
+            return False
+        runtime.saw_command_response = True
+        runtime.reset_completion()
+        runtime.unknown_since = None
+        self.store.transition(
+            task["task_id"],
+            Status.WAITING_APPROVAL,
+            "native command menu requires user interaction",
+        )
+        return True
 
     def _advance_hook(self, task, runtime, observation, turn):
         """Return True when a fresh, correlated Hook owns execution monitoring."""
@@ -619,6 +672,8 @@ class Manager:
             or self.detector.has_new_error(runtime.baseline, observation.text)
         ):
             self.store.transition(task_id, Status.FAILED, "new Agent error observed despite Hook")
+            return True
+        if self._wait_for_command_menu(task, runtime, observation):
             return True
         if event == "waiting_approval":
             runtime.reset_completion()
@@ -718,11 +773,6 @@ class Manager:
                     0,
                     "native command sent; awaiting fresh terminal sample",
                 ),
-            )
-            self.store.transition(
-                task_id,
-                Status.COMMAND_SENT,
-                "native command input sent; terminal response is not an execution success check",
             )
 
     def cancel(self, task_id):

@@ -2,6 +2,7 @@ import re
 from collections import Counter
 from difflib import SequenceMatcher
 
+from .command_catalog import resets_context
 from .models import Agent, Observation, Screen, ScreenState
 
 DEFAULT_RULES = {
@@ -15,7 +16,9 @@ DEFAULT_RULES = {
     "claude_ready": r"^\s*❯\s*$",
     "shell_ready": r"^(?:PS\s+[^\r\n>]+>|[A-Za-z]:\\[^\r\n>]*>)\s*$",
     "busy": r"(?i)(esc to (?:interrupt|cancel)|"
-    r"(?:working|thinking|running|正在执行|思考中)\s*[.…(])",
+    r"(?:working|thinking|running|正在执行|思考中)\s*[.…(]|"
+    r"(?m:^[^\w\r\n]*(?:compacting\b|compressing context\b|"
+    r"clearing (?:context|conversation)\b|正在压缩|正在清空)))",
     "approval": r"(?i)(do you want to (?:proceed|allow)|would you like to (?:run|proceed)|"
     r"approve this|allow (?:once|always)|sign in|log in|login required|"
     r"trust this (?:folder|workspace)|确认授权|是否(?:允许|继续)|需要登录)",
@@ -27,6 +30,10 @@ CODEX_MODEL_STATUS = re.compile(
 )
 CODEX_SHORTCUTS = re.compile(r"^(?:← for agents · )?\? for shortcuts(?:\s.*)?$")
 DRAFT_REASON = "verified agent input draft"
+COMMAND_MENU = re.compile(
+    r"(?i)(enter to (?:select|confirm)|esc to (?:cancel|close|go back)|"
+    r"press (?:enter|escape|esc) to|按(?:回车| Enter| Esc).*(?:选择|确认|返回|关闭))"
+)
 
 
 def composer_range(screen, prompt, *, modern=False):
@@ -233,6 +240,36 @@ class Detector:
         # Distinguish historical errors from new errors hidden by a trailing prompt.
         return any(self.rules["error"].search(line) for line in self.new_lines(baseline, current))
 
+    def has_command_menu(self, baseline, current):
+        new = set(self.new_lines(baseline, current))
+        return any(COMMAND_MENU.search(line) for line in current.splitlines()[-8:] if line in new)
+
+    def has_command_response(self, baseline, current, instruction):
+        """Ignore input echo and footer redraws; a reset may only remove old output."""
+        echoed = {line.strip() for line in instruction.splitlines()}
+
+        def content(text):
+            lines = []
+            for line in text.splitlines():
+                line = line.strip()
+                if (
+                    not line
+                    or line.lstrip("›❯> ") in echoed
+                    or line in {"›", "❯", "› Ask Codex to do anything"}
+                    or CODEX_SHORTCUTS.fullmatch(line)
+                    or re.fullmatch(r"(?i)\d+% context left.*", line)
+                ):
+                    continue
+                if CODEX_MODEL_STATUS.fullmatch(line):
+                    line = line.split("·", 1)[0].strip()
+                lines.append(line)
+            return "\n".join(lines)
+
+        before, after = content(baseline), content(current)
+        if resets_context(instruction):
+            return before != after
+        return any(self.new_lines(before, after))
+
     def has_new_completion(self, baseline, current, instruction=""):
         def markers(text):
             # Normalize decoration/spacing; redrawing an old line is not a new completion.
@@ -247,9 +284,7 @@ class Detector:
                     continue
                 match = self.rules["codex_complete"].fullmatch(line)
                 if match:
-                    found.append(
-                        re.sub(r"\s+", "", match.group().strip(" \t─━═-")).casefold()
-                    )
+                    found.append(re.sub(r"\s+", "", match.group().strip(" \t─━═-")).casefold())
             return Counter(found)
 
         before, after = markers(baseline), markers(current)

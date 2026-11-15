@@ -134,11 +134,17 @@ class HookStore:
         body_hash = digest(token_hash + event.model_dump_json())
         with self.store.transaction():
             binding, terminal, cfg = self._binding(token_hash)
+            # A reset may change session_id. Only a fully validated new started event
+            # below may rebind it; other callbacks must still match the current session.
             if (
                 event.project_id != binding["project_id"]
                 or event.agent != binding["agent"]
                 or event.event not in cfg["events"]
-                or (binding["session_id"] and binding["session_id"] != event.session_id)
+                or (
+                    event.event != "started"
+                    and binding["session_id"]
+                    and binding["session_id"] != event.session_id
+                )
                 or Path(event.cwd).resolve() != Path(binding["directory"]).resolve()
             ):
                 raise Conflict("Hook 事件与项目会话不匹配。")
@@ -151,7 +157,7 @@ class HookStore:
                 return json.loads(previous[0]["response"])
             tasks = self.store._rows(
                 "SELECT * FROM tasks WHERE terminal_id=? AND reserved=1 AND status IN "
-                "('SENDING','RUNNING','WAITING_APPROVAL') AND input_kind='task'",
+                "('SENDING','RUNNING','WAITING_APPROVAL')",
                 (terminal["terminal_id"],),
             )
             if not tasks or tasks[0]["agent"] != event.agent:
@@ -262,9 +268,9 @@ class HookStore:
             task = tasks[0] if tasks else None
             if not terminal["present"]:
                 state = "offline"
-            elif task and task["reserved"] and task["status"] in {
-                "NEEDS_MANUAL_CHECK", "CANCELLED"
-            }:
+            elif (
+                task and task["reserved"] and task["status"] in {"NEEDS_MANUAL_CHECK", "CANCELLED"}
+            ):
                 state = "unknown"
             elif task and task["reserved"] and task["status"] not in STOPPED:
                 turn = self.turn(task["task_id"])

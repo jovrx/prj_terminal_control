@@ -1010,11 +1010,15 @@ class FeishuCards:
         elif task["status"] == "COMPLETED":
             elements.append(text_block("任务已完成，点击「查看截图」获取保存的结果画面。"))
         if task["input_kind"] == "command":
-            elements.append(
-                text_block(
-                    "仅确认命令已发送，不代表命令执行成功。请查看截图核对；菜单需在终端操作。"
-                )
-            )
+            if task["status"] == "COMPLETED":
+                notice = "命令已完成，已确认终端稳定回到可输入状态。"
+            elif task["status"] == "COMMAND_SENT":
+                notice = "仅确认命令已发送，不代表命令执行成功。请查看截图核对；菜单需在终端操作。"
+            elif task["status"] in {"FAILED", "TIMEOUT", "NEEDS_MANUAL_CHECK", "CANCELLED"}:
+                notice = "命令未确认完成，请查看截图并检查终端。"
+            else:
+                notice = "正在跟踪命令响应，返回稳定输入状态后通知完成；菜单需在终端操作。"
+            elements.append(text_block(notice))
         elements.extend(
             actions(
                 button("查看截图", token, "screenshot"),
