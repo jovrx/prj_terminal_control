@@ -873,6 +873,16 @@ class Store:
                 (app_id, terminal_id, agent),
             )
 
+    def clear_feishu_terminal(self, app_id, *, expected):
+        with self.transaction():
+            if not expected or self.feishu_terminal(app_id) != expected:
+                raise Conflict("固定终端已变化，请重新点击「解绑终端」。")
+            self.db.execute("DELETE FROM feishu_terminal_targets WHERE app_id=?", (app_id,))
+            self.db.execute(
+                "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",
+                (app_id,),
+            )
+
     def feishu_bound(self, app_id, user_id, chat_id):
         return bool(
             self._rows(

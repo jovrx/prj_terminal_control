@@ -450,6 +450,42 @@ class FeishuCards:
         fixed = self.store.feishu_terminal(settings.app_id)
         return not fixed or all(context.get(key) == fixed[key] for key in ("terminal_id", "agent"))
 
+    def _unbind_confirmation(self, settings, user_id, chat_id):
+        fixed = self.store.feishu_terminal(settings.app_id)
+        token = self._context(
+            settings,
+            user_id,
+            chat_id,
+            kind="unbind_confirmation",
+            fixed_terminal=fixed,
+        )
+        if not fixed:
+            return card(
+                "尚未绑定终端",
+                [
+                    text_block("此机器人当前没有固定终端。可点击聊天底部「绑定终端」选择。"),
+                    row(button("返回控制台", token, "console")),
+                ],
+            )
+        try:
+            name = self._terminal_name(self.store.get_terminal(fixed["terminal_id"]))
+        except NotFound:
+            name = fixed["terminal_id"]
+        return card(
+            "确认解绑终端",
+            [
+                text_block(f"当前固定终端：{name}\n终端 ID：{fixed['terminal_id']}"),
+                text_block(
+                    "仅解除此机器人的固定终端关系。终端继续运行，已提交任务与结果通知保留。"
+                ),
+                row(
+                    button("确认解绑", token, "unbind_terminal", type="danger"),
+                    button("取消", token, "cancel_unbind"),
+                ),
+            ],
+            "orange",
+        )
+
     def _target(self, terminal_id, agent):
         target = next(
             (r for r in self.store.list_terminals() if r["terminal_id"] == terminal_id), None
@@ -779,6 +815,22 @@ class FeishuCards:
                 return response("卡片已过期或此私聊未获授权，请发送「终端」重新打开。", error=True)
             if operation == "console":
                 return response("控制台已刷新", self._console(settings, user_id, chat_id))
+            if operation in {"unbind_terminal", "cancel_unbind"}:
+                if context.get("kind") != "unbind_confirmation":
+                    raise ValueError("wrong unbind context")
+                if operation == "cancel_unbind":
+                    self.store.db.execute(
+                        "DELETE FROM feishu_card_contexts WHERE token=?", (token,)
+                    )
+                    return response("已取消解绑", self._console(settings, user_id, chat_id))
+                self.store.clear_feishu_terminal(
+                    settings.app_id,
+                    expected=context.get("fixed_terminal"),
+                )
+                for key in list(self.chat.conversations):
+                    if key[0] == settings.app_id:
+                        del self.chat.conversations[key]
+                return response("已解绑终端", self._console(settings, user_id, chat_id))
             if operation == "change_fixed":
                 return response(
                     "请选择新的固定终端",
@@ -789,7 +841,9 @@ class FeishuCards:
                     raise ValueError("wrong pin context")
                 target = self._target(context["terminal_id"], context["agent"])
                 self.store.set_feishu_terminal(
-                    settings.app_id, target["terminal_id"], target["agent"],
+                    settings.app_id,
+                    target["terminal_id"],
+                    target["agent"],
                     expected=context.get("fixed_terminal"),
                 )
                 return response(
@@ -806,10 +860,16 @@ class FeishuCards:
                 page = value.get("page", 0)
                 if not isinstance(page, int) or isinstance(page, bool):
                     raise ValueError("invalid page")
-                return response("终端列表已刷新", self._listing(
-                    settings, user_id, chat_id, page,
-                    replace_fixed=context.get("replace_fixed", False),
-                ))
+                return response(
+                    "终端列表已刷新",
+                    self._listing(
+                        settings,
+                        user_id,
+                        chat_id,
+                        page,
+                        replace_fixed=context.get("replace_fixed", False),
+                    ),
+                )
             if operation == "rescan":
                 if context.get("kind") not in {"list", "workspace", "result"}:
                     raise ValueError("wrong rescan context")
@@ -916,7 +976,9 @@ class FeishuCards:
                 target = self._target(terminal_id, agent)
                 if context.get("replace_fixed"):
                     self.store.set_feishu_terminal(
-                        settings.app_id, terminal_id, agent,
+                        settings.app_id,
+                        terminal_id,
+                        agent,
                         expected=context.get("fixed_terminal"),
                     )
                 key = (settings.app_id, user_id, chat_id)
@@ -1147,18 +1209,27 @@ class FeishuCards:
             )
 
     def handle_menu(self, settings, header, event):
-        if event.get("event_key") not in {"terminal_console", "terminal_tasks"}:
+        event_key = event.get("event_key")
+        if event_key not in {
+            "terminal_console",
+            "terminal_tasks",
+            "terminal_bind",
+            "terminal_unbind",
+        }:
             return {"ignored": True}
         try:
             user_id = event["operator"]["operator_id"]["open_id"]
             chat_id = self.store.feishu_private_chat(settings.app_id, user_id)
             if not chat_id:
                 return {"ignored": True}
-            content = (
-                self._recent(settings, user_id, chat_id)
-                if event["event_key"] == "terminal_tasks"
-                else self._console(settings, user_id, chat_id)
-            )
+            if event_key == "terminal_bind":
+                content = self._listing(settings, user_id, chat_id, replace_fixed=True)
+            elif event_key == "terminal_unbind":
+                content = self._unbind_confirmation(settings, user_id, chat_id)
+            elif event_key == "terminal_tasks":
+                content = self._recent(settings, user_id, chat_id)
+            else:
+                content = self._console(settings, user_id, chat_id)
             self.send(
                 settings,
                 "",

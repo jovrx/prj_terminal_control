@@ -40,6 +40,146 @@ def choose(cards, settings, content, terminal_id):
     })
 
 
+def menu(context, key, *, user="ou_owner"):
+    _, _, settings, cards, outgoing = context
+    before = len(outgoing)
+    result = cards.handle_menu(
+        settings,
+        {"event_id": "terminal-menu"},
+        {
+            "operator": {"operator_id": {"open_id": user}},
+            "event_key": key,
+        },
+    )
+    if len(outgoing) == before:
+        return result, None
+    return result, outgoing[-1][2]["card"]
+
+
+def test_bind_menu_selects_a_persistent_terminal_directly(cards_context):
+    store, target, settings, cards, _ = cards_context
+    result, listing = menu(cards_context, "terminal_bind")
+    assert result == {"handled": True}
+    assert store.feishu_terminal(settings.app_id) is None
+    selected = choose(cards, settings, listing, target)
+    assert selected["toast"]["type"] == "success"
+    assert store.feishu_terminal(settings.app_id) == {"terminal_id": target, "agent": "codex"}
+    second = add_terminal(store)
+    _, listing = menu(cards_context, "terminal_bind")
+    choose(cards, settings, listing, second)
+    assert store.feishu_terminal(settings.app_id) == {"terminal_id": second, "agent": "claude"}
+
+
+def test_unbind_menu_requires_confirmation_and_preserves_authorization_and_tasks(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    old = pin(cards_context)
+    submitted = cards.chat.handle(
+        settings, "ou_owner", "oc_private", "p2p", "before-unbind", "om_before", "任务：检查代码"
+    )
+    task_before = store.get_task(submitted["task_id"])
+    _, confirmation = menu(cards_context, "terminal_unbind")
+    assert store.feishu_terminal(settings.app_id)["terminal_id"] == target
+    result = click(cards, settings, confirmation, "确认解绑")
+    assert result["toast"]["type"] == "success"
+    assert store.feishu_terminal(settings.app_id) is None
+    assert store.feishu_bound(settings.app_id, "ou_owner", "oc_private")
+    assert store.get_task(submitted["task_id"]) == task_before
+    assert store.feishu_task_route(submitted["task_id"])["app_id"] == settings.app_id
+    assert click(cards, settings, old, "回车")["toast"]["type"] == "error"
+    cards.chat.handle(
+        settings, "ou_owner", "oc_private", "p2p", "after-unbind", "om_after", "任务：不得发送"
+    )
+    assert len(store.list_tasks()) == 1
+    assert "请先发送" in outgoing[-1][2]
+
+
+def test_old_unbind_confirmation_cannot_remove_replacement(cards_context):
+    store, _, settings, cards, _ = cards_context
+    old = pin(cards_context)
+    _, confirmation = menu(cards_context, "terminal_unbind")
+    second = add_terminal(store)
+    listing = click(cards, settings, old, "更换固定终端")["card"]["data"]
+    choose(cards, settings, listing, second)
+    assert click(cards, settings, confirmation, "确认解绑")["toast"]["type"] == "error"
+    assert store.feishu_terminal(settings.app_id)["terminal_id"] == second
+
+
+def test_cancel_unbind_invalidates_confirmation(cards_context):
+    store, target, settings, cards, _ = cards_context
+    pin(cards_context)
+    _, confirmation = menu(cards_context, "terminal_unbind")
+    assert click(cards, settings, confirmation, "取消")["toast"]["type"] == "success"
+    assert click(cards, settings, confirmation, "确认解绑")["toast"]["type"] == "error"
+    assert store.feishu_terminal(settings.app_id)["terminal_id"] == target
+
+
+def test_unbind_closed_terminal_preserves_other_bot_and_survives_restart(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    pin(cards_context)
+    other = settings.model_copy(update={"app_id": "cli_other"})
+    store.bind_feishu(other.app_id, "ou_owner", "oc_private")
+    other_workspace = click(cards, other, panel(cards, other, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, other, other_workspace, "固定到此机器人")
+    store.sync_windows([])
+    _, confirmation = menu(cards_context, "terminal_unbind")
+    assert click(cards, settings, confirmation, "确认解绑")["toast"]["type"] == "success"
+    assert store.feishu_terminal(other.app_id)["terminal_id"] == target
+    # Other robots' cards retain their authorization even when their terminal is closed.
+    assert click(cards, other, other_workspace, "最近任务")["toast"]["type"] == "success"
+    restarted = Store(store.db.execute("PRAGMA database_list").fetchone()[2])
+    try:
+        assert restarted.feishu_terminal(settings.app_id) is None
+        assert restarted.feishu_bound(settings.app_id, "ou_owner", "oc_private")
+        assert restarted.feishu_terminal(other.app_id)["terminal_id"] == target
+    finally:
+        restarted.close()
+
+
+def test_unbind_menu_without_target_only_explains_current_state(cards_context):
+    store, _, settings, _, _ = cards_context
+    result, content = menu(cards_context, "terminal_unbind")
+    assert result == {"handled": True}
+    assert content["header"]["title"]["content"] == "尚未绑定终端"
+    assert "确认解绑" not in [b["text"]["content"] for b in buttons(content)]
+    assert store.feishu_bound(settings.app_id, "ou_owner", "oc_private")
+
+
+def test_bind_menu_rejects_shell_until_agent_is_recognized(cards_context):
+    store, target, settings, cards, _ = cards_context
+    store.observation(target, Observation(Agent.SHELL, ScreenState.READY, 0.99, "shell"))
+    _, listing = menu(cards_context, "terminal_bind")
+    assert choose(cards, settings, listing, target)["toast"]["type"] == "error"
+    assert store.feishu_terminal(settings.app_id) is None
+
+
+@pytest.mark.parametrize("key", ["terminal_bind", "terminal_unbind"])
+def test_terminal_binding_menus_ignore_unauthorized_users(cards_context, key):
+    pin(cards_context)
+    assert menu(cards_context, key, user="ou_intruder") == ({"ignored": True}, None)
+
+
+@pytest.mark.parametrize("invalid", ["wrong_owner", "expired", "revoked"])
+def test_unbind_confirmation_rechecks_authorization(cards_context, invalid):
+    store, _, settings, cards, _ = cards_context
+    pin(cards_context)
+    _, confirmation = menu(cards_context, "terminal_unbind")
+    if invalid == "expired":
+        cards.clock = lambda: 10**12
+    elif invalid == "revoked":
+        store.db.execute("DELETE FROM feishu_bindings WHERE app_id=?", (settings.app_id,))
+    result = click(
+        cards,
+        settings,
+        confirmation,
+        "确认解绑",
+        user="ou_intruder" if invalid == "wrong_owner" else "ou_owner",
+    )
+    assert result["toast"]["type"] == "error"
+    assert store.feishu_terminal(settings.app_id) is not None
+
+
 def test_fixed_terminal_survives_restart_and_routes_menu_and_text(cards_context):
     store, target, settings, _, _ = cards_context
     pinned = pin(cards_context)
