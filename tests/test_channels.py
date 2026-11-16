@@ -284,6 +284,42 @@ def test_title_changes_keep_selection_but_reused_windows_do_not(channels):
     assert service.handle("qq", message("截图", "reused"))["rejected"]
 
 
+@pytest.mark.parametrize("outcome", ["requested", "rejected", "uncertain"])
+def test_close_confirmation_reports_actual_outcome_and_does_not_repeat(channels, outcome):
+    import re
+
+    from terminal_agent.windows import CloseUncertain
+
+    service, store, manager = channels
+    bind(service)
+    service.handle("qq", message("终端", "list"))
+    service.handle("qq", message("选择 1", "select"))
+    attempts = []
+
+    def close(window):
+        attempts.append(window)
+        if outcome == "rejected":
+            raise InputError("unsafe window")
+        if outcome == "uncertain":
+            raise CloseUncertain("unknown native result")
+
+    manager.backend.close_terminal = close
+    service.handle("qq", message("关闭终端", "close"))
+    prompt = store._rows("SELECT text FROM channel_outbox ORDER BY id DESC LIMIT 1")[0]["text"]
+    code = re.search(r"确认 ([A-F0-9]{6})", prompt)[1]
+    result = service.handle("qq", message("确认 " + code, "confirm"))
+    assert result["close_status"] == outcome
+    reply = store._rows("SELECT text FROM channel_outbox ORDER BY id DESC LIMIT 1")[0]["text"]
+    request = store._rows("SELECT * FROM terminal_close_requests")[0]
+    if outcome == "requested":
+        assert "已发送关闭请求" in reply
+    else:
+        assert request["error"] in reply
+        assert result["rejected" if outcome == "rejected" else "uncertain"]
+    assert service.handle("qq", message("确认 " + code, "confirm"))["duplicate"]
+    assert len(attempts) == 1
+
+
 def test_long_unicode_replies_are_split_without_losing_content(channels):
     service, store, _ = channels
     text = "中文🙂" * 900

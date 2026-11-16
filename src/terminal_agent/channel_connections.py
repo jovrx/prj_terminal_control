@@ -1,12 +1,9 @@
 """Bounded background receive loops; each instance belongs to one credential generation."""
 
 import json
-import queue
 import threading
-import time
 from urllib.parse import quote, urlsplit
 
-from .channel_models import IncomingMessage
 from .channel_transports import checked, make_client, normalize_dingtalk
 
 DING_TOPIC = "/v1.0/im/bot/messages/get"
@@ -70,24 +67,9 @@ class ChannelConnection:
         self.state("connected")
         try:
             while not self.stop.is_set():
-                try:
-                    msg = transport.wcf.get_msg(block=True)
-                except queue.Empty:
-                    with transport.lock:
-                        if not transport.wcf.is_login():
-                            raise RuntimeError("微信已退出登录") from None
-                    continue
-                if msg.from_self() or not msg.is_text() or abs(time.time() - msg.ts) > 300:
-                    continue
-                private = not msg.from_group()
-                event = IncomingMessage(
-                    str(msg.id),
-                    msg.sender,
-                    msg.sender if private else msg.roomid,
-                    msg.content,
-                    private,
-                )
-                self.service.handle("wechat", event, generation=self.generation)
+                event = transport.receive()
+                if event is not None:
+                    self.service.handle("wechat", event, generation=self.generation)
         finally:
             transport.close()
 

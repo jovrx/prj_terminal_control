@@ -1,11 +1,10 @@
 import json
-import time
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from terminal_agent.channel_connections import DING_TOPIC, ChannelConnection
+from terminal_agent.channel_models import IncomingMessage
 from terminal_agent.channel_settings import ChannelSettings
 from terminal_agent.channel_transports import DingTalkTransport, WecomTransport
 
@@ -150,13 +149,13 @@ def test_dingtalk_stream_receives_and_acknowledges_platform_frames(channels, mon
     )
 
 
-def test_wechat_bridge_receive_filters_own_messages_and_preserves_private_route(channels):
+def test_wechat_bridge_receive_preserves_private_route(channels):
     service, store, _ = channels
     service.update("wechat", {"enabled": True, "allowed_users": ["wxid_user"]})
     connection = ChannelConnection(
         service, "wechat", service.configs["wechat"], service.generations["wechat"]
     )
-    queue = [True, False]
+    events = [None, IncomingMessage("other", "wxid_user", "wxid_user", "终端")]
 
     class Bridge:
         def connect(self):
@@ -165,24 +164,11 @@ def test_wechat_bridge_receive_filters_own_messages_and_preserves_private_route(
         def close(self):
             pass
 
-        @property
-        def wcf(self):
-            return self
-
-        def get_msg(self, block):
-            own = queue.pop(0)
-            if not queue:
+        def receive(self):
+            event = events.pop(0)
+            if not events:
                 connection.stop.set()
-            return SimpleNamespace(
-                id="self" if own else "other",
-                ts=time.time(),
-                sender="wxid_user",
-                roomid="",
-                content="终端",
-                from_self=lambda: own,
-                is_text=lambda: True,
-                from_group=lambda: False,
-            )
+            return event
 
     service.transports["wechat"] = Bridge()
     connection.transport = service.transports["wechat"]

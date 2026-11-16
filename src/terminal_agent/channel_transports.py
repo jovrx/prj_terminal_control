@@ -4,18 +4,16 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import struct
-import tempfile
 import threading
 import time
-from pathlib import Path
 
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .channel_models import IncomingMessage
+from .wechat_bridge import WechatTransport
 
 
 def checked(response):
@@ -240,50 +238,6 @@ class WecomTransport:
             except Exception:
                 self.expires = 0
                 raise
-
-
-class WechatTransport:
-    def __init__(self, settings):
-        self.settings, self.wcf = settings, None
-        self.lock = threading.RLock()
-
-    def connect(self):
-        # Remote mode connects to an already running local bridge; it never injects a DLL.
-        from wcferry import Wcf
-
-        with self.lock:
-            if self.wcf:
-                self.close()
-            self.wcf = Wcf(host="127.0.0.1", port=self.settings.bridge_port, block=False)
-            if not self.wcf.is_login():
-                raise RuntimeError("请先在微信客户端登录")
-            if self.settings.app_id and self.wcf.get_self_wxid() != self.settings.app_id:
-                raise RuntimeError("微信登录账号与配置的机器人微信 ID 不匹配")
-            if not self.wcf.enable_receiving_msg():
-                raise RuntimeError("微信桥接未能启用消息接收")
-
-    def send(self, route, text, image=None):
-        with self.lock:
-            if not self.wcf:
-                raise RuntimeError("个人微信桥接未连接")
-            if image:
-                descriptor, filename = tempfile.mkstemp(suffix=".png", prefix="terminal-agent-")
-                try:
-                    with os.fdopen(descriptor, "wb") as output:
-                        output.write(image)
-                    result = self.wcf.send_image(filename, route["chat_id"])
-                finally:
-                    Path(filename).unlink(missing_ok=True)
-            else:
-                result = self.wcf.send_text(text, route["chat_id"])
-            if result != 0:
-                raise RuntimeError("微信桥接发送失败")
-
-    def close(self):
-        with self.lock:
-            if self.wcf:
-                self.wcf.cleanup()
-                self.wcf = None
 
 
 def build_transport(channel, settings, client):

@@ -407,12 +407,24 @@ class ChannelService:
                     guard=lambda: self.authorized(channel, route),
                 )
             elif operation == "关闭终端":
-                self.manager.close_terminal(
+                request = self.manager.close_terminal(
                     target_id,
                     self.request_id(channel, message),
                     session["identity"],
                     guard=lambda: self.authorized(channel, route),
                 )
+                status = request["status"]
+                result["close_status"] = status
+                if status == "rejected":
+                    return request["error"], result | {"rejected": True}, image
+                if status in {"pending", "uncertain"}:
+                    return (
+                        request["error"] or "关闭结果尚未确认，请在电脑上检查；不会自动重试。",
+                        result | {"uncertain": True},
+                        image,
+                    )
+                reply = "终端已关闭。" if status == "closed" else "已发送关闭请求，请等待窗口关闭。"
+                return reply, result, image
             elif not pending["task_id"]:
                 raise Conflict("当前终端没有任务占用。")
             elif operation == "取消跟踪":
