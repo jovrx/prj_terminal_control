@@ -218,14 +218,23 @@ class Store:
     @contextmanager
     def transaction(self):
         with self.lock:
-            self.db.execute("BEGIN IMMEDIATE")
+            # Channel receipt, task creation and reply routing must commit atomically.
+            savepoint = "nested_" + uuid.uuid4().hex if self.db.in_transaction else None
+            self.db.execute(f"SAVEPOINT {savepoint}" if savepoint else "BEGIN IMMEDIATE")
             try:
                 yield
             except BaseException:
-                self.db.rollback()
+                if savepoint:
+                    self.db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    self.db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                else:
+                    self.db.rollback()
                 raise
             else:
-                self.db.commit()
+                if savepoint:
+                    self.db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                else:
+                    self.db.commit()
 
     def close(self):
         with self.lock:

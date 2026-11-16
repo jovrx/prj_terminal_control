@@ -850,6 +850,69 @@ test('channels menu separates Feishu from runtime settings and survives reload',
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 
+test('new message channels preserve drafts, save secrets and show binding commands', async ({
+  page,
+}) => {
+  await backend(page)
+  const changes: Record<string, unknown>[] = []
+  const config = {
+    enabled: false,
+    app_id: '',
+    agent_id: '',
+    bridge_url: 'http://127.0.0.1:3000',
+    bridge_port: 10086,
+    allowed_users: [],
+    allowed_chats: [],
+    configured: false,
+    app_secret_configured: false,
+    access_token_configured: false,
+    verification_token_configured: false,
+    encrypt_key_configured: false,
+  }
+  const settings = Object.fromEntries(
+    ['dingtalk', 'qq', 'wechat', 'wecom'].map((id) => [id, { ...config }]),
+  )
+  await page.route('**/api/channels/**', async (route) => {
+    const channel = new URL(route.request().url()).pathname.split('/')[3]!
+    if (route.request().method() === 'PATCH') {
+      const body = route.request().postDataJSON()
+      changes.push(body)
+      Object.assign(settings[channel]!, body, { app_secret_configured: true })
+      return route.fulfill({ json: { settings, status: {} } })
+    }
+    if (route.request().url().endsWith('/pairing'))
+      return route.fulfill({ json: { command: '绑定 ABCDEF123456' } })
+    return route.fulfill({
+      json: { settings: settings[channel], status: { state: 'disabled', paired_count: 0 } },
+    })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  for (const name of ['钉钉', 'QQ', '个人微信', '企业微信']) {
+    await page.getByRole('tab', { name, exact: true }).click()
+    await expect(page.getByRole('heading', { name: `${name}接入配置` })).toBeVisible()
+  }
+  await page.getByRole('tab', { name: '钉钉', exact: true }).click()
+  await page.getByLabel('Client ID / AppKey').fill('draft-app')
+  await page.getByLabel('Client Secret / AppSecret', { exact: true }).fill('write-only-secret')
+  await page.getByRole('tab', { name: 'QQ', exact: true }).click()
+  await page.getByRole('tab', { name: '钉钉', exact: true }).click()
+  await expect(page.getByLabel('Client ID / AppKey')).toHaveValue('draft-app')
+  await page.getByText('启用渠道', { exact: true }).click()
+  await page.getByRole('button', { name: '保存渠道配置', exact: true }).click()
+  await expect(page.getByText('渠道配置已保存。', { exact: true })).toBeVisible()
+  expect(changes[0]).toMatchObject({
+    enabled: true,
+    app_id: 'draft-app',
+    app_secret: 'write-only-secret',
+  })
+  await expect(page.getByLabel('Client Secret / AppSecret', { exact: true })).toHaveValue('')
+  await page.getByRole('button', { name: '生成绑定码', exact: true }).click()
+  await expect(page.getByLabel('绑定命令', { exact: true })).toHaveValue('绑定 ABCDEF123456')
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+})
+
 test('legacy Feishu bookmark opens channels after authentication', async ({ page }) => {
   await backend(page)
   await page.goto('/#feishu-configuration')

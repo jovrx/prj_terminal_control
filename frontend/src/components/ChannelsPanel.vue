@@ -48,6 +48,7 @@ function selectTab(index: number) {
         <component
           :is="activeChannel.component"
           :key="activeChannel.id"
+          v-bind="activeChannel.props"
           :data="data"
           :online="online"
           :has-active-tasks="hasActiveTasks"

@@ -12,6 +12,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
+from .channel_api import channel_router
+from .channel_runtime import ChannelService
 from .config import Settings
 from .console import SettingsPatch, apply_overrides, public_settings, update_settings
 from .feishu import EventError
@@ -63,6 +65,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     )
     fleet = FeishuFleet(settings, store, manager, FeishuWebsocket)
     notifier = fleet.get("default").notifier
+    channels = ChannelService(store, manager)
 
     def flush_notifications():
         fleet.flush_notifications()
@@ -87,6 +90,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                 (manager.tick, lambda: settings.poll_seconds),
                 (flush_notifications, lambda: 1),
                 (fleet.tick, lambda: 0.5),
+                (channels.tick, lambda: 1),
             ):
                 thread = threading.Thread(
                     target=run_worker, args=(operation, interval, stop), daemon=True
@@ -103,6 +107,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             for thread in workers:
                 await asyncio.to_thread(thread.join)
             await asyncio.to_thread(fleet.close)
+            await asyncio.to_thread(channels.close)
             if owns_store:
                 store.close()
             if instance_lock:
@@ -112,6 +117,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     app.state.manager, app.state.store = manager, store
     app.state.notifier = notifier
     app.state.feishu_fleet = fleet
+    app.state.channels = channels
     bearer = HTTPBearer(auto_error=False)
 
     def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -141,6 +147,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         return {"status": "ok"}
 
     protected = [Depends(authorize)]
+    app.include_router(channel_router(channels, protected))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request, exc):
@@ -213,6 +220,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                 for key in ("state", "last_event", "paired_count", "reply_failed")
             },
             "feishu_connections": connections,
+            "channels": channels.status(),
         }
 
     @app.get("/api/terminals", dependencies=protected)

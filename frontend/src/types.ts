@@ -144,6 +144,9 @@ export interface Audit {
   detail: string
 }
 export interface RuntimeStatus {
+  channels?: Partial<
+    Record<import('./channelTypes').MessageChannelId, import('./channelTypes').MessageChannelStatus>
+  >
   feishu_connection?: {
     state: string
     last_event: string
