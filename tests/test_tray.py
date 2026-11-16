@@ -37,6 +37,59 @@ def test_tray_attaches_existing_authenticated_service_without_owning_or_stopping
     assert tray.snapshot().state == "stopped"
 
 
+def test_tray_receives_saved_appearance_from_service_and_updates_on_refresh():
+    selected = {"theme": "termlooper"}
+
+    def handler(request):
+        response = running(request)
+        return httpx.Response(200, json=response.json() | {"appearance": selected.copy()})
+
+    tray = controller(handler)
+    tray.connect()
+    assert tray.theme() == "termlooper"
+    selected["theme"] = "purple"
+    tray.refresh()
+    assert tray.theme() == "purple"
+    tray.close()
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Win32 tray icons")
+def test_native_tray_reloads_logo_icon_only_on_theme_change_and_releases_previous(monkeypatch):
+    import win32gui
+
+    from terminal_agent.tray import TrayStatus
+    from terminal_agent.tray_windows import WindowsTray
+
+    selected = ["termlooper"]
+    managed = SimpleNamespace(
+        snapshot=lambda: TrayStatus("running", False), theme=lambda: selected[0]
+    )
+    icon = WindowsTray(managed)
+    notifications = []
+    released = []
+    destroy = win32gui.DestroyIcon
+    monkeypatch.setattr(win32gui, "Shell_NotifyIcon", lambda *args: notifications.append(args))
+
+    def release(handle):
+        released.append(handle)
+        destroy(handle)
+
+    monkeypatch.setattr(win32gui, "DestroyIcon", release)
+    try:
+        icon.show_icon(add=True)
+        first = icon.icon
+        icon.show_icon()
+        assert icon.icon == first and released == []
+        selected[0] = "purple"
+        icon.show_icon()
+        assert icon.icon != first and released == [first]
+        assert icon.icon_theme == "purple"
+        assert all("TermLooper" in args[1][-1] for args in notifications)
+    finally:
+        if icon.icon:
+            destroy(icon.icon)
+
+
 @pytest.mark.parametrize("response", [401, 403, 404, 500, "timeout", "wrong_service"])
 def test_tray_refuses_duplicate_service_on_auth_errors_timeouts_or_wrong_server(response):
     def handler(request):

@@ -193,8 +193,8 @@ function retry() {
     <div v-else class="app-shell">
       <aside class="sidebar">
         <a class="brand" href="/#overview" @click.prevent="view = 'overview'"
-          ><span class="brand-icon"><TerminalSquare :size="23" /></span
-          ><span>Terminal<span class="brand-light"> Agent</span></span></a
+          ><img class="brand-icon" src="/assets/termlooper-logo.png" alt="TermLooper Logo" />
+          <span>Term<span class="brand-light">Looper</span></span></a
         >
         <div class="workspace-label">
           <span class="workspace-initial">L</span>
@@ -245,7 +245,7 @@ function retry() {
             工作空间<ChevronRight :size="13" /><span>{{ titles[view] }}</span>
           </div>
           <div class="topbar-right">
-            <ThemePicker />
+            <ThemePicker :request="request" />
             <span class="live-connection" :class="{ disconnected: !online }"
               ><span class="live-dot"></span>{{ online ? '服务在线' : '连接异常' }}</span
             ><span class="topbar-separator"></span
@@ -495,7 +495,7 @@ function retry() {
           />
           <footer class="page-footer">
             <span><ShieldCheck :size="13" /> 本地运行 · 保留 Agent 原有权限确认</span
-            ><span>Terminal Agent <span class="footer-version">v0.1.0</span></span>
+            ><span>TermLooper <span class="footer-version">v0.1.0</span></span>
           </footer>
         </main>
       </div>

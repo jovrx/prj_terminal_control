@@ -189,8 +189,7 @@ button svg,
   width: 35px;
   height: 35px;
   border-radius: 10px;
-  background: var(--tone-a6e0bd, #a6e0bd);
-  color: var(--tone-183b2b, #183b2b);
+  object-fit: contain;
 }
 .brand-light {
   font-weight: 400;
@@ -2856,7 +2855,7 @@ button svg,
   flex-shrink: 0;
 }
 .theme-picker select {
-  max-width: 116px;
+  max-width: 205px;
   border: 1px solid var(--el-border-color);
   border-radius: 7px;
   padding: 6px 8px;
@@ -2932,6 +2931,19 @@ button svg,
 :root.dark .welcome-terminal-bar,
 :root.dark .welcome-terminal small {
   color: #a8bbaa;
+}
+:root[data-theme='termlooper'] .workspace-welcome {
+  background: linear-gradient(115deg, #102b42, #14243b);
+  border-color: #23465f;
+}
+:root[data-theme='termlooper'] .welcome-terminal {
+  background: #101c2e;
+  border-color: #31536c;
+}
+:root[data-theme='termlooper'] .welcome-terminal small,
+:root[data-theme='termlooper'] .welcome-terminal-bar span,
+:root[data-theme='termlooper'] .welcome-terminal-bar svg {
+  color: #a4b8ca;
 }
 .task-pool-panel {
   padding: 24px;

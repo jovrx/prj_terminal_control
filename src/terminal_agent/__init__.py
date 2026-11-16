@@ -1,1 +1,1 @@
-"""Windows Terminal AI Agent manager."""
+"""TermLooper local terminal automation."""

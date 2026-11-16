@@ -86,7 +86,7 @@ def update_settings(settings, manager, store, patch):
             raise HTTPException(422, errors) from exc
         detector = Detector(candidate.detector_rules)
         values = {key: getattr(candidate, key) for key in EDITABLE_KEYS}
-        store.save_runtime_settings(values)
+        store.save_runtime_settings(store.get_runtime_settings() | values)
         apply_overrides(settings, values)
         manager.settings = settings
         manager.detector = detector

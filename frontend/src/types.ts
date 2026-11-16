@@ -198,6 +198,7 @@ export type ShortcutCatalogs = Record<
 >
 
 export interface Preferences {
+  appearance?: { theme: string }
   agents?: InstalledAgent[]
   feishu_bots?: FeishuBot[]
   editable: EditableSettings

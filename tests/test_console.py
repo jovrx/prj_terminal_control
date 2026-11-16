@@ -161,3 +161,36 @@ def test_runtime_override_storage_contains_no_credentials(console):
     stored = json.dumps(store.get_runtime_settings())
     assert "timeout_seconds" in stored
     assert "private" not in stored and "token" not in stored
+
+
+def test_shared_appearance_is_authenticated_validated_and_survives_runtime_updates(console):
+    client, store, manager = console
+    assert client.get("/api/appearance").json() == {"theme": "termlooper"}
+    assert client.patch("/api/appearance", json={"theme": "blue"}).status_code == 401
+    assert (
+        client.patch("/api/appearance", headers=AUTH, json={"theme": "invalid"}).status_code == 422
+    )
+    assert client.patch("/api/appearance", headers=AUTH, json={"theme": "purple"}).json() == {
+        "theme": "purple"
+    }
+    client.patch("/api/settings", headers=AUTH, json={"timeout_seconds": 120})
+    assert client.get("/api/status", headers=AUTH).json()["appearance"] == {"theme": "purple"}
+    with TestClient(
+        create_app(manager.settings, store=store, manager=manager, background=False)
+    ) as restarted:
+        assert restarted.get("/api/appearance").json() == {"theme": "purple"}
+    assert store.get_runtime_settings()["timeout_seconds"] == 120
+
+
+def test_appearance_can_change_during_active_task_without_changing_runtime_settings(console):
+    client, store, _ = console
+    terminal = store.list_terminals()[0]
+    store.create_task(
+        TaskRequest(terminal_id=terminal["terminal_id"], agent="codex", instruction="x")
+    )
+    assert client.patch("/api/appearance", headers=AUTH, json={"theme": "dark"}).status_code == 200
+    assert len(store.active_tasks()) == 1
+    assert (
+        client.patch("/api/settings", headers=AUTH, json={"timeout_seconds": 120}).status_code
+        == 409
+    )

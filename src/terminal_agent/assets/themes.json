@@ -1,0 +1,32 @@
+{
+  "termlooper": {
+    "label": "TermLooper · 深海青蓝", "hue": 200, "dark": true,
+    "background": "#111c2c", "text": "#e5f1fa", "muted": "#a4b8ca",
+    "accent": "#39cbe7", "hover": "#20354b", "primary": "#087b9e", "danger": "#ff9b9b"
+  },
+  "light": {
+    "label": "浅色绿", "hue": 142, "dark": false,
+    "background": "#ffffff", "text": "#26302d", "muted": "#656e75",
+    "accent": "#326b45", "hover": "#eaf4ee", "primary": "#287b57", "danger": "#b44343"
+  },
+  "dark": {
+    "label": "深色", "hue": 150, "dark": true,
+    "background": "#17231e", "text": "#e5efe9", "muted": "#adbdaf",
+    "accent": "#8dce9d", "hover": "#263c31", "primary": "#287b57", "danger": "#ff9b9b"
+  },
+  "blue": {
+    "label": "海蓝", "hue": 212, "dark": false,
+    "background": "#f7faff", "text": "#243449", "muted": "#61748c",
+    "accent": "#2462a0", "hover": "#e7f0fb", "primary": "#2865a5", "danger": "#b44343"
+  },
+  "purple": {
+    "label": "暮紫", "hue": 270, "dark": false,
+    "background": "#fcf9ff", "text": "#38294b", "muted": "#79658d",
+    "accent": "#7944a8", "hover": "#f1e8fa", "primary": "#7944a8", "danger": "#b44343"
+  },
+  "sand": {
+    "label": "暖砂", "hue": 35, "dark": false,
+    "background": "#fffaf3", "text": "#453626", "muted": "#806f5c",
+    "accent": "#886026", "hover": "#f5ecdd", "primary": "#886026", "danger": "#b44343"
+  }
+}

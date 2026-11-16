@@ -1,4 +1,5 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { syncTheme, themeRevision } from './theme'
 import type {
   Preferences,
   Project,
@@ -105,6 +106,7 @@ export function useConsole() {
     if (refreshingEpoch === generation || !token.value) return
     const epoch = generation
     refreshingEpoch = epoch
+    const appearanceRevision = themeRevision()
     try {
       const [windows, records, status, config, groups, starts, pool] = await Promise.all([
         request<Terminal[]>('/api/terminals'),
@@ -120,6 +122,7 @@ export function useConsole() {
       tasks.value = records
       runtime.value = status
       preferences.value = config
+      syncTheme(config.appearance, appearanceRevision)
       projects.value = groups
       launches.value = starts
       taskPool.value = pool

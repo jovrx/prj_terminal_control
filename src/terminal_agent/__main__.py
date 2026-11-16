@@ -25,7 +25,7 @@ def configure_logging(*, console=True):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Windows Terminal AI Agent manager")
+    parser = argparse.ArgumentParser(description="TermLooper")
     parser.add_argument(
         "command", choices=["serve", "diagnose", "tray"], nargs="?", default="serve"
     )

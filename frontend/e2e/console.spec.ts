@@ -111,6 +111,7 @@ async function backend(
   const launches: Record<string, unknown>[] = []
   let offline = false
   let unauthorized = false
+  let appearance = { theme: 'termlooper' }
   const changes: Record<string, unknown>[] = []
   const imageRequests: string[] = []
   let feishu = {
@@ -120,9 +121,15 @@ async function backend(
   }
   await page.route('**/api/**', async (route) => {
     if (offline) return route.abort('connectionrefused')
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/appearance' && route.request().method() === 'GET')
+      return route.fulfill({ json: appearance })
     if (unauthorized || route.request().headers().authorization !== 'Bearer browser-test-token')
       return route.fulfill({ status: 401, json: { detail: 'Bearer token required' } })
-    const path = new URL(route.request().url()).pathname
+    if (path === '/api/appearance') {
+      appearance = route.request().postDataJSON()
+      return route.fulfill({ json: appearance })
+    }
     if (path === '/api/agents') return route.fulfill({ json: preferences.agents })
     if (path === '/api/agent-hooks/history') return route.fulfill({ json: [] })
     if (path === '/api/agent-hooks/registrations') return route.fulfill({ json: [] })
@@ -266,6 +273,7 @@ async function backend(
       return route.fulfill({
         json: {
           last_tick_at: new Date().toISOString(),
+          appearance,
           feishu_connection: {
             state:
               feishu.event_transport === 'websocket' && feishu.app_secret_configured
@@ -289,6 +297,7 @@ async function backend(
       return route.fulfill({
         json: {
           ...preferences,
+          appearance,
           feishu,
           service: { ...preferences.service, minimum_confidence: options.minimumConfidence ?? 0.9 },
         },
@@ -1389,7 +1398,7 @@ test('webhook bot can generate a private-chat pairing command after credentials 
   await expect(page.getByText('绑定 0123456789AB', { exact: true })).toBeVisible()
 })
 
-test('theme defaults to system, follows live changes, and persists a manual palette', async ({
+test('TermLooper branding defaults to cyan, follows system on request, and saves a shared palette', async ({
   page,
 }) => {
   const api = await backend(page)
@@ -1406,18 +1415,23 @@ test('theme defaults to system, follows live changes, and persists a manual pale
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.goto('/')
   const picker = page.getByRole('combobox', { name: '界面配色' })
-  await expect(picker).toHaveValue('system')
+  await expect(picker).toHaveValue('termlooper')
+  await expect(page).toHaveTitle('TermLooper · 本地控制台')
+  await expect(page.getByRole('img', { name: 'TermLooper Logo' })).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'termlooper')
+  await picker.selectOption('system')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await page.emulateMedia({ colorScheme: 'light' })
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
-  await picker.selectOption('blue')
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'blue')
-  await page.reload()
-  await expect(picker).toHaveValue('blue')
   await page.getByLabel('访问令牌').fill('browser-test-token')
   await page.getByRole('button', { name: '进入控制台' }).click()
+  await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
+  await page.getByRole('combobox', { name: '界面配色' }).selectOption('blue')
+  await expect(page.getByRole('combobox', { name: '界面配色' })).toBeEnabled()
+  await page.evaluate(() => localStorage.removeItem('terminal-agent-theme'))
+  await page.reload()
   await expect(page.getByRole('combobox', { name: '界面配色' })).toHaveValue('blue')
-  for (const theme of ['blue', 'purple', 'sand', 'dark', 'light']) {
+  for (const theme of ['termlooper', 'blue', 'purple', 'sand', 'dark', 'light']) {
     await page.getByRole('combobox', { name: '界面配色' }).selectOption(theme)
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     const colors = await page.evaluate(() => ({
@@ -1462,6 +1476,23 @@ test('theme defaults to system, follows live changes, and persists a manual pale
   await page.getByRole('combobox', { name: '界面配色' }).selectOption('system')
   await page.emulateMedia({ colorScheme: 'dark' })
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+})
+
+test('failed shared appearance save restores the previously selected theme', async ({ page }) => {
+  await backend(page)
+  await page.goto('/')
+  await page.getByLabel('访问令牌').fill('browser-test-token')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
+  await page.route('**/api/appearance', (route) =>
+    route.request().method() === 'PATCH'
+      ? route.fulfill({ status: 500, json: { detail: 'save failed' } })
+      : route.fulfill({ json: { theme: 'termlooper' } }),
+  )
+  await page.getByRole('combobox', { name: '界面配色' }).selectOption('purple')
+  await expect(page.getByText('配色保存失败，请检查服务连接后重试')).toBeVisible()
+  await expect(page.getByRole('combobox', { name: '界面配色' })).toHaveValue('termlooper')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'termlooper')
 })
 
 test('theme remains usable without local storage and on narrow screens', async ({ page }) => {

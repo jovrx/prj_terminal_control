@@ -237,7 +237,7 @@ class Notifier:
         duration = payload["duration_seconds"] if payload["duration_seconds"] is not None else "-"
         return "\n".join(
             [
-                "Terminal Agent 任务状态",
+                "TermLooper 任务状态",
                 f"任务 ID：{payload['task_id']}",
                 f"Agent：{payload['agent']} | Terminal：{payload['terminal_id']}",
                 f"状态：{payload['status']}",

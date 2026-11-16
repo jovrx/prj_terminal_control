@@ -12,6 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
+from .appearance import Appearance, public_appearance
 from .channel_api import channel_router
 from .channel_runtime import ChannelService
 from .config import Settings
@@ -114,7 +115,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             if instance_lock:
                 instance_lock.__exit__()
 
-    app = FastAPI(title="Windows Terminal AI Agent", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="TermLooper", version="0.1.0", lifespan=lifespan)
     app.state.manager, app.state.store = manager, store
     app.state.notifier = notifier
     app.state.feishu_fleet = fleet
@@ -158,7 +159,19 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     @app.get("/api/settings", dependencies=protected)
     def get_settings():
-        return public_settings(settings)
+        return public_settings(settings) | {"appearance": public_appearance(store)}
+
+    @app.get("/api/appearance")
+    def get_appearance():
+        return JSONResponse(public_appearance(store), headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/appearance", dependencies=protected)
+    def patch_appearance(body: Appearance):
+        with manager.lock:
+            store.save_runtime_settings(
+                store.get_runtime_settings() | {"appearance": body.model_dump()}
+            )
+        return body.model_dump()
 
     @app.patch("/api/settings", dependencies=protected)
     def patch_settings(body: SettingsPatch):
@@ -212,6 +225,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     def status():
         connections = fleet.status()
         return {
+            "appearance": public_appearance(store),
             "last_tick_at": manager.last_tick_at,
             "last_error": manager.last_error,
             "notifications_configured": notifier.configured,
@@ -247,7 +261,10 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ):
         return manager.hooks.history(
-            terminal_id=terminal_id, project_id=project_id, before=before, limit=limit,
+            terminal_id=terminal_id,
+            project_id=project_id,
+            before=before,
+            limit=limit,
             exclude_resumed=exclude_resumed,
         )
 

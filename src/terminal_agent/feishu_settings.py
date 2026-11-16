@@ -82,7 +82,7 @@ def encrypt_settings(values):
     import win32crypt
 
     raw = json.dumps(values, ensure_ascii=False).encode("utf-8")
-    return win32crypt.CryptProtectData(raw, "Terminal Agent Feishu", ENTROPY, None, None, 1)
+    return win32crypt.CryptProtectData(raw, "TermLooper Feishu", ENTROPY, None, None, 1)
 
 
 def decrypt_settings(blob):

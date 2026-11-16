@@ -78,7 +78,7 @@ def encrypt(values):
 
     return win32crypt.CryptProtectData(
         json.dumps(values, ensure_ascii=False).encode(),
-        "Terminal Agent Channels",
+        "TermLooper Channels",
         ENTROPY,
         None,
         None,

@@ -76,7 +76,10 @@ def test_dpi_context_restores_the_calling_thread_even_after_failure():
     assert user32.GetThreadDpiAwarenessContext() == before
 
 
-def test_native_popup_draws_and_dismisses_without_running_a_command(caplog, monkeypatch):
+@pytest.mark.parametrize(
+    "theme", ["termlooper", "light", "dark", "blue", "purple", "sand", "system"]
+)
+def test_native_popup_draws_and_dismisses_without_running_a_command(caplog, monkeypatch, theme):
     import uuid
     from types import SimpleNamespace
 
@@ -86,7 +89,7 @@ def test_native_popup_draws_and_dismisses_without_running_a_command(caplog, monk
     from terminal_agent.tray import TrayStatus
     from terminal_agent.tray_windows import WindowsTray
 
-    controller = SimpleNamespace(snapshot=lambda: TrayStatus("running", True))
+    controller = SimpleNamespace(snapshot=lambda: TrayStatus("running", True), theme=lambda: theme)
     icon = WindowsTray(controller)
     # Windows only grants foreground activation after user input (absent in this test).
     monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda _: None)

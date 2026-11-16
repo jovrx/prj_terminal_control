@@ -4,13 +4,9 @@ import ctypes
 from contextlib import contextmanager
 from ctypes import wintypes
 
+from .appearance import tray_palette
+
 FONT = "Microsoft YaHei UI"
-WHITE = 0xFFFFFF
-INK = 0x302D26
-MUTED = 0x756E65
-GREEN = 0x456B32
-HOVER = 0xEEF4EA
-RED = 0x4343B4
 
 
 @contextmanager
@@ -80,11 +76,12 @@ class DrawItem(ctypes.Structure):
 
 
 class TrayMenu:
-    def __init__(self, items, status_id, exit_id):
+    def __init__(self, items, status_id, exit_id, *, palette=None):
         import win32api
         import win32gui
 
         self.labels = dict(items)
+        self.palette = palette or tray_palette()
         self.status_id, self.exit_id = status_id, exit_id
         monitor = win32api.MonitorFromPoint(win32gui.GetCursorPos(), 2)
         api = ctypes.WinDLL("shcore").GetDpiForMonitor
@@ -138,26 +135,37 @@ class TrayMenu:
         disabled = bool(item.state & (win32con.ODS_DISABLED | win32con.ODS_GRAYED))
         dc = item.dc
         saved = win32gui.SaveDC(dc)
+        colors = self.palette
         try:
-            fill(dc, (left, top, right, bottom), HOVER if selected else WHITE)
+            fill(
+                dc,
+                (left, top, right, bottom),
+                colors["hover"] if selected else colors["background"],
+            )
             win32gui.SetBkMode(dc, win32con.TRANSPARENT)
-            color = MUTED if disabled else RED if item.item_id == self.exit_id else INK
+            color = (
+                colors["muted"]
+                if disabled
+                else colors["danger"]
+                if item.item_id == self.exit_id
+                else colors["text"]
+            )
             win32gui.SetTextColor(dc, color)
             inset = self.px(20)
             bounds = (left + inset, top, right - inset, bottom)
             flags = win32con.DT_SINGLELINE | win32con.DT_VCENTER | win32con.DT_NOPREFIX
             if item.item_id == self.status_id:
                 win32gui.SelectObject(dc, self.heading)
-                win32gui.SetTextColor(dc, GREEN)
+                win32gui.SetTextColor(dc, colors["accent"])
                 win32gui.DrawText(
                     dc,
-                    "终端管理",
+                    "TermLooper",
                     -1,
                     (bounds[0], top + self.px(8), bounds[2], top + self.px(31)),
                     flags,
                 )
                 win32gui.SelectObject(dc, self.small)
-                win32gui.SetTextColor(dc, MUTED)
+                win32gui.SetTextColor(dc, colors["muted"])
                 bounds = (bounds[0], top + self.px(31), bounds[2], bottom - self.px(6))
             else:
                 win32gui.SelectObject(dc, self.regular)
@@ -173,11 +181,12 @@ class TrayMenu:
             win32gui.DeleteObject(handle)
 
 
-def show_dialog(owner, title, heading, content, *, confirm=False):
+def show_dialog(owner, title, heading, content, *, confirm=False, palette=None):
     import win32api
     import win32con
     import win32gui
 
+    colors = palette or tray_palette()
     child = win32con.WS_CHILD | win32con.WS_VISIBLE
     button = child | win32con.WS_TABSTOP | win32con.BS_OWNERDRAW
     template = [
@@ -199,7 +208,7 @@ def show_dialog(owner, title, heading, content, *, confirm=False):
             ["STATIC", content, 102, (22, 43, 236, 52), child],
             [
                 "STATIC",
-                "终端窗口和进程会继续运行。" if confirm else "Terminal Agent Manager",
+                "终端窗口和进程会继续运行。" if confirm else "TermLooper",
                 103,
                 (22, 99, 236, 14),
                 child,
@@ -216,7 +225,7 @@ def show_dialog(owner, title, heading, content, *, confirm=False):
     if confirm:
         template.append(["BUTTON", "退出管理服务", win32con.IDOK, (194, 120, 64, 22), button])
     resources = []
-    background = win32gui.CreateSolidBrush(WHITE)
+    background = win32gui.CreateSolidBrush(colors["background"])
 
     def message(hwnd, event, wparam, lparam):
         if event == win32con.WM_INITDIALOG:
@@ -244,8 +253,10 @@ def show_dialog(owner, title, heading, content, *, confirm=False):
         if event == win32con.WM_CTLCOLORDLG:
             return background
         if event == win32con.WM_CTLCOLORSTATIC:
-            win32gui.SetBkColor(wparam, WHITE)
-            win32gui.SetTextColor(wparam, GREEN if win32gui.GetDlgCtrlID(lparam) == 101 else MUTED)
+            win32gui.SetBkColor(wparam, colors["background"])
+            win32gui.SetTextColor(
+                wparam, colors["accent"] if win32gui.GetDlgCtrlID(lparam) == 101 else colors["text"]
+            )
             return background
         if event == win32con.WM_DRAWITEM:
             item = DrawItem.from_address(lparam)
@@ -257,8 +268,12 @@ def show_dialog(owner, title, heading, content, *, confirm=False):
             )
             primary = item.control_id == win32con.IDOK
             focused = bool(item.state & win32con.ODS_FOCUS)
-            fill(item.dc, (left, top, right, bottom), GREEN if primary else HOVER)
-            win32gui.SetTextColor(item.dc, WHITE if primary else GREEN)
+            fill(
+                item.dc,
+                (left, top, right, bottom),
+                colors["primary"] if primary else colors["hover"],
+            )
+            win32gui.SetTextColor(item.dc, 0xFFFFFF if primary else colors["accent"])
             win32gui.SetBkMode(item.dc, win32con.TRANSPARENT)
             old_font = win32gui.SelectObject(
                 item.dc, win32gui.SendMessage(hwnd, win32con.WM_GETFONT)

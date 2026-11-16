@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 
+from .appearance import Appearance
 from .config import load_settings
 
 log = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class TrayController:
         self.thread = None
         self.closing = False
         self._status = TrayStatus("starting", False)
+        self._theme = "termlooper"
 
     def snapshot(self):
         with self.lock:
@@ -74,7 +76,14 @@ class TrayController:
             or not {"last_tick_at", "last_error", "feishu_connection"} <= status.keys()
         ):
             raise ValueError("unexpected service")
+        appearance = Appearance.model_validate(status.get("appearance", {}))
+        with self.lock:
+            self._theme = appearance.theme
         return status
+
+    def theme(self):
+        with self.lock:
+            return self._theme
 
     def connect(self):
         with self.operation:
@@ -174,7 +183,7 @@ def run_tray(config_path=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Windows Terminal AI Agent tray")
+    parser = argparse.ArgumentParser(description="TermLooper tray")
     parser.add_argument("--config", type=Path)
     run_tray(parser.parse_args().config)
 

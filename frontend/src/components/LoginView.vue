@@ -11,8 +11,8 @@ const value = ref('')
   <div class="login-shell">
     <section class="login-story">
       <div class="brand">
-        <span class="brand-icon"><TerminalSquare :size="23" /></span
-        ><span>Terminal<span class="brand-light"> Agent</span></span>
+        <img class="brand-icon" src="/assets/termlooper-logo.png" alt="TermLooper Logo" />
+        <span>Term<span class="brand-light">Looper</span></span>
       </div>
       <div class="story-body">
         <span class="eyebrow light"><span class="live-dot"></span> YOUR LOCAL AGENT WORKSPACE</span>
@@ -77,7 +77,7 @@ const value = ref('')
         </div>
         <p class="login-note">令牌只保存在当前标签页，退出登录后即清除。</p>
       </div>
-      <span class="login-version">TERMINAL AGENT <span>v0.1.0</span></span>
+      <span class="login-version">TermLooper <span>v0.1.0</span></span>
     </section>
   </div>
 </template>

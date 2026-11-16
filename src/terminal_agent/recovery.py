@@ -63,7 +63,7 @@ def recovery_text(payload):
         .isoformat(timespec="seconds")
     )
     return (
-        f"Terminal Agent · {payload['recovery_label']}\n"
+        f"TermLooper · {payload['recovery_label']}\n"
         f"项目：{payload['project_name']}\n终端：{payload['terminal_name']}\n"
         f"任务：{payload['task_id']}\n发生时间：{when}\n{payload['summary']}"
     )

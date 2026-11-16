@@ -9,16 +9,17 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
+from .appearance import resolved_theme, tray_palette
 from .tray_ui import TrayMenu, dpi_aware, show_dialog
 
 log = logging.getLogger(__name__)
 TRAY_MUTEX = "Local\\TerminalAgentManager.ResidentTray"
 WINDOW_CLASS = "TerminalAgentManager.ResidentTrayWindow"
-WINDOW_TITLE = "Terminal Agent Manager Tray"
+WINDOW_TITLE = "TermLooper Tray"
 
 
-def show_error(message):
-    show_dialog(0, "终端管理", "操作未完成", message)
+def show_error(message, *, theme="termlooper"):
+    show_dialog(0, "TermLooper", "操作未完成", message, palette=tray_palette(theme))
 
 
 class TrayInstance:
@@ -51,6 +52,7 @@ class WindowsTray:
         self.controller, self.browser_open = controller, browser_open
         self.confirm = confirm or self._confirm
         self.hwnd, self.icon = 0, None
+        self.icon_theme = None
         self.quitting = False
         self.network_worker = None
         self.close_worker = None
@@ -92,14 +94,16 @@ class WindowsTray:
             (self.EXIT, exit_label),
         ]
 
-    @staticmethod
-    def _background(operation):
+    def theme(self):
+        return resolved_theme(getattr(self.controller, "theme", lambda: "termlooper")())
+
+    def _background(self, operation):
         def guarded():
             try:
                 operation()
             except Exception as exc:
                 log.error("Tray action failed (%s)", type(exc).__name__)
-                show_error("操作失败，请检查默认浏览器或 logs 目录。")
+                show_error("操作失败，请检查默认浏览器或 logs 目录。", theme=self.theme())
 
         thread = threading.Thread(target=guarded, daemon=True)
         thread.start()
@@ -127,9 +131,10 @@ class WindowsTray:
             state = self.controller.snapshot()
             show_dialog(
                 self.hwnd,
-                "终端管理状态",
+                "TermLooper 状态",
                 dict(self.menu_items())[self.STATUS],
                 state.detail or "管理服务已连接，可打开管理界面查看终端、任务和飞书连接。",
+                palette=tray_palette(self.theme()),
             )
         elif command == self.EXIT:
             state = self.controller.snapshot()
@@ -142,17 +147,42 @@ class WindowsTray:
             self.close_worker = self._background(self.controller.close)
 
     def _confirm(self, message):
-        return show_dialog(self.hwnd, "退出终端管理", "要退出终端管理吗？", message, confirm=True)
+        return show_dialog(
+            self.hwnd,
+            "退出 TermLooper",
+            "要退出 TermLooper 吗？",
+            message,
+            confirm=True,
+            palette=tray_palette(self.theme()),
+        )
 
     def show_icon(self, add=False):
+        import win32con
         import win32gui
 
-        tooltip = "终端管理 · " + dict(self.menu_items())[self.STATUS]
+        selected_theme = self.theme()
+        previous = None
+        if self.icon_theme != selected_theme:
+            icon = win32gui.LoadImage(
+                0,
+                str(Path(__file__).parent / f"assets/tray-{selected_theme}.ico"),
+                win32con.IMAGE_ICON,
+                0,
+                0,
+                win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
+            )
+            previous, self.icon = self.icon, icon
+            self.icon_theme = selected_theme
+        tooltip = "TermLooper · " + dict(self.menu_items())[self.STATUS]
         flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
-        win32gui.Shell_NotifyIcon(
-            win32gui.NIM_ADD if add else win32gui.NIM_MODIFY,
-            (self.hwnd, 1, flags, self.tray_message, self.icon, tooltip[:127]),
-        )
+        try:
+            win32gui.Shell_NotifyIcon(
+                win32gui.NIM_ADD if add else win32gui.NIM_MODIFY,
+                (self.hwnd, 1, flags, self.tray_message, self.icon, tooltip[:127]),
+            )
+        finally:
+            if previous:
+                win32gui.DestroyIcon(previous)
 
     def popup(self):
         import win32con
@@ -173,9 +203,12 @@ class WindowsTray:
                 win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
             )
             menu = win32gui.CreatePopupMenu()
-            background = win32gui.CreateSolidBrush(0xFFFFFF)
+            palette = tray_palette(self.theme())
+            background = win32gui.CreateSolidBrush(palette["background"])
             try:
-                self.menu_style = TrayMenu(self.menu_items(), self.STATUS, self.EXIT)
+                self.menu_style = TrayMenu(
+                    self.menu_items(), self.STATUS, self.EXIT, palette=palette
+                )
                 win32gui.SetMenuInfo(menu, win32gui_struct.PackMENUINFO(hbrBack=int(background)))
                 extras = []  # MENUITEMINFO text buffers must outlive TrackPopupMenu.
                 order = (self.STATUS, self.OPEN, self.RETRY, self.LOGS, self.EXIT)
@@ -253,7 +286,6 @@ class WindowsTray:
 
     def run(self):
         import win32api
-        import win32con
         import win32gui
 
         with TrayInstance() as acquired:
@@ -274,14 +306,6 @@ class WindowsTray:
                     self.hwnd = win32gui.CreateWindow(
                         WINDOW_CLASS, WINDOW_TITLE, 0, 0, 0, 0, 0, 0, 0, instance, None
                     )
-                self.icon = win32gui.LoadImage(
-                    0,
-                    str(Path(__file__).parent / "assets/tray.ico"),
-                    win32con.IMAGE_ICON,
-                    0,
-                    0,
-                    win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
-                )
                 self.show_icon(add=True)
                 if not self.timer.SetTimer(self.hwnd, 1, 1000, None):
                     raise ctypes.WinError(ctypes.get_last_error())
