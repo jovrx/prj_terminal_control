@@ -193,6 +193,10 @@ class FeishuChat:
             return respond("\n".join(lines + ["发送「选择 1」选中对应窗口。"]))
         choice = re.fullmatch(r"选择\s*([0-9]{1,3})", text)
         if choice:
+            if self.store.feishu_terminal(settings.app_id):
+                return respond(
+                    "此机器人已有固定终端。如需更换，请发送「终端」并点击「更换固定终端」。"
+                )
             index = int(choice[1]) - 1
             if self.clock() - session.listed_at > 600 or not 0 <= index < len(session.targets):
                 return respond("请先发送「终端」，再按列表编号选择。")
@@ -210,14 +214,20 @@ class FeishuChat:
             )
         task_text = re.fullmatch(r"任务\s*[:：]\s*(.*)", text, re.S)
         if task_text:
-            if not session.terminal_id:
+            fixed = self.store.feishu_terminal(settings.app_id)
+            terminal_id = fixed["terminal_id"] if fixed else session.terminal_id
+            agent = fixed["agent"] if fixed else session.agent
+            if not terminal_id:
                 return respond("请先发送「终端」并选择窗口。")
-            row = self._terminal(session.terminal_id)
-            if not row or not self._can_submit(row, session.agent):
-                return respond("所选终端已不可用，请发送「终端」重新选择。")
+            row = self._terminal(terminal_id)
+            if not row or not self._can_submit(row, agent):
+                return respond(
+                    "固定终端暂不可用，请发送「终端」查看状态或更换固定终端。"
+                    if fixed else "所选终端已不可用，请发送「终端」重新选择。"
+                )
             try:
                 request = TaskRequest(
-                    agent=session.agent, terminal_id=session.terminal_id, instruction=task_text[1]
+                    agent=agent, terminal_id=terminal_id, instruction=task_text[1]
                 )
                 task, created = self.store.create_task(
                     request,

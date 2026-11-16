@@ -156,7 +156,7 @@ def test_rescan_revalidates_authorization_and_does_not_deliver_stale_cards(cards
     cards.deliver_rescan(settings, payload, notifier, SimpleNamespace(rescan=rescan))
 
 
-def test_click_select_preset_form_and_durable_submit_dedup(cards_context):
+def test_click_select_shortcut_and_durable_submit_dedup(cards_context):
     store, target, settings, cards, outgoing = cards_context
     listing = panel(cards, settings, outgoing)
     assert listing["schema"] == "2.0"
@@ -165,18 +165,15 @@ def test_click_select_preset_form_and_durable_submit_dedup(cards_context):
     selected = click(cards, settings, selected, "常用任务", fields={"shortcut_category": "tasks"})[
         "card"
     ]["data"]
-    preset = click(cards, settings, selected, "运行测试")["card"]["data"]
-    assert not store.list_tasks(), "presets fill the form; they never send terminal input"
-    form = next(e for e in preset["body"]["elements"] if e["tag"] == "form")
-    assert "测试" in next(e for e in form["elements"] if e["tag"] == "input")["default_value"]
-    result = click(cards, settings, preset, "发送任务", form="执行测试", event_id="submit-1")
+    result = click(cards, settings, selected, "运行测试", form="草稿", event_id="submit-1")
     assert "已提交" in result["toast"]["content"]
     task = store.list_tasks()[0]
     assert task["terminal_id"] == target
-    assert task["instruction"] == "执行测试"
+    expected = next(item.instruction for item in settings.quick_tasks if item.label == "运行测试")
+    assert task["instruction"] == expected
     # Re-delivery may use a new event ID or happen after a receiver restart.
     restarted = FeishuCards(cards.chat, cards.send)
-    click(restarted, settings, preset, "发送任务", form="不得重复", event_id="submit-2")
+    click(restarted, settings, selected, "运行测试", form="不得重复", event_id="submit-2")
     assert len(store.list_tasks()) == 1
     assert store.feishu_task_route(task["task_id"])["chat_id"] == "oc_private"
 
@@ -740,7 +737,7 @@ def test_completed_result_survives_receiver_restart_retries_and_respects_revocat
     assert not sent
     assert store.feishu_task_route(task_id)["attempts"] == 1
     pending = restarted.result_card(settings, "ou_owner", "oc_private", task_id)
-    assert [e["tag"] for e in pending["body"]["elements"]] == ["img"]
+    assert pending["body"]["elements"][0]["tag"] == "img"
     assert store.get_task(task_id)["status"] == "COMPLETED"
     failures[0] = False
     restarted.clock = lambda: 2000
@@ -775,7 +772,9 @@ def result_context(cards_context):
 
 
 @pytest.mark.parametrize("instruction", ["优化飞书卡片", "/status"])
-def test_completed_result_card_displays_only_the_screenshot(result_context, instruction):
+def test_completed_result_card_displays_screenshot_and_followup_actions(
+    result_context, instruction,
+):
     store, settings, cards, task_id = result_context
     store.db.execute(
         "UPDATE tasks SET instruction=?,input_kind=? WHERE task_id=?",
@@ -789,13 +788,63 @@ def test_completed_result_card_displays_only_the_screenshot(result_context, inst
     store.feishu_result_image(task_id, "img_result")
     content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
     assert "header" not in content
-    assert content["body"]["elements"] == [{
+    assert content["body"]["elements"][0] == {
         "tag": "img", "img_key": "img_result",
         "alt": {"tag": "plain_text", "content": "终端执行结果截图"},
         "preview": True, "scale_type": "fit_horizontal",
-    }]
+    }
+    assert [b["text"]["content"] for b in buttons(content)] == ["截取最近3屏", "新任务"]
     assert "完成四项优化" not in json.dumps(content, ensure_ascii=False)
     assert store.get_task(task_id)["result_summary"] == "完成四项优化\n168 项测试通过"
+
+
+def test_result_screenshot_history_and_new_task_remain_available_on_every_page(
+    result_context, cards_context,
+):
+    from types import SimpleNamespace
+
+    from terminal_agent.scrollshot import capture_history
+
+    from .test_command_shortcuts import input_value
+    from .test_scrollshot import Viewport
+
+    store, settings, cards, task_id = result_context
+    target = store.get_task(task_id)["terminal_id"]
+    saved = b"\x89PNG\r\n\x1a\nsaved"
+    store.transition(task_id, Status.COMPLETED, "fixture", screenshot=saved)
+    store.feishu_result_image(task_id, "img_result")
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    sent, captures = [], []
+    viewport = Viewport(total=66)
+
+    def capture(terminal_id, agent, **options):
+        captures.append((terminal_id, agent, options))
+        return capture_history(viewport, **options)
+
+    manager = SimpleNamespace(history_screenshot=capture)
+    notifier = SimpleNamespace(
+        upload_image=lambda _: "img_history",
+        send_card=lambda chat, card, **kw: sent.append(card),
+    )
+    denied = click(cards, settings, content, "新任务", user="ou_intruder")
+    assert denied["toast"]["type"] == "error"
+    opened = click(cards, settings, content, "新任务")["card"]["data"]
+    assert input_value(opened) == ""
+    assert store.list_tasks()[0]["task_id"] == task_id and len(store.list_tasks()) == 1
+
+    click(cards, settings, content, "截取最近3屏", event_id="result-history")
+    cards.deliver_history_screenshot(settings, cards_context[-1][-1][2], notifier, manager)
+    assert captures[0] == (target, "codex", {})
+    assert "累计已查看 3 页" in json.dumps(sent[-1], ensure_ascii=False)
+    for total in (6, 9):
+        opened = click(cards, settings, sent[-1], "新任务")["card"]["data"]
+        assert input_value(opened) == ""
+        click(cards, settings, sent[-1], "再往上查3页截图", event_id=f"result-older-{total}")
+        cards.deliver_history_screenshot(settings, cards_context[-1][-1][2], notifier, manager)
+        assert "cursor" in captures[-1][2]
+        assert f"累计已查看 {total} 页" in json.dumps(sent[-1], ensure_ascii=False)
+    assert [b["text"]["content"] for b in buttons(sent[-1])] == ["新任务"]
+    assert store.task_screenshot(task_id) == saved
 
 
 def test_result_card_does_not_invent_summary_or_offer_missing_saved_screenshot(result_context):

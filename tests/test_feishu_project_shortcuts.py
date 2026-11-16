@@ -10,7 +10,7 @@ from terminal_agent.config import FeishuSettings, Settings
 from terminal_agent.feishu_settings import public_feishu
 from terminal_agent.models import Agent, Observation, RawWindow, ScreenState
 
-from .test_command_shortcuts import input_value, workspace
+from .test_command_shortcuts import workspace
 from .test_feishu_cards import buttons, click, panel
 from .test_feishu_cards import cards_context as cards_context
 from .test_feishu_settings import AUTH, save
@@ -93,20 +93,19 @@ def test_edited_shortcuts_use_names_and_content_and_pin_existing_card(cards_cont
     old = workspace(cards_context)
     values["codex"]["native"][0]["instruction"] = "/status"
     settings.shortcut_catalogs = values
-    selected = click(cards, settings, old, "压缩并保留排查记录")["card"]["data"]
-    assert input_value(selected) == "/compact 保留错误信息"
     # Re-rendering the same workspace also preserves its pinned shortcuts.
-    selected = click(cards, settings, selected, "压缩并保留排查记录")["card"]["data"]
-    assert input_value(selected) == "/compact 保留错误信息"
+    selected = click(cards, settings, old, "查看状态")["card"]["data"]
     assert not store.list_tasks()
-    click(
-        cards, settings, selected, "发送命令", form="/compact 用户最终编辑", event_id="edited-send"
+    result = click(
+        cards, settings, selected, "压缩并保留排查记录",
+        form="/compact 用户草稿", event_id="edited-send",
     )
-    assert store.list_tasks()[0]["instruction"] == "/compact 用户最终编辑"
+    assert result["toast"]["type"] == "success"
+    assert store.list_tasks()[0]["instruction"] == "/compact 保留错误信息"
 
 
 def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(cards_context):
-    store, _, settings, cards, _ = cards_context
+    store, target, settings, cards, _ = cards_context
     values = catalogs()
     values["codex"]["native"] = [
         {"label": f"命令{i}", "instruction": "/compact " + str(i) * 500} for i in range(5)
@@ -125,33 +124,35 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
         if e.get("name") == "more_command"
     )
     assert select["options"][0]["value"] == "4"
-    selected = click(cards, settings, content, "填入所选内容", fields={"more_command": "4"})[
-        "card"
-    ]["data"]
-    assert input_value(selected) == values["codex"]["native"][4]["instruction"]
-    selected = click(cards, settings, selected, "Git", fields={"shortcut_category": "git"})["card"][
+    result = click(cards, settings, content, "发送所选内容", fields={"more_command": "4"})
+    assert result["toast"]["type"] == "success"
+    assert store.list_tasks()[0]["instruction"] == values["codex"]["native"][4]["instruction"]
+    store.force_release(store.list_tasks()[0]["task_id"], target, "test fixture")
+    fresh = workspace(cards_context)
+    selected = click(cards, settings, fresh, "Git", fields={"shortcut_category": "git"})["card"][
         "data"
     ]
-    selected = click(cards, settings, selected, "重新开始")["card"]["data"]
-    confirmation = click(cards, settings, selected, "发送命令", form="/new")["card"]["data"]
+    confirmation = click(
+        cards, settings, selected, "重新开始", event_id="renamed-reset"
+    )["card"]["data"]
     assert "确认清空当前会话" in json.dumps(confirmation, ensure_ascii=False)
-    assert not store.list_tasks()
+    assert len(store.list_tasks()) == 1
 
 
 def test_old_literal_more_command_cards_still_work(cards_context):
     store, _, settings, cards, _ = cards_context
     content = workspace(cards_context)
-    control = next(b for b in buttons(content) if b["text"]["content"] == "填入所选内容")
+    control = next(b for b in buttons(content) if b["text"]["content"] == "发送所选内容")
+    control["text"]["content"] = "填入所选内容"
     token = control["name"].split("_")[1]
     context = store.feishu_card(token, cards.clock())
     del context["shortcut_options"]
     store.db.execute(
         "UPDATE feishu_card_contexts SET payload=? WHERE token=?", (json.dumps(context), token)
     )
-    selected = click(cards, settings, content, "填入所选内容", fields={"more_command": "/model"})[
-        "card"
-    ]["data"]
-    assert input_value(selected) == "/model"
+    result = click(cards, settings, content, "填入所选内容", fields={"more_command": "/model"})
+    assert result["toast"]["type"] == "success"
+    assert store.list_tasks()[0]["instruction"] == "/model"
 
 
 def assign_project(store, terminal_id, name="服务项目"):

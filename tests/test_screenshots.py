@@ -93,6 +93,56 @@ def test_screenshot_failure_does_not_change_success_or_allow_text_leak(screensho
     assert client.get(f"/api/tasks/{task['task_id']}/screenshot", headers=AUTH).status_code == 404
 
 
+def test_transient_result_capture_failure_retries_before_completion_is_published(screenshot_app):
+    client, manager, store, backend, _ = screenshot_app
+    capture = backend.screenshot
+    attempts = []
+
+    def flaky(window):
+        task = store.list_tasks()[0]
+        assert task["reserved"] == 1 and task["status"] != "COMPLETED"
+        attempts.append(window)
+        if len(attempts) < 3:
+            raise InputError("window renderer returned a blank image")
+        return capture(window)
+
+    backend.screenshot = flaky
+    task = finish(manager, store, backend)
+    assert task["status"] == "COMPLETED" and task["screenshot_status"] == "captured"
+    assert attempts == [backend.window] * 3
+    assert client.get(f"/api/tasks/{task['task_id']}/screenshot", headers=AUTH).content == TEST_PNG
+
+
+def test_result_capture_gives_up_after_three_failures_and_releases_terminal(screenshot_app):
+    _, manager, store, backend, _ = screenshot_app
+    attempts = []
+
+    def unavailable(window):
+        attempts.append(window)
+        raise InputError("window renderer rejected screenshot")
+
+    backend.screenshot = unavailable
+    task = finish(manager, store, backend)
+    assert task["status"] == "COMPLETED" and task["screenshot_status"] == "failed"
+    assert not task["reserved"]
+    assert attempts == [backend.window] * 3
+
+
+def test_result_capture_does_not_repeat_a_timed_out_probe(screenshot_app):
+    _, manager, store, backend, _ = screenshot_app
+    attempts = []
+
+    def timeout(window):
+        attempts.append(window)
+        raise InputError("window screenshot failed") from subprocess.TimeoutExpired("capture", 10)
+
+    backend.screenshot = timeout
+    task = finish(manager, store, backend)
+    assert task["status"] == "COMPLETED" and task["screenshot_status"] == "failed"
+    assert not task["reserved"]
+    assert attempts == [backend.window]
+
+
 def test_historical_task_without_image_returns_404(screenshot_app):
     client, _, store, _, _ = screenshot_app
     task = store.create_task(

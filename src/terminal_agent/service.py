@@ -586,12 +586,9 @@ class Manager:
                     and now - runtime.completion_since >= self.settings.completion_quiet_seconds
                 ):
                     runtime.unknown_since = None
-                    screenshot, screenshot_error = None, ""
-                    try:
-                        screenshot = self.backend.screenshot(raw_window(terminal))
-                    except Exception as exc:
-                        screenshot_error = f"window screenshot unavailable ({type(exc).__name__})"
-                        log.warning("Task %s screenshot failed (%s)", task_id, type(exc).__name__)
+                    screenshot, screenshot_error = self._result_screenshot(
+                        task_id, raw_window(terminal)
+                    )
                     self.store.transition(
                         task_id,
                         Status.COMPLETED,
@@ -627,12 +624,9 @@ class Manager:
                 return
             runtime.unknown_since = None
             if runtime.stable(observation.text) >= self.settings.stable_samples:
-                screenshot, screenshot_error = None, ""
-                try:
-                    screenshot = self.backend.screenshot(raw_window(terminal))
-                except Exception as exc:
-                    screenshot_error = f"window screenshot unavailable ({type(exc).__name__})"
-                    log.warning("Task %s screenshot failed (%s)", task_id, type(exc).__name__)
+                screenshot, screenshot_error = self._result_screenshot(
+                    task_id, raw_window(terminal)
+                )
                 self.store.transition(
                     task_id,
                     Status.COMPLETED,
@@ -654,6 +648,25 @@ class Manager:
             runtime.unknown_since = now
         if now - runtime.unknown_since >= self.settings.unknown_seconds:
             change(Status.NEEDS_MANUAL_CHECK, "execution/completion cannot be reliably confirmed")
+
+    def _result_screenshot(self, task_id, window):
+        # Capture while the task still owns the terminal; a later retry may show a new task.
+        deadline = time.monotonic() + 2
+        for attempt in range(3):
+            try:
+                return self.backend.screenshot(window), ""
+            except Exception as exc:
+                error_type = type(exc).__name__
+                timed_out = isinstance(exc, subprocess.TimeoutExpired) or isinstance(
+                    exc.__cause__, subprocess.TimeoutExpired
+                )
+            if attempt == 2 or timed_out or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        log.warning(
+            "Task %s screenshot failed after %d attempt(s) (%s)", task_id, attempt + 1, error_type
+        )
+        return None, f"window screenshot unavailable ({error_type})"
 
     def _wait_for_command_menu(self, task, runtime, observation):
         if (
@@ -759,13 +772,9 @@ class Manager:
             or now - runtime.completion_since < self.settings.completion_quiet_seconds
         ):
             return True
-        screenshot, screenshot_error = None, ""
-        try:
-            screenshot = self.backend.screenshot(
-                raw_window(self.store.get_terminal(task["terminal_id"]))
-            )
-        except Exception as exc:
-            screenshot_error = f"window screenshot unavailable ({type(exc).__name__})"
+        screenshot, screenshot_error = self._result_screenshot(
+            task_id, raw_window(self.store.get_terminal(task["terminal_id"]))
+        )
         self.store.transition(
             task_id,
             Status.COMPLETED,

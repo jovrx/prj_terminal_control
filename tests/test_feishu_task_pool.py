@@ -121,8 +121,8 @@ def test_feishu_shortcut_switches_selected_pool_task_back_to_manual(cards_contex
     category = click(cards, settings, filled, "常用任务", fields={"shortcut_category": "tasks"})[
         "card"
     ]["data"]
-    shortcut = click(cards, settings, category, "运行测试")["card"]["data"]
-    result = click(cards, settings, shortcut, "发送任务", form="manual shortcut")
+    result = click(cards, settings, category, "运行测试", form="original")
     assert result["toast"]["type"] == "success"
     assert store.list_tasks()[0]["source"] == "manual"
+    assert "测试" in store.list_tasks()[0]["instruction"]
     assert len(store.list_task_pool()) == 1

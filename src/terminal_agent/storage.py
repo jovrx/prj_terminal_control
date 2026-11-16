@@ -62,6 +62,10 @@ class Store:
                 app_id TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
                 PRIMARY KEY(app_id, user_id, chat_id)
             );
+            CREATE TABLE IF NOT EXISTS feishu_terminal_targets (
+                app_id TEXT PRIMARY KEY, terminal_id TEXT NOT NULL REFERENCES terminals,
+                agent TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS feishu_card_contexts (
                 token TEXT PRIMARY KEY, payload TEXT NOT NULL, expires REAL NOT NULL
             );
@@ -845,6 +849,30 @@ class Store:
                 "INSERT OR IGNORE INTO feishu_bindings VALUES(?,?,?)", (app_id, user_id, chat_id)
             )
 
+    def feishu_terminal(self, app_id):
+        rows = self._rows(
+            "SELECT terminal_id,agent FROM feishu_terminal_targets WHERE app_id=?", (app_id,)
+        )
+        return rows[0] if rows else None
+
+    def set_feishu_terminal(self, app_id, terminal_id, agent, *, expected):
+        with self.transaction():
+            current = self.feishu_terminal(app_id)
+            desired = {"terminal_id": terminal_id, "agent": agent}
+            if current != expected and current != desired:
+                raise Conflict("固定终端已更换，请重新打开控制台后选择。")
+            target = self.get_terminal(terminal_id)
+            if not target["present"] or not target["visible"] or target["agent"] != agent:
+                raise Conflict("终端已关闭或身份已变化，请重新选择终端。")
+            if agent not in {"codex", "claude"}:
+                raise Conflict("请先将终端识别为 Codex 或 Claude Code，再固定到机器人。")
+            self.db.execute(
+                "INSERT INTO feishu_terminal_targets VALUES(?,?,?) "
+                "ON CONFLICT(app_id) DO UPDATE SET terminal_id=excluded.terminal_id,"
+                "agent=excluded.agent",
+                (app_id, terminal_id, agent),
+            )
+
     def feishu_bound(self, app_id, user_id, chat_id):
         return bool(
             self._rows(
@@ -953,6 +981,7 @@ class Store:
 
     def _revoke_feishu_bindings(self, app_id):
         self.db.execute("DELETE FROM feishu_bindings WHERE app_id=?", (app_id,))
+        self.db.execute("DELETE FROM feishu_terminal_targets WHERE app_id=?", (app_id,))
         self.db.execute(
             "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",
             (app_id,),
