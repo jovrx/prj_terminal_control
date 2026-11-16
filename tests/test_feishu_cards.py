@@ -162,7 +162,7 @@ def test_click_select_preset_form_and_durable_submit_dedup(cards_context):
     assert listing["schema"] == "2.0"
     selected = click(cards, settings, listing, "选择此终端")["card"]["data"]
     assert "Backend" in json.dumps(selected)
-    selected = click(cards, settings, selected, "应用分类", fields={"shortcut_category": "tasks"})[
+    selected = click(cards, settings, selected, "常用任务", fields={"shortcut_category": "tasks"})[
         "card"
     ]["data"]
     preset = click(cards, settings, selected, "运行测试")["card"]["data"]
@@ -739,6 +739,9 @@ def test_completed_result_survives_receiver_restart_retries_and_respects_revocat
     restarted.flush_results(settings, notifier)
     assert not sent
     assert store.feishu_task_route(task_id)["attempts"] == 1
+    pending = restarted.result_card(settings, "ou_owner", "oc_private", task_id)
+    assert [e["tag"] for e in pending["body"]["elements"]] == ["img"]
+    assert store.get_task(task_id)["status"] == "COMPLETED"
     failures[0] = False
     restarted.clock = lambda: 2000
     restarted.flush_results(settings, notifier)
@@ -746,6 +749,7 @@ def test_completed_result_survives_receiver_restart_retries_and_respects_revocat
     assert len(sent) == 1 and uploads == [png]
     assert sent[0][0] == "oc_private"
     assert "img_result" in json.dumps(sent[0][1])
+    assert "正在自动重试" not in json.dumps(sent[0][1], ensure_ascii=False)
     assert "img_result" in json.dumps(
         restarted.result_card(settings, "ou_owner", "oc_private", task_id)
     )
@@ -754,6 +758,118 @@ def test_completed_result_survives_receiver_restart_retries_and_respects_revocat
     store.feishu_result_attempt(task_id, status="")
     restarted.flush_results(settings, notifier)
     assert len(sent) == 1
+
+
+@pytest.fixture
+def result_context(cards_context):
+    from terminal_agent.models import TaskRequest
+
+    store, target, settings, cards, _ = cards_context
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="优化飞书卡片"),
+        feishu_origin={"app_id": settings.app_id, "user_id": "ou_owner", "chat_id": "oc_private"},
+    )
+    for state in (Status.LOCATING, Status.READY, Status.SENDING):
+        store.transition(task["task_id"], state, "fixture")
+    return store, settings, cards, task["task_id"]
+
+
+@pytest.mark.parametrize("instruction", ["优化飞书卡片", "/status"])
+def test_completed_result_card_displays_only_the_screenshot(result_context, instruction):
+    store, settings, cards, task_id = result_context
+    store.db.execute(
+        "UPDATE tasks SET instruction=?,input_kind=? WHERE task_id=?",
+        (instruction, "command" if instruction.startswith("/") else "task", task_id),
+    )
+    store.transition(
+        task_id, Status.COMPLETED, "internal completion evidence",
+        result_summary="完成四项优化\n168 项测试通过",
+        screenshot=b"\x89PNG\r\n\x1a\nsaved screenshot",
+    )
+    store.feishu_result_image(task_id, "img_result")
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    assert "header" not in content
+    assert content["body"]["elements"] == [{
+        "tag": "img", "img_key": "img_result",
+        "alt": {"tag": "plain_text", "content": "终端执行结果截图"},
+        "preview": True, "scale_type": "fit_horizontal",
+    }]
+    assert "完成四项优化" not in json.dumps(content, ensure_ascii=False)
+    assert store.get_task(task_id)["result_summary"] == "完成四项优化\n168 项测试通过"
+
+
+def test_result_card_does_not_invent_summary_or_offer_missing_saved_screenshot(result_context):
+    store, settings, cards, task_id = result_context
+    store.transition(
+        task_id, Status.COMPLETED, "internal completion evidence",
+        screenshot_error="window screenshot unavailable (RuntimeError)",
+    )
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    visible = "\n".join(
+        e["text"]["content"] for e in content["body"]["elements"] if e["tag"] == "div"
+    )
+    assert content["header"]["template"] == "green"
+    assert "截图不可用" in visible and "暂无文字摘要" not in visible
+    assert "internal completion evidence" not in visible and "RuntimeError" not in visible
+    labels = [b["text"]["content"] for b in buttons(content)]
+    assert "继续任务" in labels and "查看截图" not in labels
+
+
+@pytest.mark.parametrize("instruction", ["优化飞书卡片", "/status"])
+@pytest.mark.parametrize("status,color", [(Status.FAILED, "red"), (Status.TIMEOUT, "orange")])
+def test_result_card_distinguishes_execution_failure_from_unconfirmed_timeout(
+    result_context, instruction, status, color
+):
+    store, settings, cards, task_id = result_context
+    store.db.execute(
+        "UPDATE tasks SET instruction=?,input_kind=? WHERE task_id=?",
+        (instruction, "command" if instruction.startswith("/") else "task", task_id),
+    )
+    store.transition(task_id, status, "raw internal reason")
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    visible = "\n".join(
+        e["text"]["content"] for e in content["body"]["elements"] if e["tag"] == "div"
+    )
+    assert content["header"]["template"] == color
+    if status == Status.TIMEOUT:
+        assert "结果待确认" in visible and "可能仍在执行" in visible
+        assert "执行失败" not in visible
+    else:
+        assert "执行失败" in visible
+    assert "raw internal reason" not in visible
+
+
+def test_image_upload_failure_offers_retry_without_result_text(
+    result_context, cards_context
+):
+    from types import SimpleNamespace
+
+    store, settings, cards, task_id = result_context
+    png = b"\x89PNG\r\n\x1a\nfixture"
+    store.transition(
+        task_id, Status.COMPLETED, "fixture", screenshot=png, result_summary="完成卡片优化"
+    )
+    sent = []
+
+    def upload(_):
+        raise RuntimeError("image permission denied")
+
+    notifier = SimpleNamespace(
+        upload_image=upload, send_card=lambda chat, content, **kw: sent.append(content)
+    )
+    assert cards.flush_results(settings, notifier)
+    assert len(sent) == 1 and sent[0]["header"]["template"] == "green"
+    visible = json.dumps(sent[0], ensure_ascii=False)
+    assert "完成卡片优化" not in visible and "截图上传失败" in visible
+    assert "image permission denied" not in visible
+    assert store.get_task(task_id)["status"] == "COMPLETED"
+    assert store.feishu_task_route(task_id)["last_status"] == "COMPLETED"
+    assert not store.pending_feishu_results(settings.app_id, cards.clock())
+    click(cards, settings, sent[0], "查看截图", event_id="retry-result-image")
+    notifier.upload_image = lambda _: "img_recovered"
+    cards.deliver_screenshot(settings, cards_context[-1][-1][2], notifier, SimpleNamespace())
+    assert "img_recovered" in json.dumps(sent[-1])
+    assert store.task_screenshot(task_id) == png
 
 
 def test_running_task_screenshot_captures_exact_current_target(cards_context):

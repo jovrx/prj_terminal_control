@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import secrets
 import sys
 import tomllib
 from pathlib import Path
@@ -17,7 +18,12 @@ END = "# END terminal-agent project hooks"
 
 def read_hook_config(project):
     path = Path(project["directory"]) / ".terminal-agent" / "hooks.json"
-    result = {"enabled": False, "config_path": str(path), "fallback": "keyword"}
+    result = {
+        "enabled": False,
+        "config_path": str(path),
+        "fallback": "keyword",
+        "auto_registration": False,
+    }
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if data.get("project_id") == project["project_id"] and data.get("enabled") is True:
@@ -26,7 +32,13 @@ def read_hook_config(project):
             if not isinstance(events, list) or any(e not in EVENTS for e in events):
                 raise ValueError("invalid events")
             result.update(
-                enabled=True, fallback_seconds=max(5, min(120, float(grace))), events=events
+                enabled=True,
+                fallback_seconds=max(5, min(120, float(grace))),
+                events=events,
+                auto_registration=(
+                    data.get("auto_registration") is True
+                    and (path.parent / "registration.token").is_file()
+                ),
             )
     except (OSError, ValueError, TypeError, AttributeError):
         pass
@@ -53,6 +65,7 @@ def install_hooks(project, settings):
         local / ".gitignore",
         local / "hooks/report.py",
         local / "hooks/agent-event.ps1",
+        local / "registration.token",
     ]
     if root == Path.home().resolve() or any(not p.resolve().is_relative_to(root) for p in targets):
         raise Conflict("Hook 配置路径必须位于项目内，不能指向用户全局配置或项目外目录。")
@@ -131,6 +144,7 @@ def install_hooks(project, settings):
         tomllib.loads(codex)
         config = {
             "enabled": True,
+            "auto_registration": True,
             "project_id": project["project_id"],
             "events": EVENTS,
             "fallback_seconds": 15,
@@ -167,10 +181,13 @@ def install_hooks(project, settings):
     atomic_write(local / "hooks" / "agent-event.ps1", "\ufeff" + ps)
     ignore = local / ".gitignore"
     patterns = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
-    for pattern in ("bindings/", "runs/", "*.tmp"):
+    for pattern in ("bindings/", "runs/", "registration.token", "*.tmp"):
         if pattern not in patterns.splitlines():
             patterns = patterns.rstrip() + "\n" + pattern + "\n"
     atomic_write(ignore, patterns.lstrip("\n"))
+    registration = local / "registration.token"
+    if not registration.exists():
+        atomic_write(registration, secrets.token_urlsafe(32))
     atomic_write(claude_path, json.dumps(claude, ensure_ascii=False, indent=2) + "\n")
     atomic_write(codex_path, codex)
     atomic_write(config_path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")

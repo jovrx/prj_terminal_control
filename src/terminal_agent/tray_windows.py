@@ -9,6 +9,8 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
+from .tray_ui import TrayMenu, dpi_aware, show_dialog
+
 log = logging.getLogger(__name__)
 TRAY_MUTEX = "Local\\TerminalAgentManager.ResidentTray"
 WINDOW_CLASS = "TerminalAgentManager.ResidentTrayWindow"
@@ -16,10 +18,7 @@ WINDOW_TITLE = "Terminal Agent Manager Tray"
 
 
 def show_error(message):
-    import win32con
-    import win32gui
-
-    win32gui.MessageBox(0, message, "终端管理", win32con.MB_OK | win32con.MB_ICONERROR)
+    show_dialog(0, "终端管理", "操作未完成", message)
 
 
 class TrayInstance:
@@ -56,6 +55,7 @@ class WindowsTray:
         self.network_worker = None
         self.close_worker = None
         self.last_refresh = 0
+        self.menu_style = None
         self.taskbar_created = win32gui.RegisterWindowMessage("TaskbarCreated")
         self.tray_message = 0x0400 + 20
         self.timer = ctypes.WinDLL("user32", use_last_error=True)
@@ -124,39 +124,25 @@ class WindowsTray:
         elif command == self.RETRY:
             self._network(self.controller.connect)
         elif command == self.STATUS:
-            import win32con
-            import win32gui
-
             state = self.controller.snapshot()
-            win32gui.MessageBox(
+            show_dialog(
                 self.hwnd,
-                dict(self.menu_items())[self.STATUS] + "\n" + state.detail,
                 "终端管理状态",
-                win32con.MB_OK | win32con.MB_ICONINFORMATION,
+                dict(self.menu_items())[self.STATUS],
+                state.detail or "管理服务已连接，可打开管理界面查看终端、任务和飞书连接。",
             )
         elif command == self.EXIT:
             state = self.controller.snapshot()
             if (state.owned or state.state == "starting") and not self.confirm(
-                "退出将停止此托盘启动的管理服务、任务监控和飞书连接。\n"
-                "终端窗口及其中进程继续运行，未完成任务可能需要重新检查。是否退出？"
+                "退出后，管理服务、任务监控和飞书连接将停止。\n\n"
+                "终端窗口和进程继续运行，未完成任务的结果需要稍后重新检查。"
             ):
                 return
             self.quitting = True
             self.close_worker = self._background(self.controller.close)
 
     def _confirm(self, message):
-        import win32con
-        import win32gui
-
-        return (
-            win32gui.MessageBox(
-                self.hwnd,
-                message,
-                "退出终端管理",
-                win32con.MB_YESNO | win32con.MB_ICONQUESTION | win32con.MB_DEFBUTTON2,
-            )
-            == win32con.IDYES
-        )
+        return show_dialog(self.hwnd, "退出终端管理", "要退出终端管理吗？", message, confirm=True)
 
     def show_icon(self, add=False):
         import win32gui
@@ -171,34 +157,68 @@ class WindowsTray:
     def popup(self):
         import win32con
         import win32gui
+        import win32gui_struct
 
-        menu = win32gui.CreatePopupMenu()
-        try:
-            for command, label in self.menu_items():
-                flags = win32con.MF_STRING | (win32con.MF_GRAYED if self.quitting else 0)
-                win32gui.AppendMenu(menu, flags, command, label)
-            win32gui.SetForegroundWindow(self.hwnd)
+        with dpi_aware():
             x, y = win32gui.GetCursorPos()
-            selected = win32gui.TrackPopupMenu(
-                menu,
-                win32con.TPM_LEFTALIGN | win32con.TPM_RIGHTBUTTON | win32con.TPM_RETURNCMD,
+            # Keep the invisible owner on the tray's monitor so native menu/dialog
+            # metrics use that monitor's DPI instead of a stretched 96-DPI surface.
+            win32gui.SetWindowPos(
+                self.hwnd,
+                0,
                 x,
                 y,
                 0,
-                self.hwnd,
-                None,
+                0,
+                win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
             )
-            win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
-            if selected:
-                self.command(selected)
-        finally:
-            win32gui.DestroyMenu(menu)
+            menu = win32gui.CreatePopupMenu()
+            background = win32gui.CreateSolidBrush(0xFFFFFF)
+            try:
+                self.menu_style = TrayMenu(self.menu_items(), self.STATUS, self.EXIT)
+                win32gui.SetMenuInfo(menu, win32gui_struct.PackMENUINFO(hbrBack=int(background)))
+                extras = []  # MENUITEMINFO text buffers must outlive TrackPopupMenu.
+                order = (self.STATUS, self.OPEN, self.RETRY, self.LOGS, self.EXIT)
+                for command in order:
+                    if command in (self.OPEN, self.EXIT):
+                        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+                    info, buffers = win32gui_struct.PackMENUITEMINFO(
+                        fType=win32con.MFT_OWNERDRAW,
+                        wID=command,
+                        text=self.menu_style.labels[command],
+                        fState=win32con.MFS_DISABLED if self.quitting else 0,
+                    )
+                    extras.extend(buffers)
+                    win32gui.InsertMenuItem(menu, win32gui.GetMenuItemCount(menu), True, info)
+                win32gui.SetForegroundWindow(self.hwnd)
+                selected = win32gui.TrackPopupMenu(
+                    menu,
+                    win32con.TPM_LEFTALIGN | win32con.TPM_RIGHTBUTTON | win32con.TPM_RETURNCMD,
+                    x,
+                    y,
+                    0,
+                    self.hwnd,
+                    None,
+                )
+                win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
+            finally:
+                win32gui.DestroyMenu(menu)
+                win32gui.DeleteObject(background)
+                if self.menu_style:
+                    self.menu_style.close()
+                    self.menu_style = None
+        if selected:
+            self.command(selected)
 
     def message(self, hwnd, message, wparam, lparam):
         import win32con
         import win32gui
 
         try:
+            if message == win32con.WM_MEASUREITEM and self.menu_style:
+                return self.menu_style.measure(lparam)
+            if message == win32con.WM_DRAWITEM and self.menu_style:
+                return self.menu_style.draw(lparam)
             if message == self.taskbar_created:
                 self.show_icon(add=True)
                 return 0
@@ -250,9 +270,10 @@ class WindowsTray:
             window_class.lpfnWndProc = self.message
             win32gui.RegisterClass(window_class)
             try:
-                self.hwnd = win32gui.CreateWindow(
-                    WINDOW_CLASS, WINDOW_TITLE, 0, 0, 0, 0, 0, 0, 0, instance, None
-                )
+                with dpi_aware():
+                    self.hwnd = win32gui.CreateWindow(
+                        WINDOW_CLASS, WINDOW_TITLE, 0, 0, 0, 0, 0, 0, 0, instance, None
+                    )
                 self.icon = win32gui.LoadImage(
                     0,
                     str(Path(__file__).parent / "assets/tray.ico"),

@@ -180,6 +180,33 @@ def test_hook_history_is_scoped_paginated_deduplicated_and_private(hooked):
         reopened.close()
 
 
+def test_hook_history_excludes_resumed_before_pagination(hooked):
+    from fastapi.testclient import TestClient
+
+    from terminal_agent.api import create_app
+
+    store, _, _, manager, project, task, _ = hooked
+    context = event(hooked, "started")
+    event(hooked, "resumed", context)
+    event(hooked, "resumed", context)
+    event(hooked, "completed", context)
+    manager.settings.api_token = "history-test"
+    app = create_app(manager.settings, store=store, manager=manager, background=False)
+    with TestClient(app) as session:
+        params = {
+            "project_id": project["project_id"], "terminal_id": task["terminal_id"],
+            "exclude_resumed": True, "limit": 1,
+        }
+        auth = {"Authorization": "Bearer history-test"}
+        rows = session.get("/api/agent-hooks/history", headers=auth, params=params).json()
+        assert [row["event"] for row in rows] == ["completed"]
+        params["before"] = rows[-1]["id"]
+        older = session.get("/api/agent-hooks/history", headers=auth, params=params).json()
+        assert [row["event"] for row in older] == ["started"]
+        all_rows = session.get("/api/agent-hooks/history", headers=auth).json()
+        assert [row["event"] for row in all_rows].count("resumed") == 2
+
+
 def test_native_command_accepts_correlated_stop_and_notifies_completion(hooked):
     store, backend, _, manager, _, old_task, _ = hooked
     store.force_release(old_task["task_id"], old_task["terminal_id"], "test fixture")
@@ -300,6 +327,28 @@ def test_stop_is_only_candidate_and_never_overrides_unsafe_window(hooked, screen
         manager.tick()
     assert store.get_task(task["task_id"])["status"] != "COMPLETED"
     assert store.get_task(task["task_id"])["reserved"]
+
+
+@pytest.mark.parametrize("completion", ["", "Worked for 2s\n"])
+def test_hook_keeps_running_after_tool_error_and_accepts_recovered_result(hooked, completion):
+    store, backend, _, manager, _, task, _ = hooked
+    context = event(hooked, "started")
+    backend.screen = Screen(
+        text="OpenAI Codex\nError: Access denied: preview.png\n• Working (esc to interrupt)"
+    )
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "RUNNING"
+    event(hooked, "completed", context)
+    backend.screen = Screen(
+        text="OpenAI Codex\nError: Access denied: preview.png\n"
+        "• Ran pytest\n168 passed\n" + completion + "已完成四项优化。\n›"
+    )
+    manager.tick()
+    assert store.get_task(task["task_id"])["status"] == "RUNNING"
+    manager.tick()
+    result = store.get_task(task["task_id"])
+    assert result["status"] == "COMPLETED"
+    assert not result["reserved"]
 
 
 def test_stop_cannot_hide_new_error_before_ready_prompt(hooked):

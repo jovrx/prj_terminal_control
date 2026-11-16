@@ -4,6 +4,7 @@ import json
 import re
 from datetime import UTC, datetime
 
+from .detector import TOOL_PROGRESS
 from .models import Agent, RawWindow, ScreenState, Status
 
 CONTINUE_PROMPT = (
@@ -27,9 +28,6 @@ REQUEST_ERROR = re.compile(
     r"unable to connect to (?:API|server)\b|error sending request\b|"
     r"(?:模型请求|API请求|请求)(?:失败|超时)|(?:当前周期)?(?:用量|使用量|额度).{0,6}(?:超限|达到上限)"
     r")"
-)
-TOOL_PROGRESS = re.compile(
-    r"(?im)^\s*[•●]\s*(?:Ran |Read |Edited |Updated |Added |Deleted |Bash\(|Read\(|Edit\()"
 )
 REQUEST_FAILURE = re.compile(
     r"(?im)^[\s•●!✕×⚠■⎿│]*(?:API error|error|fatal|model request failed|request failed)[:\s]"
@@ -155,8 +153,10 @@ class AutomaticRecovery:
         errors = [i for i, line in enumerate(candidates) if REQUEST_ERROR.search(line)]
         if not errors:
             return False
-        # The CLI can finish its own retries: later tool progress supersedes an earlier error.
-        return not TOOL_PROGRESS.search("\n".join(candidates[errors[-1] + 1 :]))
+        # Use the same recovery/completion boundaries as terminal failure detection.
+        return self.manager.detector.has_new_error(
+            baseline, text, instruction, error_rule=REQUEST_ERROR
+        )
 
     def _delay(self, step):
         settings = self.manager.settings

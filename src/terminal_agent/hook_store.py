@@ -64,6 +64,9 @@ class HookStore:
             CREATE INDEX IF NOT EXISTS hook_history_terminal ON agent_hook_history(terminal_id,id);
             CREATE INDEX IF NOT EXISTS hook_history_project ON agent_hook_history(project_id,id);
         """)
+        from .hook_registration import HookRegistrations
+
+        self.registrations = HookRegistrations(self)
 
     def bind(self, project, agent, *, terminal_id=None, launch_id=None):
         if agent not in {"codex", "claude"} or bool(terminal_id) == bool(launch_id):
@@ -112,6 +115,7 @@ class HookStore:
         )
 
     def _binding(self, token_hash):
+        self.registrations.binding(token_hash)
         rows = self.store._rows(
             "SELECT * FROM agent_hook_bindings WHERE token_hash=?", (token_hash,)
         )
@@ -144,12 +148,14 @@ class HookStore:
         body_hash = digest(token_hash + event.model_dump_json())
         with self.store.transaction():
             binding, terminal, cfg = self._binding(token_hash)
+            automatic = self.registrations.binding(token_hash)
             # A reset may change session_id. Only a fully validated new started event
             # below may rebind it; other callbacks must still match the current session.
             if (
                 event.project_id != binding["project_id"]
                 or event.agent != binding["agent"]
                 or event.event not in cfg["events"]
+                or (automatic and automatic["session_id"] != event.session_id)
                 or (
                     event.event != "started"
                     and binding["session_id"]
@@ -170,6 +176,23 @@ class HookStore:
                 "('SENDING','RUNNING','WAITING_APPROVAL','RECOVERING')",
                 (terminal["terminal_id"],),
             )
+            if automatic:
+                from .recovery import CONTINUE_PROMPT
+
+                expected = (
+                    CONTINUE_PROMPT
+                    if tasks and tasks[0]["status"] == "RECOVERING"
+                    else tasks[0]["instruction"]
+                    if tasks
+                    else ""
+                )
+                if (
+                    not tasks
+                    or tasks[0]["agent"] != event.agent
+                    or (event.event == "started" and event.prompt_hash != prompt_digest(expected))
+                    or (event.event != "started" and event.task_id == "")
+                ):
+                    return self._external_event(token_hash, event, terminal, body_hash)
             if not tasks or tasks[0]["agent"] != event.agent:
                 raise Conflict("Hook 没有匹配的执行中任务。")
             task = tasks[0]
@@ -177,6 +200,8 @@ class HookStore:
                 "SELECT * FROM agent_hook_turns WHERE task_id=?", (task["task_id"],)
             )
             current = rows[0] if rows else None
+            if current and current["event"] == "superseded":
+                raise Conflict("本任务的 Hook 回合已被手动输入替换。")
             if event.event == "started":
                 dispatch = self.store._rows(
                     "SELECT at FROM history WHERE task_id=? AND status IN ('SENDING','RECOVERING') "
@@ -245,31 +270,83 @@ class HookStore:
                 "UPDATE agent_hook_bindings SET session_id=? WHERE token_hash=?",
                 (event.session_id, token_hash),
             )
-            self.store.db.execute(
-                "INSERT INTO agent_hook_events VALUES(?,?,?,?)",
-                (event.event_id, body_hash, json.dumps(response), time.time()),
-            )
+            self._record_event(event, terminal, body_hash, response)
             self.store.audit(task["task_id"], task["terminal_id"], "agent_hook", event.event)
-            self.store.db.execute(
-                "INSERT INTO agent_hook_history "
-                "(event_id,project_id,terminal_id,terminal_name,task_id,agent,session_id,event,"
-                "occurred_at,received_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    event.event_id,
-                    event.project_id,
-                    terminal["terminal_id"],
-                    terminal["display_name"] or terminal["title"] or terminal["terminal_id"],
-                    task["task_id"],
-                    event.agent,
-                    event.session_id,
-                    event.event,
-                    event.occurred_at,
-                    time.time(),
-                ),
-            )
         return response
 
-    def history(self, *, terminal_id=None, project_id=None, before=None, limit=50):
+    def _record_event(self, event, terminal, body_hash, response):
+        self.store.db.execute(
+            "INSERT INTO agent_hook_events VALUES(?,?,?,?)",
+            (event.event_id, body_hash, json.dumps(response), time.time()),
+        )
+        self.store.db.execute(
+            "INSERT INTO agent_hook_history "
+            "(event_id,project_id,terminal_id,terminal_name,task_id,agent,session_id,event,"
+            "occurred_at,received_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                event.event_id,
+                event.project_id,
+                terminal["terminal_id"],
+                terminal["display_name"] or terminal["title"] or terminal["terminal_id"],
+                response["task_id"],
+                event.agent,
+                event.session_id,
+                event.event,
+                event.occurred_at,
+                time.time(),
+            ),
+        )
+
+    def _external_event(self, token_hash, event, terminal, body_hash):
+        rows = self.store._rows(
+            "SELECT * FROM agent_hook_external_turns WHERE token_hash=?", (token_hash,)
+        )
+        current = rows[0] if rows else None
+        if event.event == "started":
+            if current and event.occurred_at < current["occurred_at"]:
+                raise Conflict("Hook 外部会话事件乱序。")
+            # Manual input replaced this process's managed turn. A delayed Stop from
+            # that turn must never complete the controller's reserved task.
+            self.store.db.execute(
+                "UPDATE agent_hook_turns SET event='superseded',received_at=0 WHERE token_hash=? "
+                "AND task_id IN (SELECT task_id FROM tasks WHERE reserved=1)",
+                (token_hash,),
+            )
+            response = {"task_id": "", "turn_key": secrets.token_urlsafe(24)}
+            self.store.db.execute(
+                "INSERT INTO agent_hook_external_turns VALUES(?,?,?,?,?) "
+                "ON CONFLICT(token_hash) DO UPDATE SET session_id=excluded.session_id,"
+                "native_turn=excluded.native_turn,turn_key=excluded.turn_key,"
+                "occurred_at=excluded.occurred_at",
+                (
+                    token_hash,
+                    event.session_id,
+                    event.native_turn,
+                    response["turn_key"],
+                    event.occurred_at,
+                ),
+            )
+        else:
+            if (
+                not current
+                or event.task_id != ""
+                or event.session_id != current["session_id"]
+                or event.native_turn != current["native_turn"]
+                or not secrets.compare_digest(event.turn_key or "", current["turn_key"])
+                or event.occurred_at < current["occurred_at"]
+            ):
+                raise Conflict("Hook 外部会话回合不匹配或事件乱序。")
+            response = {"task_id": "", "turn_key": current["turn_key"]}
+            self.store.db.execute(
+                "UPDATE agent_hook_external_turns SET occurred_at=? WHERE token_hash=?",
+                (event.occurred_at, token_hash),
+            )
+        self._record_event(event, terminal, body_hash, response)
+        return response
+
+    def history(
+        self, *, terminal_id=None, project_id=None, before=None, limit=50, exclude_resumed=False,
+    ):
         clauses, values = [], []
         for field, value in (("terminal_id", terminal_id), ("project_id", project_id)):
             if value is not None:
@@ -278,6 +355,8 @@ class HookStore:
         if before is not None:
             clauses.append("id<?")
             values.append(before)
+        if exclude_resumed:
+            clauses.append("event != 'resumed'")
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return self.store._rows(
             "SELECT * FROM agent_hook_history" + where + " ORDER BY id DESC LIMIT ?",
@@ -289,6 +368,8 @@ class HookStore:
         if not rows:
             return None
         turn = rows[0]
+        if turn["event"] == "superseded":
+            return None
         try:
             _, _, cfg = self._binding(turn["token_hash"])
         except Conflict:

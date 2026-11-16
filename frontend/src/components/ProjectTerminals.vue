@@ -392,7 +392,13 @@ async function remove() {
             失败/超时 {{ agentStatus.counts.failed }} · 未知 {{ agentStatus.counts.unknown }} · 离线
             {{ agentStatus.counts.offline }}
           </p>
-          <p v-if="agentStatus?.hook.enabled">项目 Hook 已启用；新启动的 Agent 会话生效</p>
+          <p v-if="agentStatus?.hook.enabled">
+            {{
+              agentStatus.hook.auto_registration
+                ? '项目 Hook 已启用；直接启动 Agent 可自动接入'
+                : '项目 Hook 已启用；更新项目 Hook 可启用自动接入'
+            }}
+          </p>
           <p v-else-if="project">尚未启用项目 Hook，使用终端状态检测</p>
         </div>
         <div v-if="project" class="project-actions">

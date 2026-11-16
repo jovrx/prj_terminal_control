@@ -27,6 +27,43 @@ def test_current_screen_signals(text, agent, state):
     assert result.state == state
 
 
+@pytest.mark.parametrize(
+    "output,failed",
+    [
+        ("Error: request failed\n›", True),
+        ("Error: request failed\nTry again later\n›", True),
+        ("Error: request failed\nWorked for 2s\n›", True),
+        ("Error: preview failed\nWorked for 2s\n已完成优化，测试通过\n›", False),
+        ("Error: preview failed\n• Ran pytest\n168 passed\n❯", False),
+        ("Error: preview failed\n● Bash(pytest)\n168 passed\n❯", False),
+        ("• Ran pytest\nError: request failed\n❯", True),
+        ("Worked for 2s\nError: request failed\n›", True),
+        ("Error: preview failed\n• Ran pytest\nFatal: agent exited\n›", True),
+        ("```text\nError: example only\n```\nWorked for 2s\nDone\n›", False),
+        ("Error: request failed\n```text\n• Ran pytest\n```\n›", True),
+        ("Error: request failed\n```text\nWorked for 2s\n```\nDone\n›", True),
+    ],
+)
+def test_only_unresolved_new_errors_fail_the_turn(output, failed):
+    assert Detector().has_new_error("OpenAI Codex\n›", "OpenAI Codex\n" + output) == failed
+
+
+def test_old_completion_cannot_clear_new_error():
+    baseline = "OpenAI Codex\nWorked for 2s\nOld answer\n›"
+    current = "OpenAI Codex\nError: request failed\nWorked for 2s\nNew answer\n›"
+    assert Detector().has_new_error(baseline, current)
+
+
+def test_echoed_completion_cannot_clear_new_error():
+    current = "OpenAI Codex\nError: request failed\nWorked for 2s\nSome text\n›"
+    assert Detector().has_new_error("OpenAI Codex\n›", current, "Worked for 2s")
+
+
+def test_ready_composer_footer_is_not_a_final_report():
+    screen = modern_codex_screen("Error: request failed\nWorked for 2s")
+    assert Detector().has_new_error("OpenAI Codex\n›", screen.text)
+
+
 def test_title_alone_cannot_authorize_input():
     result = Detector().detect(Screen(text="", title="Codex", readable=False))
     assert result.state == ScreenState.UNKNOWN
@@ -257,3 +294,23 @@ def test_worked_marker_inside_code_block_is_not_completion_evidence():
     before = "OpenAI Codex\n›"
     after = "OpenAI Codex\nHere is an example:\n```text\nWorked for 2s\n```\n›"
     assert not Detector().has_new_completion(before, after)
+
+
+@pytest.mark.parametrize("boundary", ["• Ran Get-Date", "• Answer completed", "› New question"])
+def test_collapsed_tool_code_fence_does_not_hide_later_completion(boundary):
+    before = (
+        'OpenAI Codex\n• Called browser\n    ```json\n    {"ok": true}\n'
+        "    +2 lines (ctrl+t to view transcript)\n"
+        "• Previous answer\n  Worked for 8m 28s • 13:58\n›"
+    )
+    after = before + f"\n{boundary}\n  Worked for 1m 8s • 14:00\n›"
+    assert Detector().has_new_completion(before, after)
+    assert not Detector().has_new_completion(before, before + "\n• Ordinary new output\n›")
+
+
+def test_message_bullets_inside_code_example_cannot_expose_quoted_completion():
+    after = (
+        "OpenAI Codex\n• Example:\n  ```text\n  • Answer completed\n"
+        "  Worked for 2s\n  ```\n›"
+    )
+    assert not Detector().has_new_completion("OpenAI Codex\n›", after)

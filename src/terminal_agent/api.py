@@ -20,6 +20,7 @@ from .feishu import EventError
 from .feishu_runtime import FeishuFleet
 from .feishu_settings import FeishuBotPatch, FeishuPatch, FeishuSharedPatch, restore_feishu
 from .feishu_ws import FeishuWebsocket
+from .hook_registration import ConfirmRegistration, RegistrationRequest
 from .hook_store import HookEvent
 from .models import Status, TaskRequest
 from .projects import (
@@ -241,11 +242,13 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     def hook_history(
         terminal_id: str | None = None,
         project_id: str | None = None,
+        exclude_resumed: bool = False,
         before: Annotated[int | None, Query(ge=1)] = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ):
         return manager.hooks.history(
-            terminal_id=terminal_id, project_id=project_id, before=before, limit=limit
+            terminal_id=terminal_id, project_id=project_id, before=before, limit=limit,
+            exclude_resumed=exclude_resumed,
         )
 
     @app.post("/api/projects/{project_id}/hooks", dependencies=protected)
@@ -265,6 +268,43 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         if not credentials or not manager.hooks.authenticated(credentials.credentials):
             raise HTTPException(401, "Project Hook session required")
         return credentials.credentials
+
+    @app.post("/api/agent-hooks/register")
+    async def register_hook(
+        request: Request,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    ):
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 8192:
+                raise HTTPException(413, "Hook registration payload too large")
+        try:
+            registration = RegistrationRequest.model_validate_json(body)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from exc
+        from starlette.concurrency import run_in_threadpool
+
+        def register():
+            if not credentials or not manager.hooks.registrations.authorized(
+                registration.project_id, credentials.credentials
+            ):
+                raise HTTPException(401, "Project Hook registration credential required")
+            return manager.hooks.registrations.register(registration)
+
+        return await run_in_threadpool(register)
+
+    @app.get("/api/agent-hooks/registrations", dependencies=protected)
+    def hook_registrations():
+        return manager.hooks.registrations.list()
+
+    @app.post("/api/agent-hooks/registrations/{registration_id}/confirm", dependencies=protected)
+    def confirm_hook_registration(registration_id: str, body: ConfirmRegistration):
+        return manager.hooks.registrations.confirm(registration_id, body.terminal_id)
+
+    @app.delete("/api/agent-hooks/registrations/{registration_id}", dependencies=protected)
+    def revoke_hook_registration(registration_id: str):
+        return manager.hooks.registrations.revoke(registration_id)
 
     @app.post("/api/agent-hooks/events")
     async def agent_hook_event(request: Request, token: Annotated[str, Depends(hook_authorize)]):

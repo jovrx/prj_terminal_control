@@ -62,9 +62,21 @@ export interface HookHistoryEvent {
   occurred_at: number
   received_at: number
 }
+export interface HookRegistration {
+  registration_id: string
+  project_id: string
+  agent: 'codex' | 'claude'
+  session_id: string
+  process_id: number
+  terminal_id: string | null
+  status: 'pending' | 'active' | 'stale'
+  reason: string
+  created_at: string
+  updated_at: string
+}
 export interface ProjectAgentStatus {
   project_id: string
-  hook: { enabled: boolean; config_path?: string; fallback: 'keyword' }
+  hook: { enabled: boolean; auto_registration?: boolean; config_path?: string; fallback: 'keyword' }
   counts: Record<
     | 'ready'
     | 'running'

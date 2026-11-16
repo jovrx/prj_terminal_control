@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -142,7 +143,7 @@ def report(root, agent, payload):
     token = os.environ.get("TERMINAL_AGENT_HOOK_TOKEN", "")
     event = NATIVE.get(payload.get("hook_event_name"))
     session = payload.get("session_id")
-    if not token or not event or not session or payload.get("agent_id"):
+    if not event or not session or payload.get("agent_id"):
         return {}
     root = Path(root)
     config = json.loads((root / ".terminal-agent/hooks.json").read_text(encoding="utf-8-sig"))
@@ -155,6 +156,36 @@ def report(root, agent, payload):
         or url.username
         or url.password
     ):
+        return {}
+    # No management token is used. Each direct CLI session registers with a
+    # project-local bootstrap credential and receives its own event credential.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def register():
+        secret_path = root / ".terminal-agent/registration.token"
+        if not secret_path.exists():
+            return ""
+        secret = secret_path.read_text(encoding="utf-8").strip()
+        request = urllib.request.Request(
+            config["endpoint"].rsplit("/", 1)[0] + "/register",
+            data=json.dumps(
+                {
+                    "project_id": config["project_id"],
+                    "agent": agent,
+                    "session_id": session,
+                    "cwd": payload.get("cwd", ""),
+                    "reporter_pid": os.getpid(),
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + secret},
+        )
+        with opener.open(request, timeout=2) as response:
+            result = json.load(response)
+        return result.get("token", "") if result.get("status") == "active" else ""
+
+    if not token:
+        token = register()
+    if not token:
         return {}
     path = root / ".terminal-agent/runs" / (digest(token + session) + ".json")
     context = {}
@@ -190,10 +221,22 @@ def report(root, agent, payload):
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
     )
     # Ignore proxy environment variables: this callback must remain on loopback.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=2) as response:
-        result = json.load(response)
-    if event == "started" and result.get("task_id") and result.get("turn_key"):
+    try:
+        with opener.open(request, timeout=2) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        # A manually launched CLI can inherit an obsolete controller credential.
+        # Only a new prompt can establish a fresh turn; never replay an old Stop.
+        if exc.code != 401 or event != "started":
+            raise
+        token = register()
+        if not token:
+            return {}
+        request.add_header("Authorization", "Bearer " + token)
+        path = root / ".terminal-agent/runs" / (digest(token + session) + ".json")
+        with opener.open(request, timeout=2) as response:
+            result = json.load(response)
+    if event == "started" and "task_id" in result and result.get("turn_key"):
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         prompt_hash = prompt_digest(payload.get("prompt", ""))

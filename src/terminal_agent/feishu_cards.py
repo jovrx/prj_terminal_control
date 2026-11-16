@@ -29,15 +29,40 @@ STATES = {
     "error": "异常",
 }
 TASK_STATES = {
+    "RECEIVED": "已接收",
+    "QUEUED": "排队中",
+    "LOCATING": "正在定位终端",
+    "STARTING_AGENT": "正在启动 Agent",
+    "READY": "准备发送",
+    "SENDING": "正在发送",
+    "RUNNING": "执行中",
     "WAITING_RECOVERY": "等待自动恢复",
     "RECOVERING": "正在验证恢复",
     "COMMAND_SENT": "命令已发送",
     "COMPLETED": "已完成",
     "WAITING_APPROVAL": "等待人工确认",
-    "FAILED": "失败",
-    "TIMEOUT": "超时",
+    "FAILED": "执行失败",
+    "TIMEOUT": "超时，结果待确认",
     "NEEDS_MANUAL_CHECK": "需要检查终端",
     "CANCELLED": "已停止跟踪",
+}
+TASK_HINTS = {
+    "RECEIVED": "任务已接收，请刷新状态查看进度。",
+    "QUEUED": "任务正在排队，请等待执行。",
+    "LOCATING": "正在定位目标终端，请稍候。",
+    "STARTING_AGENT": "正在启动 Agent，请稍候。",
+    "READY": "即将发送任务，请稍候。",
+    "SENDING": "正在向终端发送，请勿重复提交。",
+    "RUNNING": "终端正在执行，可刷新状态或查看截图。",
+    "WAITING_APPROVAL": "请在电脑上完成确认或登录，再刷新状态。",
+    "WAITING_RECOVERY": "正在等待自动恢复，请稍候。",
+    "RECOVERING": "正在验证恢复结果，请稍候。",
+    "COMPLETED": "任务已完成，可继续填写下一项任务。",
+    "COMMAND_SENT": "仅确认命令已发送，请查看截图核对执行结果。",
+    "FAILED": "检测到执行异常，请查看截图和任务详情，检查失败原因后再决定后续操作。",
+    "TIMEOUT": "跟踪已超时，终端可能仍在执行。请查看截图确认进度，避免重复提交。",
+    "NEEDS_MANUAL_CHECK": "请查看截图，并在电脑上检查终端。",
+    "CANCELLED": "已停止跟踪；终端中的执行可能仍在继续，请查看截图确认。",
 }
 
 
@@ -45,8 +70,11 @@ def plain(text):
     return {"tag": "plain_text", "content": str(text)}
 
 
-def text_block(text):
-    return {"tag": "div", "text": plain(text)}
+def text_block(text, *, muted=False):
+    content = plain(text)
+    if muted:
+        content.update(text_size="notation", text_color="grey")
+    return {"tag": "div", "text": content}
 
 
 def card(title, elements, color="blue"):
@@ -54,7 +82,12 @@ def card(title, elements, color="blue"):
         "schema": "2.0",
         "config": {"update_multi": True, "enable_forward": False, "width_mode": "default"},
         "header": {"title": plain(title), "template": color},
-        "body": {"direction": "vertical", "vertical_spacing": "8px", "elements": elements},
+        "body": {
+            "direction": "vertical",
+            "padding": "12px",
+            "vertical_spacing": "12px",
+            "elements": elements,
+        },
     }
 
 
@@ -74,12 +107,13 @@ def collapsed(title, elements, *, expanded=False):
     }
 
 
-def button(label, token, action, **values):
+def button(label, token, action, *, type="default", **values):
     return {
         "tag": "button",
         "text": plain(label),
-        "type": "default",
+        "type": type,
         "width": "fill",
+        "size": "large",
         "behaviors": [{"type": "callback", "value": {"action": action, "token": token, **values}}],
     }
 
@@ -88,15 +122,36 @@ def row(*elements):
     return {
         "tag": "column_set",
         "flex_mode": "none",
+        "horizontal_spacing": "8px",
         "columns": [
-            {"tag": "column", "width": "weighted", "weight": 1, "elements": [element]}
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_align": "center",
+                "elements": [element],
+            }
             for element in elements
         ],
     }
 
 
 def actions(*controls):
-    return [row(*controls[i : i + 2]) for i in range(0, len(controls), 2)]
+    rows, pending = [], []
+    for control in controls:
+        if len(control.get("text", {}).get("content", "")) > 16:
+            if pending:
+                rows.append(row(*pending))
+                pending = []
+            rows.append(row(control))
+        else:
+            pending.append(control)
+            if len(pending) == 2:
+                rows.append(row(*pending))
+                pending = []
+    if pending:
+        rows.append(row(*pending))
+    return rows
 
 
 def form_button(label, token, operation="submit", suffix="", **values):
@@ -107,6 +162,7 @@ def form_button(label, token, operation="submit", suffix="", **values):
         "form_action_type": "submit",
         "type": "default",
         "width": "fill",
+        "size": "large",
         **values,
     }
 
@@ -175,32 +231,52 @@ class FeishuCards:
         return name if len(name) <= 20 else name[:19] + "…"
 
     def _summary(self, terminal, *, agent=None):
+        project = " ".join(self._project_name(terminal).split())
+        project = project if len(project) <= 16 else project[:15] + "…"
         return (
-            f"{self._project_name(terminal)} · {self._short_terminal_name(terminal)}\n"
+            f"{project} · {self._short_terminal_name(terminal)}\n"
             f"{AGENTS.get(agent or terminal['agent'], '未识别')}"
         )
 
     def _management(self, settings, user_id, chat_id, target, token, *, release_task_id=None):
-        controls = actions(
-            button("重新识别", token, "rescan"),
-            button("↑ 上一条历史", token, "key", key="up"),
-            button("↓ 下一条历史", token, "key", key="down"),
-            button("Esc", token, "key", key="esc"),
-            button("临时置顶", token, "topmost"),
-            button("切换终端", token, "list"),
-            button("新建终端", token, "new_terminal"),
-            button("新建项目", token, "new_project"),
-            button("分配项目", token, "open_assign_project"),
+        controls = [text_block("终端与项目")]
+        controls.extend(
+            actions(
+                button("重新识别", token, "rescan"),
+                button("临时置顶", token, "topmost"),
+                button("新建终端", token, "new_terminal"),
+                button("新建项目", token, "new_project"),
+                button("分配项目", token, "open_assign_project"),
+            )
         )
+        protected_controls = []
         # Closing protection and recovery must remain visible outside the collapsed area.
         if not self.store.closing_terminal(target["terminal_id"]):
-            controls.extend(self.terminal_controls.close_controls(target, token))
-        controls.extend(
+            protected_controls.extend(self.terminal_controls.close_controls(target, token))
+        protected_controls.extend(
             self._release_control(
                 settings, user_id, chat_id, release_task_id, target["terminal_id"], token
             )
         )
+        if protected_controls:
+            controls.append(text_block("谨慎操作"))
+            controls.extend(protected_controls)
         return collapsed("终端管理", controls)
+
+    @staticmethod
+    def _terminal_keys(token):
+        return collapsed(
+            "终端按键",
+            [
+                text_block("直接操作终端，点击后立即执行。", muted=True),
+                *actions(
+                    button("回车", token, "key", key="enter"),
+                    button("Esc", token, "key", key="esc"),
+                    button("↑ 上一条历史", token, "key", key="up"),
+                    button("↓ 下一条历史", token, "key", key="down"),
+                ),
+            ],
+        )
 
     def _details(self, target, *, task=None):
         text = f"{self._project_text(target)}\n终端：{self._terminal_name(target)}"
@@ -222,10 +298,14 @@ class FeishuCards:
         if target.get("display_name") and target.get("title"):
             text += f"\n窗口标题：{target['title']}"
         if task:
-            text += (
-                f"\n任务：{task['task_id']}\n"
-                f"状态：{TASK_STATES.get(task['status'], task['status'])}"
-            )
+            text += f"\n任务：{task['task_id']}\n状态：{TASK_STATES.get(task['status'], '处理中')}"
+            text += f"\n任务内容：{task['instruction']}"
+            if task.get("summary"):
+                text += f"\n执行说明：{task['summary']}"
+            if task.get("error"):
+                text += f"\n错误信息：{task['error']}"
+            if task.get("source") == "task_pool":
+                text += f"\n原项目：{task['pool_project_name'] or '未分组'}"
         return collapsed("任务详情" if task else "终端详情", [text_block(text)])
 
     def _listing(self, settings, user_id, chat_id, page=0):
@@ -274,18 +354,31 @@ class FeishuCards:
             elements.append(
                 collapsed("项目目录", [text_block(value) for value in project_details.values()])
             )
-        controls = [
-            button("新建终端", token, "new_terminal"),
-            button("新建项目", token, "new_project"),
-            button("项目排序", token, "project_sorting"),
-            button("刷新终端", token, "rescan", page=page),
-            button("最近任务", token, "tasks"),
-        ]
+        navigation = []
         if page:
-            controls.append(button("上一页", token, "list", page=page - 1))
+            navigation.append(button("上一页", token, "list", page=page - 1))
         if (page + 1) * PAGE_SIZE < len(rows):
-            controls.append(button("下一页", token, "list", page=page + 1))
-        elements.extend(actions(*controls))
+            navigation.append(button("下一页", token, "list", page=page + 1))
+        if navigation:
+            elements.append(row(*navigation))
+        elements.extend(
+            [
+                row(button("新建终端", token, "new_terminal", type="primary_filled")),
+                row(
+                    button("最近任务", token, "tasks"),
+                    button("刷新终端", token, "rescan", page=page),
+                ),
+                collapsed(
+                    "项目管理",
+                    [
+                        row(
+                            button("新建项目", token, "new_project"),
+                            button("项目排序", token, "project_sorting"),
+                        )
+                    ],
+                ),
+            ]
+        )
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
         title = "终端控制台" if pages == 1 else f"终端控制台 · {page + 1}/{pages}"
         return card(title, elements)
@@ -308,7 +401,7 @@ class FeishuCards:
                 row(
                     text_block(
                         f"{self._project_name(terminal)} · {self._short_terminal_name(terminal)}\n"
-                        f"{TASK_STATES.get(task['status'], task['status'])} · "
+                        f"{TASK_STATES.get(task['status'], '处理中')} · "
                         f"{task['task_id'][:12]}"
                     ),
                     button("查看任务", token, "status"),
@@ -360,7 +453,6 @@ class FeishuCards:
         category="native",
         submission_token="",
         catalog=None,
-        shortcuts_expanded=False,
         pool_id=None,
     ):
         quick_tasks = [task.model_dump() for task in settings.quick_tasks]
@@ -395,20 +487,28 @@ class FeishuCards:
         blocked = self.chat.submit_block_reason(target, target["agent"])
         available = not blocked
         elements = [
-            text_block(
-                f"{self._summary(target)} · {'可发送任务' if available else '待处理 · 展开详情'}"
-            )
+            text_block(f"{self._summary(target)} · {'可发送任务' if available else '暂不可发送'}")
         ]
+        if blocked:
+            elements.append(text_block(f"发送限制：{blocked}"))
         if task_id:
             task = self.store.get_task(task_id)
             elements.append(
-                text_block(f"最近任务 · {TASK_STATES.get(task['status'], task['status'])}")
+                text_block(f"最近任务 · {TASK_STATES.get(task['status'], '处理中')}", muted=True)
             )
         controls = [
-            row(button("回车", token, "key", key="enter")),
+            text_block("点击快捷项只会填入内容，确认后再发送。", muted=True),
             row(
-                select("shortcut_category", "快捷分类", CATEGORIES.items(), category),
-                form_button("应用分类", token, "category"),
+                *[
+                    form_button(
+                        label,
+                        token,
+                        "category",
+                        f"_{index}",
+                        type="primary" if key == category else "default",
+                    )
+                    for index, (key, label) in enumerate(CATEGORIES.items())
+                ]
             ),
         ]
         quick = [
@@ -426,7 +526,7 @@ class FeishuCards:
                     select(
                         "more_command", "更多命令" if category == "native" else "更多任务", more
                     ),
-                    form_button("填入所选命令", token, "more"),
+                    form_button("填入所选内容", token, "more"),
                 )
             )
         for index, item in enumerate(shortcuts):
@@ -446,6 +546,7 @@ class FeishuCards:
                 "label": plain("任务内容"),
                 "placeholder": plain("点击快捷项预填，也可直接填写任务或原生命令"),
                 "rows": 3,
+                "width": "fill",
             },
             form_button(
                 "发送命令" if input_kind(target["agent"], default) == "command" else "发送任务",
@@ -453,11 +554,11 @@ class FeishuCards:
                 type="primary_filled",
                 disabled=not available,
             ),
-            collapsed("快捷命令与任务", controls, expanded=shortcuts_expanded),
             row(
                 form_button("查看状态", token, "status"),
                 form_button("查看截图", token, "screenshot"),
             ),
+            collapsed("快捷命令与任务", controls, expanded=True),
         ]
         if pool_items or pool_id:
             form_controls.insert(
@@ -489,6 +590,7 @@ class FeishuCards:
                 "elements": form_controls,
             }
         )
+        elements.append(self._terminal_keys(token))
         if self.store.closing_terminal(target["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(target, token))
         elements.append(
@@ -504,6 +606,7 @@ class FeishuCards:
         elements.append(
             self._details(target, task=self.store.get_task(task_id) if task_id else None)
         )
+        elements.append(row(button("切换终端", token, "list"), button("最近任务", token, "tasks")))
         return card("终端操作", elements)
 
     def _submit_task(
@@ -715,7 +818,7 @@ class FeishuCards:
                                 f"{self._project_text(terminal)}\n"
                                 f"终端：{terminal['title'] or task['terminal_id']}\n"
                                 f"任务：{task['task_id']}\n"
-                                f"状态：{TASK_STATES.get(task['status'], task['status'])}"
+                                f"状态：{TASK_STATES.get(task['status'], '处理中')}"
                             ),
                             text_block(
                                 "可释放来自其他机器人或渠道的任务占用。"
@@ -820,7 +923,13 @@ class FeishuCards:
                     raise ValueError("invalid draft")
                 category = context["shortcut_category"]
                 if operation == "category":
-                    category = fields.get("shortcut_category")
+                    if form_action and form_action[3] is not None:
+                        index = int(form_action[3])
+                        if not 0 <= index < len(CATEGORIES):
+                            raise ValueError("category outside card")
+                        category = list(CATEGORIES)[index]
+                    else:
+                        category = fields.get("shortcut_category")
                     if not isinstance(category, str) or category not in CATEGORIES:
                         raise ValueError("invalid category")
                 else:
@@ -860,7 +969,6 @@ class FeishuCards:
                         task_id=context.get("task_id", ""),
                         submission_token=context.get("submission_token", token),
                         catalog=context.get("shortcut_catalog"),
-                        shortcuts_expanded=operation == "category",
                         pool_id=context.get("pool_id") if operation == "category" else None,
                     ),
                 )
@@ -967,7 +1075,10 @@ class FeishuCards:
         except (KeyError, TypeError):
             return {"ignored": True}
 
-    def result_card(self, settings, user_id, chat_id, task_id, image_key="", *, task_snapshot=None):
+    def result_card(
+        self, settings, user_id, chat_id, task_id, image_key="", *,
+        task_snapshot=None, image_upload_failed=False, delivery_retry=False,
+    ):
         route = self.store.feishu_task_route(task_id)
         if not route or (route["app_id"], route["user_id"], route["chat_id"]) != (
             settings.app_id,
@@ -977,6 +1088,14 @@ class FeishuCards:
             raise NotFound("task is outside this conversation")
         task = task_snapshot if task_snapshot is not None else self.store.get_task(task_id)
         image_key = image_key or route["image_key"]
+        if task["status"] == "COMPLETED" and image_key:
+            content = card("", [{
+                "tag": "img", "img_key": image_key,
+                "alt": plain("终端执行结果截图"), "preview": True,
+                "scale_type": "fit_horizontal",
+            }])
+            content.pop("header")
+            return content
         terminal = self.store.get_terminal(task["terminal_id"])
         token = self._context(
             settings,
@@ -988,22 +1107,36 @@ class FeishuCards:
             task_id=task_id,
             release_task_id=task_id,
         )
-        elements = [
-            text_block(
-                f"{TASK_STATES.get(task['status'], task['status'])} · 耗时 "
-                f"{task['duration_seconds'] if task['duration_seconds'] is not None else '-'} 秒"
-            ),
-            text_block(self._summary(terminal, agent=task["agent"])),
-        ]
-        if task.get("source") == "task_pool":
+        if task["status"] == "COMPLETED":
+            notice = (
+                "截图上传失败，可点击「查看截图」重试。"
+                if image_upload_failed
+                else "点击「查看截图」加载结果截图。"
+                if task["screenshot_status"] == "captured"
+                else "结果截图不可用，可在电脑上查看终端结果。"
+            )
+            controls = [button("继续任务", token, "new_task", type="primary_filled")]
+            if task["screenshot_status"] == "captured":
+                controls.append(button("查看截图", token, "screenshot"))
+            return card("结果截图", [text_block(notice, muted=True), *actions(*controls)], "green")
+        status = TASK_STATES.get(task["status"], "处理中")
+        if task["duration_seconds"] is not None:
+            status += f" · 耗时 {task['duration_seconds']:g} 秒"
+        elements = [text_block(status)]
+        elements.append(text_block(self._summary(terminal, agent=task["agent"]), muted=True))
+        if route["attempts"] and route["last_status"] != task["status"]:
             elements.append(
                 text_block(
-                    f"来源：任务池 · {task['pool_title']}\n"
-                    f"原项目：{task['pool_project_name'] or '未分组'}"
+                    "上次通知发送失败，本次为重试通知。" if delivery_retry
+                    else "飞书通知发送失败，正在自动重试；请以当前任务状态为准。",
+                    muted=True,
                 )
             )
+        if task.get("source") == "task_pool":
+            elements.append(text_block(f"来源：任务池 · {task['pool_title']}", muted=True))
+        screenshot = []
         if image_key:
-            elements.append(
+            screenshot.append(
                 {
                     "tag": "img",
                     "img_key": image_key,
@@ -1012,31 +1145,51 @@ class FeishuCards:
                     "scale_type": "fit_horizontal",
                 }
             )
-        elif task["status"] == "COMPLETED":
-            elements.append(text_block("任务已完成，点击「查看截图」获取保存的结果画面。"))
         if task["input_kind"] == "command":
             if task["status"] == "COMPLETED":
                 notice = "命令已完成，已确认终端稳定回到可输入状态。"
             elif task["status"] == "COMMAND_SENT":
                 notice = "仅确认命令已发送，不代表命令执行成功。请查看截图核对；菜单需在终端操作。"
-            elif task["status"] in {"FAILED", "TIMEOUT", "NEEDS_MANUAL_CHECK", "CANCELLED"}:
+            elif task["status"] in {"FAILED", "TIMEOUT"}:
+                notice = TASK_HINTS[task["status"]]
+            elif task["status"] in {"NEEDS_MANUAL_CHECK", "CANCELLED"}:
                 notice = "命令未确认完成，请查看截图并检查终端。"
+            elif task["status"] == "WAITING_APPROVAL":
+                notice = "命令正在等待确认，请在电脑上处理后刷新状态。"
+            elif task["status"] != "RUNNING":
+                notice = TASK_HINTS.get(task["status"], "请刷新状态查看进度。")
             else:
                 notice = "正在跟踪命令响应，返回稳定输入状态后通知完成；菜单需在终端操作。"
-            elements.append(text_block(notice))
-        elements.extend(
-            actions(
-                button("查看截图", token, "screenshot"),
-                button("新任务", token, "new_task"),
-                button("查看状态", token, "status"),
+            elements.append(text_block(notice, muted=True))
+        else:
+            elements.append(
+                text_block(TASK_HINTS.get(task["status"], "请刷新状态查看进度。"), muted=True)
             )
-        )
+        if task["status"] in {
+            "FAILED",
+            "TIMEOUT",
+            "WAITING_APPROVAL",
+            "NEEDS_MANUAL_CHECK",
+            "CANCELLED",
+            "COMMAND_SENT",
+        }:
+            primary = button("查看截图", token, "screenshot", type="primary_filled")
+            secondary = [button("刷新状态", token, "status")]
+        else:
+            primary = button("刷新状态", token, "status", type="primary_filled")
+            secondary = [button("查看截图", token, "screenshot")]
+        elements.append(row(primary))
+        elements.extend(actions(*secondary))
+        if screenshot:
+            elements.append(collapsed("结果截图 · 点击展开", screenshot))
+        elements.append(self._terminal_keys(token))
         if self.store.closing_terminal(terminal["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(terminal, token))
         elements.append(
             self._management(settings, user_id, chat_id, terminal, token, release_task_id=task_id)
         )
         elements.append(self._details(terminal, task=task))
+        elements.append(row(button("切换终端", token, "list"), button("最近任务", token, "tasks")))
         return card(
             "命令状态"
             if task["input_kind"] == "command"
@@ -1047,9 +1200,9 @@ class FeishuCards:
             "green"
             if task["status"] == "COMPLETED"
             else "red"
-            if task["status"] in {"FAILED", "TIMEOUT"}
+            if task["status"] == "FAILED"
             else "orange"
-            if task["status"] in {"WAITING_APPROVAL", "NEEDS_MANUAL_CHECK"}
+            if task["status"] in {"TIMEOUT", "WAITING_APPROVAL", "NEEDS_MANUAL_CHECK"}
             else "blue",
         )
 
@@ -1528,6 +1681,7 @@ class FeishuCards:
         ):
             try:
                 key = route["image_key"]
+                image_upload_failed = False
                 task = self.store.get_task(route["task_id"])
                 if task["status"] not in TASK_STATES:
                     continue
@@ -1536,8 +1690,14 @@ class FeishuCards:
                     and task["screenshot_status"] == "captured"
                     and not key
                 ):
-                    key = notifier.upload_image(self.store.task_screenshot(task["task_id"]))
-                    self.store.feishu_result_image(task["task_id"], key)
+                    screenshot = self.store.task_screenshot(task["task_id"])
+                    try:
+                        key = notifier.upload_image(screenshot)
+                    except Exception:
+                        image_upload_failed = True
+                        log.warning("Feishu result image upload failed; delivering retry controls")
+                    else:
+                        self.store.feishu_result_image(task["task_id"], key)
                 content = self.result_card(
                     settings,
                     route["user_id"],
@@ -1545,6 +1705,8 @@ class FeishuCards:
                     route["task_id"],
                     key,
                     task_snapshot=task,
+                    image_upload_failed=image_upload_failed,
+                    delivery_retry=True,
                 )
                 notifier.send_card(
                     route["chat_id"], content, uuid=f"result:{route['task_id']}:{task['status']}"

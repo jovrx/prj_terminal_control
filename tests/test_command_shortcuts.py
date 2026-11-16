@@ -32,15 +32,37 @@ def test_native_shortcut_prefills_exact_command_without_submitting(cards_context
     assert store.list_tasks()[0]["instruction"] == "/compact"
 
 
-def test_category_switch_keeps_draft_and_exposes_configured_tasks(cards_context):
+def test_shortcuts_are_visible_on_open_prefill_and_refresh(cards_context):
+    _, _, settings, cards, _ = cards_context
+    content = workspace(cards_context)
+
+    def expanded(card):
+        form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
+        return next(e for e in form["elements"] if e["tag"] == "collapsible_panel")["expanded"]
+
+    assert expanded(content)
+    labels = [b["text"]["content"] for b in buttons(content)]
+    assert "Git" in labels and "/clear 清空并新建会话" in labels
+    filled = click(cards, settings, content, "/compact 压缩上下文")["card"]["data"]
+    assert expanded(filled)
+    refreshed = click(cards, settings, filled, "查看状态", form="/compact")["card"]["data"]
+    assert expanded(refreshed)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_category_switch_keeps_draft_and_exposes_configured_tasks(cards_context, legacy):
     store, _, settings, cards, _ = cards_context
+    initial = workspace(cards_context)
+    if legacy:
+        control = next(b for b in buttons(initial) if b["text"]["content"] == "常用任务")
+        control["name"] = control["name"].rsplit("_", 1)[0]
     content = click(
         cards,
         settings,
-        workspace(cards_context),
-        "应用分类",
+        initial,
+        "常用任务",
         form="尚未发送的草稿",
-        fields={"shortcut_category": "tasks"},
+        fields={"shortcut_category": "tasks"} if legacy else None,
     )["card"]["data"]
     assert input_value(content) == "尚未发送的草稿"
     prefilled = click(cards, settings, content, "运行测试", form="草稿")["card"]["data"]
@@ -65,11 +87,11 @@ def test_claude_catalog_and_more_command_are_bound_to_current_agent(cards_contex
     labels = [b["text"]["content"] for b in buttons(content)]
     assert "/help 使用帮助" in labels and "/review 审查代码" not in labels
     prefilled = click(
-        cards, settings, content, "填入所选命令", form="草稿", fields={"more_command": "4"}
+        cards, settings, content, "填入所选内容", form="草稿", fields={"more_command": "4"}
     )["card"]["data"]
     assert input_value(prefilled) == "/model"
     denied = click(
-        cards, settings, content, "填入所选命令", fields={"more_command": "/not-a-catalog-command"}
+        cards, settings, content, "填入所选内容", fields={"more_command": "/not-a-catalog-command"}
     )
     assert denied["toast"]["type"] == "error"
     assert not store.list_tasks()
@@ -78,7 +100,7 @@ def test_claude_catalog_and_more_command_are_bound_to_current_agent(cards_contex
 def test_git_shortcut_asks_agent_to_execute_read_only_command(cards_context):
     store, _, settings, cards, _ = cards_context
     content = click(
-        cards, settings, workspace(cards_context), "应用分类", fields={"shortcut_category": "git"}
+        cards, settings, workspace(cards_context), "Git", fields={"shortcut_category": "git"}
     )["card"]["data"]
     prefilled = click(cards, settings, content, "git status 查看状态", form="")["card"]["data"]
     assert "git status" in input_value(prefilled) and input_value(prefilled) != "git status"
@@ -108,7 +130,7 @@ def test_shortcut_controls_cannot_bypass_binding(cards_context, category):
         cards,
         settings,
         workspace(cards_context),
-        "应用分类",
+        "常用任务" if category == "tasks" else "Git",
         user="ou_intruder",
         fields={"shortcut_category": category},
     )
@@ -154,7 +176,8 @@ def test_native_command_delivers_completion_card_and_saved_screenshot(cards_cont
     assert store.get_task(task["task_id"])["status"] == "COMPLETED"
     cards.flush_results(settings, notifier)
     content = json.dumps(sent[-1][1], ensure_ascii=False)
-    assert "命令已完成" in content and "img_command" in content
+    assert "命令已完成" not in content and "img_command" in content
+    assert "header" not in sent[-1][1]
     assert "仅确认命令已发送" not in content
     cards.flush_results(settings, notifier)
     assert len(sent) == 1
@@ -202,9 +225,9 @@ def test_more_tasks_and_status_refresh_preserve_prefill(cards_context):
         QuickTask(label=f"自定义{i}", instruction=f"执行自定义任务{i}") for i in range(6)
     ]
     content = click(
-        cards, settings, workspace(cards_context), "应用分类", fields={"shortcut_category": "tasks"}
+        cards, settings, workspace(cards_context), "常用任务", fields={"shortcut_category": "tasks"}
     )["card"]["data"]
-    prefilled = click(cards, settings, content, "填入所选命令", fields={"more_command": "8"})[
+    prefilled = click(cards, settings, content, "填入所选内容", fields={"more_command": "8"})[
         "card"
     ]["data"]
     assert input_value(prefilled) == "执行自定义任务5"
@@ -233,9 +256,7 @@ def test_historical_workspace_rerenders_cannot_submit_twice(cards_context, comma
     refreshed = (
         click(cards, settings, old, "查看状态")
         if operation == "status"
-        else click(
-            cards, settings, old, "应用分类", form=command, fields={"shortcut_category": "git"}
-        )
+        else click(cards, settings, old, "Git", form=command, fields={"shortcut_category": "git"})
     )["card"]["data"]
     for index, content in enumerate([refreshed, old]):
         result = click(

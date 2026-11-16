@@ -531,6 +531,27 @@ def test_new_error_before_ready_prompt_is_failure_and_keeps_reservation(setup):
     assert store.get_task(task_id)["reserved"]
 
 
+@pytest.mark.parametrize("progress", ["", "• Ran pytest\n168 passed\n"])
+def test_recovered_tool_error_does_not_fail_successful_task(setup, progress):
+    store, backend, _, manager, _ = setup
+    task_id = submit(setup)
+    ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    backend.screen = Screen(
+        text="OpenAI Codex\nError: Access denied: preview.png\n"
+        + progress
+        + "Worked for 2s\n已完成四项优化，168 项测试通过。\n›"
+    )
+    manager.tick()
+    assert store.get_task(task_id)["status"] == "RUNNING"
+    manager.tick()
+    task = store.get_task(task_id)
+    assert task["status"] == "COMPLETED"
+    assert not task["reserved"]
+    assert "168 项测试通过" in task["result_summary"]
+
+
 def test_history_error_does_not_poison_new_successful_task(setup):
     store, backend, _, manager, _ = setup
     backend.screen = Screen(text="OpenAI Codex\nError: old request failed\n›")
@@ -624,6 +645,32 @@ def test_worked_for_finishes_fast_codex_task_even_when_running_sample_was_missed
     assert "修复完成" in task["result_summary"]
     assert task["time_basis"] == "sent_at"
     assert all("修复完成" not in row["payload"] for row in store.pending_notifications(1e12))
+
+
+def test_codex_completes_after_collapsed_historical_tool_code_block(setup):
+    store, backend, clock, manager, _ = setup
+    history = (
+        '• Called browser\n    ```json\n    {"ok": true}\n'
+        "    +2 lines (ctrl+t to view transcript)\n"
+        "• Previous answer\n  Worked for 8m 28s • 13:58\n"
+    )
+
+    def screen(output):
+        prompt = "› Ask Codex to do anything"
+        text = f"{history}{output}\n\n{prompt}\nGPT-6.1-Sol high · D:\\work\\example"
+        return Screen(text=text, cursor_offset=text.index(prompt) + 2)
+
+    backend.screen = screen("")
+    task_id = submit(setup)
+    ticks(manager)
+    backend.screen = screen("• Working (esc to interrupt)")
+    manager.tick()
+    backend.screen = screen("• 默认超时是 30 分钟\n  Worked for 1m 8s • 14:00")
+    ticks(manager)
+    clock.advance(11)
+    manager.tick()
+    assert store.get_task(task_id)["status"] == "COMPLETED"
+    assert not store.get_task(task_id)["reserved"]
 
 
 def test_old_worked_for_does_not_finish_a_new_task(setup):

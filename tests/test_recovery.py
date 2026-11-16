@@ -148,6 +148,19 @@ def test_permanent_errors_and_tool_output_are_not_auto_recovered(fleet, error):
     assert len(backend.sent) == 3
 
 
+@pytest.mark.parametrize("error", ["Error: connection timed out", "API Error: 429 rate limit"])
+def test_final_response_after_recovered_request_error_does_not_enter_recovery(fleet, error):
+    store, backend, _, manager, tasks = fleet
+    backend.screens[10] = Screen(
+        text=f"OpenAI Codex v1\n{error}\nWorked for 2s\n已完成优化，测试通过\n›"
+    )
+    manager.tick()
+    manager.tick()
+    assert store.get_task(tasks[0])["status"] == "COMPLETED"
+    assert len(backend.sent) == 3
+    assert manager.recovery.entry(tasks[0]) is None
+
+
 def test_cancel_and_wait_limit_prevent_automatic_input(fleet):
     store, backend, clock, manager, tasks = fleet
     interrupt(fleet)

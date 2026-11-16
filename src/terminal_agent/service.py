@@ -556,7 +556,9 @@ class Manager:
             ready
             and desired
             and runtime.sent is not None
-            and self.detector.has_new_error(runtime.baseline, observation.text)
+            and self.detector.has_new_error(
+                runtime.baseline, observation.text, task["instruction"]
+            )
         ):
             change(
                 Status.FAILED,
@@ -617,7 +619,7 @@ class Manager:
             and runtime.saw_running
             and observation.text != runtime.baseline
         ):
-            if self.detector.has_new_error(runtime.baseline, observation.text):
+            if self.detector.has_new_error(runtime.baseline, observation.text, task["instruction"]):
                 change(
                     Status.FAILED,
                     "new task error marker detected before ready prompt; inspect terminal",
@@ -703,7 +705,12 @@ class Manager:
         runtime.unknown_since = None
         if observation and (
             observation.state == ScreenState.ERROR
-            or self.detector.has_new_error(runtime.baseline, observation.text)
+            or (
+                observation.state == ScreenState.READY
+                and self.detector.has_new_error(
+                    runtime.baseline, observation.text, task["instruction"]
+                )
+            )
         ):
             self.store.transition(task_id, Status.FAILED, "new Agent error observed despite Hook")
             return True

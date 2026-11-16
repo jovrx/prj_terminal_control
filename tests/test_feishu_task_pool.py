@@ -45,7 +45,7 @@ def test_feishu_pool_filters_fills_editable_body_and_consumes_once(cards_context
     )["card"]["data"]
     assert form_input(filled)["default_value"] == "original"
     switched = click(
-        cards, settings, filled, "应用分类", form="edited", fields={"shortcut_category": "tasks"}
+        cards, settings, filled, "常用任务", form="edited", fields={"shortcut_category": "tasks"}
     )["card"]["data"]
     assert form_input(switched)["default_value"] == "edited"
     result = click(cards, settings, switched, "发送任务", form="edited final", event_id="pool-send")
@@ -118,7 +118,7 @@ def test_feishu_shortcut_switches_selected_pool_task_back_to_manual(cards_contex
     filled = click(
         cards, settings, workspace, "填入任务池", fields={"task_pool": selected["pool_id"]}
     )["card"]["data"]
-    category = click(cards, settings, filled, "应用分类", fields={"shortcut_category": "tasks"})[
+    category = click(cards, settings, filled, "常用任务", fields={"shortcut_category": "tasks"})[
         "card"
     ]["data"]
     shortcut = click(cards, settings, category, "运行测试")["card"]["data"]

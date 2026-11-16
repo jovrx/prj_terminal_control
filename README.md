@@ -102,13 +102,18 @@ $env:TERMINAL_AGENT_API_TOKEN = .venv\Scripts\python -c "import secrets; print(s
     hooks.json               # 项目 ID、启用开关、事件列表、回退时限、本机回调地址
     hooks/agent-event.ps1     # Windows Hook 入口
     hooks/report.py          # 无额外依赖的事件上报器
+    registration.token       # 项目局部自动注册凭证（自动忽略，不是管理令牌）
     bindings/                # 受管会话凭证（自动忽略）
     runs/                    # 当前回合关联信息（自动忽略）
   .claude/settings.local.json # 合并 Claude 项目局部 Hook，保留已有设置
   .codex/config.toml          # 合并 Codex 项目层 Hook，保留已有设置
 ```
 
-安装完成后，从控制器在该项目中**新建终端并启动 Agent**，或向项目中尚未启动 Agent 的 Shell 发送任务，由控制器启动 Agent。新会话会绑定独立凭证，凭证仅能上报该项目、Agent 和窗口的任务事件，不使用管理 API 令牌。已运行的 Agent 不会被重启或注入配置，继续使用原来的关键字检测；单纯把已有 Agent 窗口归到项目不会建立 Hook 绑定。
+安装或更新完成后，可以直接在项目目录输入 `codex` / `claude`。首次有效 Hook 会用项目局部凭证注册会话，服务端验证 Agent 父进程、进程创建时间和终端归属；只有唯一窗口且独占控制台时才自动绑定。Windows Terminal 共用进程、多标签/分屏或进程链不完整时，不按项目目录猜测窗口：在 Web「Hook 事件历史 → 手动启动的 Agent 会话」选择实际终端，点击「确认绑定」，然后在 Agent 中发送下一条消息开始记录。未分组窗口需先归入对应项目。
+
+也可以继续从控制器新建终端并启动 Agent，或向项目中的 Shell 发送任务，由控制器注入独立会话凭证。两条路径均不使用管理 API 令牌。已经运行的 Agent 是否加载更新后的 Hook 配置取决于 CLI；若没有触发注册，请重新启动 Agent。单纯把窗口归到项目不会注入配置。
+
+自动注册支持重复回调去重、并发注册、服务重启后重新校验；同一 Agent 进程切换原生会话时会更换凭证并沿用有效的已确认窗口。进程退出、窗口关闭、项目目录/终端归属变化后绑定失效；可在历史页主动「解除绑定」，解除后同一会话不会自行重新接入，需启动新会话。手动会话的已校验事件可以单独记入历史，关联任务为空；它们不会创建任务、发送任务完成通知或直接改变其他任务状态。与控制器执行中任务的指令摘要、发送时间和回合匹配时，仍使用原有的受管任务 Hook 校验。
 
 Codex 需要支持项目层生命周期 Hook（已验证本机 0.167.2 的配置解析），项目配置和 Hook 仍受 CLI 自身的信任策略约束；遇到原生信任提示需在 CLI 中处理。Claude 通过项目 `settings.local.json` 接入。CLI 版本不支持、关闭项目设置/Hook、未信任或未接入会话时自动走原检测。
 
@@ -120,7 +125,7 @@ Codex 需要支持项目层生命周期 Hook（已验证本机 0.167.2 的配置
 
 项目接口（使用原管理 Bearer token）：`POST /api/projects/{project_id}/hooks` 安装/更新局部配置，`GET /api/projects/{project_id}/status` 查询项目内状态。`POST /api/agent-hooks/events` 仅接受受管会话凭证，不是通用任务写入口。服务端口、项目目录或 Python 安装路径改变后，应更新项目 Hook 并重新通过控制器启动 Agent。
 
-Web「Hook 事件历史」按终端、项目筛选已通过校验的事件，包括已关闭的窗口；显示事件时间、类型、Agent、关联任务和会话，支持加载更早记录。记录持久保存在本机数据库，重复上报只记录一次，不保存 Hook 凭证或回合密钥。历史页仅在 Web 提供；从此版本启用后开始积累记录，旧去重数据不补造事件。查询接口为 `GET /api/agent-hooks/history`（`terminal_id`、`project_id`、`before`、`limit`），Agent 检测接口为 `GET /api/agents`，均使用管理 Bearer token。
+Web「Hook 事件历史」按终端、项目筛选已通过校验的事件，包括已关闭的窗口；显示事件时间、类型、Agent、关联任务和会话，手动事件标为「手动会话」，支持加载更早记录。记录持久保存在本机数据库，重复上报只记录一次，历史查询不返回 Hook 凭证或回合密钥。历史页仅在 Web 提供；从此版本启用后开始积累记录，旧去重数据不补造事件。查询接口为 `GET /api/agent-hooks/history`（`terminal_id`、`project_id`、`before`、`limit`）。`POST /api/agent-hooks/register` 使用项目自动注册凭证；`GET /api/agent-hooks/registrations`、`POST /api/agent-hooks/registrations/{id}/confirm`、`DELETE /api/agent-hooks/registrations/{id}` 和 Agent 检测接口 `GET /api/agents` 均使用管理 Bearer token。
 
 ## 本地任务
 

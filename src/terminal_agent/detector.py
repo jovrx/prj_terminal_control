@@ -29,6 +29,9 @@ CODEX_MODEL_STATUS = re.compile(
     r"(?i)^GPT-[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+·\s+.+$"
 )
 CODEX_SHORTCUTS = re.compile(r"^(?:← for agents · )?\? for shortcuts(?:\s.*)?$")
+TOOL_PROGRESS = re.compile(
+    r"(?im)^\s*[•●]\s*(?:Ran |Read |Edited |Updated |Added |Deleted |Bash\(|Read\(|Edit\()"
+)
 DRAFT_REASON = "verified agent input draft"
 COMMAND_MENU = re.compile(
     r"(?i)(enter to (?:select|confirm)|esc to (?:cancel|close|go back)|"
@@ -236,9 +239,50 @@ class Detector:
             if operation in {"insert", "replace"}:
                 yield from after[start:end]
 
-    def has_new_error(self, baseline, current):
-        # Distinguish historical errors from new errors hidden by a trailing prompt.
-        return any(self.rules["error"].search(line) for line in self.new_lines(baseline, current))
+    def has_new_error(self, baseline, current, instruction="", *, error_rule=None):
+        # Tool failures can be recovered within a turn. Only unresolved new errors count.
+        error_rule = error_rule or self.rules["error"]
+        added = set(self.new_lines(baseline, current))
+        echoed = {line.strip() for line in instruction.splitlines()}
+        lines, candidates, fenced = current.splitlines(), [], False
+        for index, line in enumerate(lines):
+            if line.strip().startswith("```"):
+                fenced = not fenced
+                continue
+            if not fenced and line in added and line.strip() not in echoed:
+                candidates.append((index, line))
+        last_error = max(
+            (index for index, line in candidates if error_rule.search(line)),
+            default=-1,
+        )
+        if last_error < 0:
+            return False
+        following = [(index, line) for index, line in candidates if index > last_error]
+        if any(TOOL_PROGRESS.search(line) for _, line in following):
+            return False
+        # A timer alone also appears after CLI failures. Require a fresh, unquoted
+        # completion separator AND a final response after it, excluding composer chrome.
+        ignored = [
+            self.rules[name]
+            for name in ("codex_identity", "claude_identity", "codex_ready", "claude_ready")
+        ]
+        for index, line in following:
+            if not self.rules["codex_complete"].fullmatch(line):
+                continue
+            if not self.has_new_completion(baseline, "\n".join(lines[: index + 1]), instruction):
+                continue
+            if any(
+                report.strip(" \t─━═-")
+                and not any(rule.search(report) for rule in ignored)
+                and not re.match(r"^\s*[›❯](?:\s|$)", report)
+                and not self.rules["codex_complete"].fullmatch(report)
+                and not CODEX_MODEL_STATUS.fullmatch(report.strip())
+                and not CODEX_SHORTCUTS.fullmatch(report.strip())
+                for position, report in following
+                if position > index
+            ):
+                return False
+        return True
 
     def has_command_menu(self, baseline, current):
         new = set(self.new_lines(baseline, current))
@@ -274,13 +318,19 @@ class Detector:
         def markers(text):
             # Normalize decoration/spacing; redrawing an old line is not a new completion.
             found = []
-            fenced = False
+            fence_indent = None
             for line in text.splitlines():
                 stripped = line.strip()
+                # Collapsed tool output can omit its closing fence. A new message
+                # at the Codex gutter is outside that indented output/code block.
+                if fence_indent and re.match(r"^[•●›](?:[ \t]|$)", line):
+                    fence_indent = None
                 if stripped.startswith("```"):
-                    fenced = not fenced
+                    fence_indent = (
+                        len(line) - len(line.lstrip()) if fence_indent is None else None
+                    )
                     continue
-                if fenced:
+                if fence_indent is not None:
                     continue
                 match = self.rules["codex_complete"].fullmatch(line)
                 if match:

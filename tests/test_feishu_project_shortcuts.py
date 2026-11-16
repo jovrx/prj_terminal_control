@@ -125,13 +125,13 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
         if e.get("name") == "more_command"
     )
     assert select["options"][0]["value"] == "4"
-    selected = click(cards, settings, content, "填入所选命令", fields={"more_command": "4"})[
+    selected = click(cards, settings, content, "填入所选内容", fields={"more_command": "4"})[
         "card"
     ]["data"]
     assert input_value(selected) == values["codex"]["native"][4]["instruction"]
-    selected = click(cards, settings, selected, "应用分类", fields={"shortcut_category": "git"})[
-        "card"
-    ]["data"]
+    selected = click(cards, settings, selected, "Git", fields={"shortcut_category": "git"})["card"][
+        "data"
+    ]
     selected = click(cards, settings, selected, "重新开始")["card"]["data"]
     confirmation = click(cards, settings, selected, "发送命令", form="/new")["card"]["data"]
     assert "确认清空当前会话" in json.dumps(confirmation, ensure_ascii=False)
@@ -141,14 +141,14 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
 def test_old_literal_more_command_cards_still_work(cards_context):
     store, _, settings, cards, _ = cards_context
     content = workspace(cards_context)
-    control = next(b for b in buttons(content) if b["text"]["content"] == "填入所选命令")
+    control = next(b for b in buttons(content) if b["text"]["content"] == "填入所选内容")
     token = control["name"].split("_")[1]
     context = store.feishu_card(token, cards.clock())
     del context["shortcut_options"]
     store.db.execute(
         "UPDATE feishu_card_contexts SET payload=? WHERE token=?", (json.dumps(context), token)
     )
-    selected = click(cards, settings, content, "填入所选命令", fields={"more_command": "/model"})[
+    selected = click(cards, settings, content, "填入所选内容", fields={"more_command": "/model"})[
         "card"
     ]["data"]
     assert input_value(selected) == "/model"
@@ -174,7 +174,7 @@ def test_project_visible_in_listing_workspace_result_recent_and_after_rename(car
     recent = cards._recent(settings, "ou_owner", "oc_private")
     assert all("服务项目" in json.dumps(c, ensure_ascii=False) for c in (result, recent))
     store.update_project(project["project_id"], {"name": "改名后的项目"})
-    refreshed = click(cards, settings, result, "查看状态")["card"]["data"]
+    refreshed = click(cards, settings, result, "刷新状态")["card"]["data"]
     assert "改名后的项目" in json.dumps(refreshed, ensure_ascii=False)
 
 

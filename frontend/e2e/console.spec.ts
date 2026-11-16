@@ -125,6 +125,7 @@ async function backend(
     const path = new URL(route.request().url()).pathname
     if (path === '/api/agents') return route.fulfill({ json: preferences.agents })
     if (path === '/api/agent-hooks/history') return route.fulfill({ json: [] })
+    if (path === '/api/agent-hooks/registrations') return route.fulfill({ json: [] })
     if (path === '/api/projects') {
       if (route.request().method() === 'POST') {
         const body = route.request().postDataJSON()
@@ -153,7 +154,11 @@ async function backend(
         return route.fulfill({
           json: {
             project_id: project.project_id,
-            hook: { enabled: !!project.hookEnabled, fallback: 'keyword' },
+            hook: {
+              enabled: !!project.hookEnabled,
+              auto_registration: !!project.hookEnabled,
+              fallback: 'keyword',
+            },
             terminals: scoped,
             counts: {
               ready: scoped.length,
@@ -418,7 +423,7 @@ test('project hooks are enabled only for the selected project', async ({ page })
   await dialog.getByRole('button', { name: '保存项目', exact: true }).click()
   await expect(page.getByLabel('项目 Agent 状态')).toContainText('空闲 0')
   await page.getByRole('button', { name: '启用项目 Hook', exact: true }).click()
-  await expect(page.getByText('项目 Hook 已启用；新启动的 Agent 会话生效')).toBeVisible()
+  await expect(page.getByText('项目 Hook 已启用；直接启动 Agent 可自动接入')).toBeVisible()
   expect(state.changes.filter((c) => c.project_hook)).toEqual([{ project_hook: 'project-1' }])
 })
 
@@ -496,6 +501,155 @@ test('hook history filters closed terminals and displays event details', async (
   await page.getByRole('option', { name: '已关闭窗口（已关闭）', exact: true }).click()
   await expect(page.getByText('暂无 Hook 事件')).toBeVisible()
   expect(requests.at(-1)?.searchParams.get('terminal_id')).toBe('closed-terminal')
+})
+
+test('hook history scopes terminal options and collapses closed history with resumed filtering', async ({
+  page,
+}) => {
+  const state = await backend(page)
+  state.projects.push(
+    { project_id: 'project-1', name: '项目一', directory: 'D:\\one' },
+    { project_id: 'project-2', name: '项目二', directory: 'D:\\two' },
+  )
+  const windows = [
+    {
+      ...terminal,
+      terminal_id: 'closed-one',
+      title: '关闭一',
+      project_id: 'project-1',
+      present: 0,
+    },
+    { ...terminal, terminal_id: 'open-two', title: '在线二', project_id: 'project-2' },
+    { ...terminal, terminal_id: 'open-one', title: '在线一', project_id: 'project-1' },
+  ]
+  await page.route('**/api/terminals?include_closed=true', (route) =>
+    route.fulfill({ json: windows }),
+  )
+  const requests: URL[] = []
+  await page.route('**/api/agent-hooks/history**', (route) => {
+    const url = new URL(route.request().url())
+    requests.push(url)
+    const rows = [
+      { id: 5, terminal_id: 'open-one', event: 'resumed', task_id: 'resume-task' },
+      { id: 4, terminal_id: 'open-one', event: 'completed', task_id: 'open-task' },
+      { id: 3, terminal_id: 'closed-one', event: 'failed', task_id: 'closed-task' },
+    ]
+      .map((row) => ({
+        ...row,
+        event_id: `event-${row.id}`,
+        terminal_name: row.terminal_id,
+        project_id: 'project-1',
+        agent: 'codex',
+        session_id: 'session',
+        occurred_at: Date.now() / 1000,
+        received_at: Date.now() / 1000,
+      }))
+      .filter(
+        (row) =>
+          (!url.searchParams.get('terminal_id') ||
+            row.terminal_id === url.searchParams.get('terminal_id')) &&
+          (!url.searchParams.get('project_id') ||
+            row.project_id === url.searchParams.get('project_id')) &&
+          (url.searchParams.get('exclude_resumed') !== 'true' || row.event !== 'resumed'),
+      )
+    return route.fulfill({ json: rows })
+  })
+  await login(page)
+  await page.getByRole('button', { name: 'Hook 事件历史', exact: true }).click()
+  await expect(page.getByText('open-task', { exact: true })).toBeVisible()
+  await expect(page.getByText('closed-task', { exact: true })).not.toBeVisible()
+  await page.getByText('已关闭终端事件（1）', { exact: true }).click()
+  await expect(page.getByText('closed-task', { exact: true })).toBeVisible()
+  await page.getByText('排除已恢复', { exact: true }).click()
+  await expect(page.getByRole('checkbox', { name: '排除已恢复', exact: true })).toBeChecked()
+  await expect(page.getByText('resume-task', { exact: true })).toHaveCount(0)
+  expect(requests.at(-1)?.searchParams.get('exclude_resumed')).toBe('true')
+  await page.getByRole('combobox', { name: '筛选 Hook 项目', exact: true }).click()
+  await page.getByRole('option', { name: '项目一', exact: true }).click()
+  await page.getByRole('combobox', { name: '筛选 Hook 终端', exact: true }).click()
+  const options = page.locator('.el-select-dropdown:visible').getByRole('option')
+  await expect(options).toHaveText(['全部终端', '在线一', '关闭一（已关闭）'])
+  await page.getByRole('option', { name: '在线一', exact: true }).click()
+  await expect.poll(() => requests.at(-1)?.searchParams.get('terminal_id')).toBe('open-one')
+  await page.getByRole('combobox', { name: '筛选 Hook 项目', exact: true }).click()
+  await page.getByRole('option', { name: '项目二', exact: true }).click()
+  await expect.poll(() => requests.at(-1)?.searchParams.get('project_id')).toBe('project-2')
+  expect(requests.at(-1)?.searchParams.has('terminal_id')).toBe(false)
+  await page.getByRole('combobox', { name: '筛选 Hook 终端', exact: true }).click()
+  await expect(options).toHaveText(['全部终端', '在线二'])
+})
+
+test('manual hook sessions can be confirmed and revoked without exposing credentials', async ({
+  page,
+}) => {
+  await backend(page)
+  let confirmed = false
+  let revoked = false
+  await page.route('**/api/terminals?include_closed=true', (route) =>
+    route.fulfill({ json: [{ ...terminal, project_id: 'project-1' }] }),
+  )
+  await page.route('**/api/agent-hooks/registrations**', async (route) => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({ terminal_id: terminal.terminal_id })
+      confirmed = true
+      return route.fulfill({ json: {} })
+    }
+    if (route.request().method() === 'DELETE') {
+      revoked = true
+      return route.fulfill({ json: {} })
+    }
+    return route.fulfill({
+      json: [
+        {
+          registration_id: 'registration-1',
+          project_id: 'project-1',
+          agent: 'codex',
+          session_id: 'manual-session',
+          process_id: 1234,
+          terminal_id: confirmed ? terminal.terminal_id : null,
+          status: revoked ? 'stale' : confirmed ? 'active' : 'pending',
+          reason: revoked
+            ? '绑定已由用户解除。'
+            : confirmed
+              ? ''
+              : '无法唯一识别终端，请选择窗口确认绑定。',
+        },
+      ],
+    })
+  })
+  await page.route('**/api/agent-hooks/history**', (route) =>
+    route.fulfill({
+      json: [
+        {
+          id: 1,
+          event_id: 'manual-event',
+          terminal_id: terminal.terminal_id,
+          terminal_name: terminal.title,
+          project_id: 'project-1',
+          agent: 'codex',
+          task_id: '',
+          session_id: 'manual-session',
+          event: 'started',
+          occurred_at: Date.now() / 1000,
+          received_at: Date.now() / 1000,
+        },
+      ],
+    }),
+  )
+  await login(page)
+  await page.getByRole('button', { name: 'Hook 事件历史', exact: true }).click()
+  await expect(page.getByText('待确认绑定', { exact: true })).toBeVisible()
+  await expect(page.getByText('手动会话', { exact: true })).toBeVisible()
+  await page.getByRole('combobox', { name: '绑定终端 manual-session', exact: true }).click()
+  await page.getByRole('option', { name: terminal.title, exact: true }).click()
+  await page.getByRole('button', { name: '确认绑定', exact: true }).click()
+  await expect(page.getByText('已接入', { exact: true })).toBeVisible()
+  expect(confirmed).toBe(true)
+  await page.getByRole('button', { name: '解除绑定', exact: true }).click()
+  await expect(page.getByText('已失效', { exact: true })).not.toBeVisible()
+  await page.getByText('已关闭 / 已失效会话（1）', { exact: true }).click()
+  await expect(page.getByText('已失效', { exact: true })).toBeVisible()
+  expect(revoked).toBe(true)
 })
 
 test('settings can adopt an installed agent command', async ({ page }) => {
