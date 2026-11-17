@@ -1090,7 +1090,7 @@ class FeishuCards:
                     payload["key"] = key
                 self.send(settings, event["context"]["open_message_id"], payload)
                 return response(
-                    "已请求发送快捷键，完成后刷新终端卡片。"
+                    "已请求发送快捷键。"
                     if operation == "key"
                     else "已请求将窗口临时调到前台，完成后刷新终端卡片。"
                 )
@@ -1741,19 +1741,17 @@ class FeishuCards:
                 settings, context["user_id"], context["chat_id"]
             ):
                 return
-            target = self._target(context["terminal_id"], context["agent"])
-            content = self._workspace(
-                settings,
-                context["user_id"],
+            # The key already succeeded. A later busy/unknown sample is not a key
+            # failure, and a task form is unrelated to navigating terminal history.
+            target = self.store.get_terminal(context["terminal_id"])
+            label = {
+                "up": "上一条历史", "down": "下一条历史", "esc": "Esc",
+                "enter": "回车", "ctrl_c": "Ctrl+C 中断",
+            }[payload["key"]]
+            notifier.send_text(
                 context["chat_id"],
-                target,
-                default=context.get("draft", ""),
-                task_id=context.get("task_id", ""),
-                submission_token=context.get("submission_token", ""),
-                catalog=context.get("shortcut_catalog"),
-            )
-            notifier.send_card(
-                context["chat_id"], content, uuid="terminal-key:" + payload["request_id"]
+                f"「{label}」已发送到终端「{self._short_terminal_name(target)}」。",
+                uuid="terminal-key:" + payload["request_id"],
             )
         except Exception as exc:
             if self._bound(settings, context["user_id"], context["chat_id"]):

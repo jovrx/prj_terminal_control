@@ -646,6 +646,58 @@ def test_key_worker_delivers_once_and_respects_authorization(cards_context, inva
     assert not store.list_tasks()
 
 
+@pytest.mark.parametrize(
+    "label,key",
+    [
+        ("↑ 上一条历史", "up"), ("↓ 下一条历史", "down"), ("Esc", "esc"),
+        ("回车", "enter"), ("Ctrl+C 中断", "ctrl_c"),
+    ],
+)
+@pytest.mark.parametrize("after", ["busy", "unknown"])
+def test_successful_key_does_not_report_task_availability(cards_context, label, key, after):
+    from types import SimpleNamespace
+
+    from terminal_agent.config import Settings
+    from terminal_agent.service import Manager
+
+    from .helpers import FakeWindows
+
+    store, target, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, label, event_id="key-feedback")
+    payload = outgoing[-1][2]
+    backend, calls = FakeWindows(), []
+
+    def send_key(window, actual, **kwargs):
+        calls.append(actual)
+        store.observation(
+            target,
+            Observation(
+                Agent.CODEX if after == "busy" else Agent.UNKNOWN,
+                ScreenState.BUSY if after == "busy" else ScreenState.UNKNOWN,
+                0.95 if after == "busy" else 0,
+                "agent execution indicator" if after == "busy" else "temporary sampling failure",
+            ),
+        )
+
+    backend.send_key = send_key
+    manager = Manager(Settings(), store, backend)
+    sent_cards, sent_text = [], []
+    notifier = SimpleNamespace(
+        send_card=lambda chat, content, **kw: sent_cards.append(content),
+        send_text=lambda chat, text, **kw: sent_text.append(text),
+    )
+    cards.deliver_terminal_key(settings, payload, notifier, manager)
+    cards.deliver_terminal_key(settings, payload, notifier, manager)
+    assert calls == [key]
+    assert not sent_cards
+    assert len(sent_text) == 1 and "已发送" in sent_text[0]
+    assert label.removeprefix("↑ ").removeprefix("↓ ") in sent_text[0]
+    assert not store.list_tasks()
+
+
 def test_enter_rechecks_revocation_after_waiting_for_manager(cards_context):
     from types import SimpleNamespace
 
