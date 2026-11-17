@@ -587,7 +587,7 @@ class WindowsBackend:
     def send_key(self, window, key, *, expected_agent=None):
         from .console_input_probe import safe_screen, screen_digest
 
-        if key not in {"up", "down", "esc", "enter"}:
+        if key not in {"up", "down", "esc", "enter", "ctrl_c"}:
             raise InputError("不支持的终端快捷键。")
         if not self.validate(window):
             raise InputError("target identity no longer matches")

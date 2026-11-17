@@ -228,6 +228,20 @@ def test_key_records_reject_unsupported_key():
         probe.key_records("delete")
 
 
+def test_ctrl_c_injects_control_key_events_while_agent_is_busy():
+    api, backend = Console(), Backend()
+    busy = Screen(text="OpenAI Codex\n◦ Working (esc to interrupt)")
+    backend.screens = [busy, busy]
+    probe.inject_key(
+        WINDOW, "ctrl_c", probe.screen_digest(busy), backend, api, sleep=lambda _: None
+    )
+    assert [(e.char, e.vk, e.control, e.down) for e in api.events] == [
+        (3, 0x43, 0x8, True),
+        (3, 0x43, 0x8, False),
+    ]
+    assert api.closed and api.attached is None
+
+
 def test_draft_is_cleared_and_verified_empty_before_new_text_is_written():
     api, backend = Console(), Backend()
     draft = Screen(text="OpenAI Codex\n› old\n  draft", cursor_offset=17)

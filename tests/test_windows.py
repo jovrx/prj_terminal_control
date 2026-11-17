@@ -222,7 +222,8 @@ def test_default_send_uses_guarded_background_helper_without_activating(monkeypa
     )
 
 
-def test_send_key_uses_guarded_background_helper_without_activating(monkeypatch):
+@pytest.mark.parametrize("key", ["up", "ctrl_c"])
+def test_send_key_uses_guarded_background_helper_without_activating(monkeypatch, key):
     import json
     import subprocess
 
@@ -241,8 +242,8 @@ def test_send_key_uses_guarded_background_helper_without_activating(monkeypatch)
         return subprocess.CompletedProcess(args, 0, '{"ok": true, "submitted": true}\n', "")
 
     monkeypatch.setattr(subprocess, "run", helper)
-    backend.send_key(WINDOW_FOR_INPUT, "up")
-    assert requests[0]["key"] == "up"
+    backend.send_key(WINDOW_FOR_INPUT, key)
+    assert requests[0]["key"] == key
     assert "text" not in requests[0]
 
 

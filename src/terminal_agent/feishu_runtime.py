@@ -67,7 +67,11 @@ class FeishuRuntime:
         else:
             if config is self.settings:
                 try:
-                    if isinstance(content, dict) and "project_control" in content:
+                    if isinstance(content, dict) and "project_suggestions" in content:
+                        self.cards.project_suggestions.deliver(
+                            config, content, self.notifier, self.manager
+                        )
+                    elif isinstance(content, dict) and "project_control" in content:
                         self.cards.projects.deliver(config, content, self.notifier)
                     elif isinstance(content, dict) and "force_release" in content:
                         self.cards.deliver_force_release(

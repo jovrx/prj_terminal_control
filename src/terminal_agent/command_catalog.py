@@ -10,6 +10,7 @@ NATIVE = {
         ("/help", "使用帮助", True),
         ("/model", "切换模型", True),
         ("/clear", "清空并新建会话", False),
+        ("/exit", "退出会话", False),
     ],
     "claude": [
         ("/compact", "压缩上下文", False),
@@ -18,6 +19,7 @@ NATIVE = {
         ("/help", "使用帮助", False),
         ("/model", "切换模型", True),
         ("/clear", "清空并新建会话", False),
+        ("/exit", "退出会话", False),
     ],
 }
 

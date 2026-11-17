@@ -289,7 +289,7 @@ class Manager:
                 self.backend.bring_to_front(raw_window(terminal))
 
     def send_key(self, terminal_id, agent, key, *, guard=None):
-        if key not in {"up", "down", "esc", "enter"}:
+        if key not in {"up", "down", "esc", "enter", "ctrl_c"}:
             raise Conflict("不支持的终端快捷键。")
         with self.lock:
             with self.store.lock:

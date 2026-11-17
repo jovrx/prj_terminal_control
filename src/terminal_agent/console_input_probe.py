@@ -30,7 +30,7 @@ class ConsoleTarget:
     hwnd: int
 
 
-KEY_CODES = {"up": 0x26, "down": 0x28, "esc": 0x1B, "enter": 0x0D}
+KEY_CODES = {"up": 0x26, "down": 0x28, "esc": 0x1B, "enter": 0x0D, "ctrl_c": 0x43}
 
 
 def key_records(key):
@@ -38,8 +38,9 @@ def key_records(key):
         vk = KEY_CODES[key]
     except (KeyError, TypeError) as exc:
         raise InputError("不支持的终端快捷键。") from exc
-    char = 13 if key == "enter" else 0
-    return [KeyInput(char, vk), KeyInput(char, vk, down=False)]
+    char = 3 if key == "ctrl_c" else 13 if key == "enter" else 0
+    control = 0x8 if key == "ctrl_c" else 0  # LEFT_CTRL_PRESSED
+    return [KeyInput(char, vk, control), KeyInput(char, vk, control, down=False)]
 
 
 def validate_text(text):

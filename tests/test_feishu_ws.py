@@ -212,15 +212,15 @@ def test_slow_sdk_import_survives_connection_deadline(feishu_context, monkeypatc
         supervisor.process = None
 
     monkeypatch.setattr(supervisor, "_stop", stop)
-    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 145)
+    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 280)
     supervisor.tick()
     assert not stopped, "SDK imports must have their own startup deadline"
     assert supervisor._dispatch(worker, ingress.settings, {"state": "connecting"})
     assert supervisor.state == "connecting"
-    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 170)
+    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 305)
     supervisor.tick()
     assert not stopped, "connection timeout must start after the SDK is loaded"
-    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 176)
+    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 311)
     supervisor.tick()
     assert stopped == ["connecting"]
 
@@ -246,7 +246,7 @@ def test_stuck_sdk_import_is_restarted(feishu_context, monkeypatch):
         supervisor.process = None
 
     monkeypatch.setattr(supervisor, "_stop", stop)
-    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 221)
+    monkeypatch.setattr("terminal_agent.feishu_ws.time.monotonic", lambda: 401)
     supervisor.tick()
     assert stopped
     assert supervisor.state == "disconnected"

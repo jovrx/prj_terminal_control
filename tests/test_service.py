@@ -84,13 +84,14 @@ def test_manager_bring_to_front_delegates_to_verified_terminal(setup):
     assert calls == [backend.window]
 
 
-def test_manager_send_key_delegates_to_verified_terminal(setup):
+@pytest.mark.parametrize("key", ["esc", "ctrl_c"])
+def test_manager_send_key_delegates_to_verified_terminal(setup, key):
     store, backend, _, manager, terminal_id = setup
     calls = []
     manager.rescan(terminal_id)
     backend.send_key = lambda window, key: calls.append((window, key))
-    manager.send_key(terminal_id, "codex", "esc")
-    assert calls == [(backend.window, "esc")]
+    manager.send_key(terminal_id, "codex", key)
+    assert calls == [(backend.window, key)]
 
 
 def test_manager_bring_to_front_rejects_closing_terminal(setup):

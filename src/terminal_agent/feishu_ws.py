@@ -152,7 +152,7 @@ class FeishuWebsocket:
                 and self.reader.is_alive()
                 and (
                     state == "connected"
-                    or now - self.started < (120 if state == "initializing" else 30)
+                    or now - self.started < (300 if state == "initializing" else 30)
                 )
             ):
                 return
@@ -179,6 +179,7 @@ class FeishuWebsocket:
             with self.lock:
                 self.process, self.reader = process, reader
                 # Importing the SDK eagerly loads thousands of API classes on Windows.
+                # Concurrent bot imports can take minutes on a cold Windows filesystem.
                 # Give that phase its own deadline before timing the network connection.
                 self.state, self.started = "initializing", now
             reader.start()

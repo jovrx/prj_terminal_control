@@ -31,6 +31,23 @@ def test_native_shortcut_submits_exact_command_and_deduplicates(cards_context):
     assert len(store.list_tasks()) == 1
 
 
+@pytest.mark.parametrize("agent", [Agent.CODEX, Agent.CLAUDE])
+def test_exit_shortcut_submits_native_command_once(cards_context, agent):
+    from terminal_agent.command_catalog import input_kind
+
+    store, target, settings, cards, _ = cards_context
+    store.observation(target, Observation(agent, ScreenState.READY, 0.99, "ready"))
+    content = workspace(cards_context)
+    result = click(cards, settings, content, "/exit 退出会话", form="未发送的草稿")
+    assert result["toast"]["type"] == "success"
+    click(cards, settings, content, "/exit 退出会话", event_id="exit-retry")
+    tasks = store.list_tasks()
+    assert len(tasks) == 1
+    assert tasks[0]["instruction"] == "/exit"
+    assert tasks[0]["agent"] == agent
+    assert input_kind(agent, tasks[0]["instruction"]) == "command"
+
+
 def test_shortcuts_are_collapsed_on_open_category_switch_and_refresh(cards_context):
     _, _, settings, cards, _ = cards_context
     content = workspace(cards_context)

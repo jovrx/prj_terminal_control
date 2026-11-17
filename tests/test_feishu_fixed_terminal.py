@@ -53,7 +53,10 @@ def menu(context, key, *, user="ou_owner"):
     )
     if len(outgoing) == before:
         return result, None
-    return result, outgoing[-1][2]["card"]
+    return result, next(
+        content["card"] for _, _, content in reversed(outgoing[before:])
+        if isinstance(content, dict) and "card" in content
+    )
 
 
 def test_bind_menu_requires_a_project_instead_of_binding_an_ungrouped_terminal(cards_context):

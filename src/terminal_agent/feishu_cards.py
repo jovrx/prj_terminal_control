@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from .command_catalog import CATEGORIES, input_kind, resets_context, shortcut_catalog
 from .feishu_chat import AGENTS, Conversation
+from .feishu_project_suggestions import FeishuProjectSuggestions
 from .feishu_projects import FeishuProjectControls
 from .feishu_terminal_controls import TerminalControls
 from .models import TaskRequest
@@ -192,6 +193,7 @@ class FeishuCards:
         self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
         self.terminal_controls = TerminalControls(self)
         self.projects = FeishuProjectControls(self)
+        self.project_suggestions = FeishuProjectSuggestions(self)
 
     def _context(self, settings, user_id, chat_id, **values):
         token = secrets.token_hex(16)
@@ -275,6 +277,7 @@ class FeishuCards:
                 *actions(
                     button("回车", token, "key", key="enter"),
                     button("Esc", token, "key", key="esc"),
+                    button("Ctrl+C 中断", token, "key", key="ctrl_c"),
                     button("↑ 上一条历史", token, "key", key="up"),
                     button("↓ 下一条历史", token, "key", key="down"),
                 ),
@@ -377,6 +380,8 @@ class FeishuCards:
             ))
         if project:
             elements.append(row(button("更换绑定项目", token, "change_project")))
+        if not project or not rows:
+            elements.extend(self.project_suggestions.elements(settings, user_id, chat_id))
         if project_details:
             elements.append(
                 collapsed("项目目录", [text_block(value) for value in project_details.values()])
@@ -474,7 +479,9 @@ class FeishuCards:
     def open(self, settings, user_id, chat_id, message_id):
         if not self._bound(settings, user_id, chat_id):
             return {"ignored": True}
-        self.send(settings, message_id, {"card": self._console(settings, user_id, chat_id)})
+        content = self._console(settings, user_id, chat_id)
+        self.send(settings, message_id, {"card": content})
+        self.project_suggestions.auto(settings, content)
         return {"handled": True}
 
     def _console(self, settings, user_id, chat_id):
@@ -666,6 +673,10 @@ class FeishuCards:
             elements.append(text_block("此机器人已绑定项目 · 重启服务后仍保留", muted=True))
         if blocked:
             elements.append(text_block(f"发送限制：{blocked}"))
+        if not target.get("project_id"):
+            elements.extend(self.project_suggestions.elements(
+                settings, user_id, chat_id, target["terminal_id"]
+            ))
         if task_id:
             task = self.store.get_task(task_id)
             elements.append(
@@ -888,6 +899,12 @@ class FeishuCards:
         )
 
     def handle_action(self, settings, header, event):
+        result = self._handle_action(settings, header, event)
+        if content := result.get("card", {}).get("data"):
+            self.project_suggestions.auto(settings, content)
+        return result
+
+    def _handle_action(self, settings, header, event):
         try:
             user_id = event["operator"]["open_id"]
             chat_id = event["context"]["open_chat_id"]
@@ -918,6 +935,10 @@ class FeishuCards:
                 or not self._bound(settings, user_id, chat_id)
             ):
                 return response("卡片已过期或此私聊未获授权，请发送「终端」重新打开。", error=True)
+            if handled := self.project_suggestions.handle(
+                settings, header, event, context, token, operation
+            ):
+                return handled
             if operation == "console":
                 return response("控制台已刷新", self._console(settings, user_id, chat_id))
             if operation in {"change_project", "project_bind_list"}:
@@ -1046,7 +1067,7 @@ class FeishuCards:
                 }
                 if operation == "key":
                     key = value.get("key")
-                    if key not in {"up", "down", "esc", "enter"}:
+                    if key not in {"up", "down", "esc", "enter", "ctrl_c"}:
                         raise ValueError("invalid terminal key")
                     payload["key"] = key
                 self.send(settings, event["context"]["open_message_id"], payload)
@@ -1392,6 +1413,7 @@ class FeishuCards:
                     "uuid": header["event_id"],
                 },
             )
+            self.project_suggestions.auto(settings, content)
             return {"handled": True}
         except (KeyError, TypeError):
             return {"ignored": True}

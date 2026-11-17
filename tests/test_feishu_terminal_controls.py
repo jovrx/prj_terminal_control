@@ -40,7 +40,9 @@ def test_project_groups_keep_names_and_collapsed_directory_details(cards_context
     )
     content = panel(cards, settings, outgoing)
     elements = content["body"]["elements"]
-    headings = [e for e in elements if e["tag"] == "div"]
+    headings = [
+        e for e in elements if e["tag"] == "div" and e["text"]["content"].startswith("📁 ")
+    ]
     assert len(headings) == 2
     assert "项目甲" in json.dumps(headings[0], ensure_ascii=False)
     assert "未分组" in json.dumps(headings[1], ensure_ascii=False)
@@ -231,7 +233,9 @@ def test_assign_project_and_ungroup_in_feishu_preserves_tasks_and_window(cards_c
     assert store.get_terminal(target)["project_id"] == project["project_id"]
     assert store.get_task(task["task_id"])["reserved"] == 1
     assert store_window(store, target) == before
-    assert not store.list_launches() and len(outgoing) == 1
+    assert not store.list_launches()
+    assert len([payload for _, _, payload in outgoing if "card" in payload]) == 1
+    assert all("card" in payload or "project_suggestions" in payload for _, _, payload in outgoing)
     # A consumed form cannot overwrite the newly selected project.
     assert (
         click(cards, settings, form, "保存项目归属", fields={"project_id": "__ungrouped__"})[

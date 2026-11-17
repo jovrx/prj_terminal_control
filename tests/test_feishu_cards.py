@@ -92,7 +92,10 @@ def legacy_history_card(content):
 
 def panel(cards, settings, outgoing):
     cards.open(settings, "ou_owner", "oc_private", "om_incoming")
-    return outgoing[-1][2]["card"]
+    return next(
+        content["card"] for _, _, content in reversed(outgoing)
+        if isinstance(content, dict) and "card" in content
+    )
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -530,7 +533,10 @@ def test_screenshot_callback_only_enqueues_and_menu_opens_bound_private_chat(car
 
 @pytest.mark.parametrize(
     ("label", "key"),
-    [("↑ 上一条历史", "up"), ("↓ 下一条历史", "down"), ("Esc", "esc"), ("回车", "enter")],
+    [
+        ("↑ 上一条历史", "up"), ("↓ 下一条历史", "down"), ("Esc", "esc"),
+        ("回车", "enter"), ("Ctrl+C 中断", "ctrl_c"),
+    ],
 )
 def test_terminal_key_buttons_enqueue_real_key_actions(cards_context, label, key):
     _, _, settings, cards, outgoing = cards_context
@@ -544,14 +550,15 @@ def test_terminal_key_buttons_enqueue_real_key_actions(cards_context, label, key
 
 
 @pytest.mark.parametrize("invalid", [None, "revoked", "expired"])
-def test_enter_worker_delivers_once_and_respects_authorization(cards_context, invalid):
+@pytest.mark.parametrize("label,key", [("回车", "enter"), ("Ctrl+C 中断", "ctrl_c")])
+def test_key_worker_delivers_once_and_respects_authorization(cards_context, invalid, label, key):
     from types import SimpleNamespace
 
     store, target, settings, cards, outgoing = cards_context
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
-    click(cards, settings, selected, "回车", event_id="enter-once")
+    click(cards, settings, selected, label, event_id="key-once")
     payload = outgoing[-1][2]
     if invalid == "revoked":
         store.revoke_feishu_bindings(settings.app_id)
@@ -568,7 +575,7 @@ def test_enter_worker_delivers_once_and_respects_authorization(cards_context, in
     )
     cards.deliver_terminal_key(settings, payload, notifier, manager)
     cards.deliver_terminal_key(settings, payload, notifier, manager)
-    assert calls == ([] if invalid else [(target, "codex", "enter")])
+    assert calls == ([] if invalid else [(target, "codex", key)])
     assert not store.list_tasks()
 
 

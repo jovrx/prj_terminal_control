@@ -566,7 +566,7 @@ async function remove() {
     @saved="saved"
   />
   <ElDialog v-model="suggestionsOpen" title="项目归类建议" width="min(640px, calc(100vw - 32px))">
-    <p>检测未分组终端的当前目录，与项目目录一致时建议归类。</p>
+    <p>检测未分组终端的当前目录，匹配项目根目录或子目录；项目嵌套时优先建议最具体的项目。</p>
     <p v-if="detecting" role="status">正在检测终端目录…</p>
     <p v-if="suggestionError" class="project-error" role="alert">{{ suggestionError }}</p>
     <template v-if="suggestionResult">
