@@ -179,6 +179,12 @@ class FeishuChat:
 
         if text in {"终端", "终端列表", "terminal", "terminals"}:
             rows = self.store.list_terminals()[:30]
+            project = self.store.feishu_project(settings.app_id)
+            if project:
+                rows = [
+                    r for r in self.store.list_terminals()
+                    if r.get("project_id") == project["project_id"] and r["visible"]
+                ][:30]
             session.targets = tuple(row["terminal_id"] for row in rows)
             session.listed_at = self.clock()
             # A fresh list requires an explicit selection.
@@ -201,6 +207,9 @@ class FeishuChat:
             if self.clock() - session.listed_at > 600 or not 0 <= index < len(session.targets):
                 return respond("请先发送「终端」，再按列表编号选择。")
             row = self._terminal(session.targets[index])
+            project = self.store.feishu_project(settings.app_id)
+            if project and (not row or row.get("project_id") != project["project_id"]):
+                return respond("终端所属项目已变化，请重新发送「终端」。")
             if not row or not self._can_submit(row, row["agent"]):
                 return respond("该终端暂不可选，请确认窗口空闲后重新发送「终端」。")
             session.terminal_id, session.agent = row["terminal_id"], row["agent"]
@@ -217,9 +226,24 @@ class FeishuChat:
             fixed = self.store.feishu_terminal(settings.app_id)
             terminal_id = fixed["terminal_id"] if fixed else session.terminal_id
             agent = fixed["agent"] if fixed else session.agent
+            project = self.store.feishu_project(settings.app_id)
+            if project:
+                try:
+                    self.store.get_project(project["project_id"])
+                except NotFound:
+                    return respond("绑定项目已删除，请重新绑定项目。")
+                if not terminal_id:
+                    targets = [
+                        r for r in self.store.list_terminals()
+                        if r.get("project_id") == project["project_id"] and r["visible"]
+                    ]
+                    if len(targets) == 1:
+                        terminal_id, agent = targets[0]["terminal_id"], targets[0]["agent"]
             if not terminal_id:
                 return respond("请先发送「终端」并选择窗口。")
             row = self._terminal(terminal_id)
+            if project and (not row or row.get("project_id") != project["project_id"]):
+                return respond("终端所属项目已变化，请发送「终端」重新选择。")
             if not row or not self._can_submit(row, agent):
                 return respond(
                     "固定终端暂不可用，请发送「终端」查看状态或更换固定终端。"

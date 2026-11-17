@@ -14,8 +14,8 @@ exit /b 2
 
 :help
 echo Usage: start.bat [tray^|console^|check]
-echo   tray     Start the resident tray application, without a console. Default.
-echo   console  Run the service in this window. Press Ctrl+C to stop.
+echo   tray     Start or restart the resident tray application. Default.
+echo   console  Start or restart the service in this window. Ctrl+C to stop.
 echo   check    Validate the local environment and configuration only.
 exit /b 0
 
@@ -38,6 +38,8 @@ if /i "%TERMINAL_START_MODE%"=="check" (
     popd
     exit /b 0
 )
+"%TERMINAL_START_PYTHON%" -m terminal_agent.launcher "%CD%\config.local.toml"
+if errorlevel 1 goto restart_failed
 if /i "%TERMINAL_START_MODE%"=="console" goto console
 
 start "" "%TERMINAL_START_PYTHONW%" -m terminal_agent tray --config "%CD%\config.local.toml"
@@ -77,6 +79,10 @@ goto failed
 
 :launch_failed
 echo [ERROR] Could not launch the tray application. Check .venv and logs.
+goto failed
+
+:restart_failed
+echo [ERROR] Could not stop the existing service. A new instance was not started.
 
 :failed
 if /i not "%TERMINAL_START_MODE%"=="check" pause

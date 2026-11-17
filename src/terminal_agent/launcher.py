@@ -1,0 +1,80 @@
+"""Stop the project's service before start.bat launches its replacement."""
+
+import sys
+from pathlib import Path
+
+import psutil
+
+
+def _service_options(arguments):
+    if len(arguments) >= 3 and arguments[1] == "-m":
+        if arguments[2] == "terminal_agent.tray":
+            return arguments[3:]
+        if arguments[2] == "terminal_agent":
+            options = arguments[3:]
+            command = options[0] if options and not options[0].startswith("-") else "serve"
+            return options if command in {"serve", "tray"} else None
+    if arguments and Path(arguments[0]).stem.lower() in {
+        "termlooper", "terminal-agent", "termlooper-tray", "terminal-agent-tray"
+    }:
+        options = arguments[1:]
+        if options and options[0] == "diagnose":
+            return None
+        return options
+    return None
+
+
+def is_project_service(arguments, cwd, config):
+    options = _service_options(arguments)
+    if options is None:
+        return False
+    configured = "config.local.toml"
+    for index, option in enumerate(options):
+        if option == "--config":
+            if index + 1 == len(options):
+                return False
+            configured = options[index + 1]
+            break
+        if option.startswith("--config="):
+            configured = option.split("=", 1)[1]
+            break
+    return (Path(cwd) / configured).resolve() == Path(config).resolve()
+
+
+def stop_existing(config):
+    targets = []
+    for process in psutil.process_iter(["cmdline"]):
+        try:
+            arguments = process.info["cmdline"] or []
+            if process.pid != psutil.Process().pid and _service_options(arguments) is not None:
+                if is_project_service(arguments, process.cwd(), config):
+                    targets.append(process)
+        except psutil.NoSuchProcess:
+            continue
+    for process in targets:
+        try:
+            # Stop only the controller, preserving terminal windows and their Agent processes.
+            process.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs(targets, timeout=15)
+    if alive:
+        raise RuntimeError("The previous service did not exit; no replacement was started.")
+    return len(targets)
+
+
+def main():
+    try:
+        stopped = stop_existing(sys.argv[1])
+    except (psutil.Error, OSError, RuntimeError):
+        print("[ERROR] Could not stop the previous service. Check permissions and retry.")
+        return 1
+    print(
+        "Previous service stopped. Restarting..." if stopped
+        else "Service is not running. Starting..."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

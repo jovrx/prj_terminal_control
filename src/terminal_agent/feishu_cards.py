@@ -196,6 +196,9 @@ class FeishuCards:
     def _context(self, settings, user_id, chat_id, **values):
         token = secrets.token_hex(16)
         context = {"app_id": settings.app_id, "user_id": user_id, "chat_id": chat_id, **values}
+        context["bound_project"] = self.store.feishu_project(settings.app_id)
+        if context["bound_project"]:
+            context.setdefault("suggested_project", context["bound_project"]["project_id"])
         self.store.save_feishu_card(token, context, self.clock() + 600, self.clock())
         return token
 
@@ -310,6 +313,11 @@ class FeishuCards:
 
     def _listing(self, settings, user_id, chat_id, page=0, *, replace_fixed=False):
         rows = self.store.list_terminals()
+        project = self.store.feishu_project(settings.app_id)
+        if project:
+            rows = [
+                r for r in rows if r.get("project_id") == project["project_id"] and r["visible"]
+            ]
         project_order = {p["project_id"]: i for i, p in enumerate(self.store.list_projects())}
         rows.sort(key=lambda r: project_order.get(r.get("project_id"), len(project_order)))
         session = self.chat.conversations.setdefault(
@@ -333,6 +341,12 @@ class FeishuCards:
             [text_block("选择新终端后，将替换此机器人的固定终端。")]
             if replace_fixed else []
         )
+        if project:
+            try:
+                bound = self.store.get_project(project["project_id"])
+                elements.insert(0, text_block(f"绑定项目：{bound['name']}\n{bound['directory']}"))
+            except NotFound:
+                return self._console(settings, user_id, chat_id)
         project_details = {}
         previous_project = object()
         for index, item in enumerate(shown, page * PAGE_SIZE + 1):
@@ -357,7 +371,12 @@ class FeishuCards:
                 )
             )
         if not shown:
-            elements.append(text_block("当前没有可见终端，请在电脑上打开 Windows Terminal。"))
+            elements.append(text_block(
+                "该项目当前没有可见终端，请打开或新建终端并分配到此项目。" if project
+                else "当前没有可见终端，请在电脑上打开 Windows Terminal。"
+            ))
+        if project:
+            elements.append(row(button("更换绑定项目", token, "change_project")))
         if project_details:
             elements.append(
                 collapsed("项目目录", [text_block(value) for value in project_details.values()])
@@ -392,6 +411,35 @@ class FeishuCards:
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
         title = "终端控制台" if pages == 1 else f"终端控制台 · {page + 1}/{pages}"
         return card(title, elements)
+
+    def _project_listing(self, settings, user_id, chat_id, page=0):
+        projects = self.store.list_projects()
+        page = max(0, min(page, max(0, (len(projects) - 1) // PAGE_SIZE)))
+        shown = projects[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+        token = self._context(
+            settings, user_id, chat_id, kind="project_list",
+            project_targets=[p["project_id"] for p in shown],
+        )
+        elements = [text_block("选择此机器人绑定的项目，进入终端时仅显示该项目下的终端。")]
+        for project in shown:
+            elements.extend([
+                text_block(f"{project['name']}\n{project['directory']}"),
+                row(button(
+                    f"绑定项目：{project['name']}", token, "bind_project",
+                    project_id=project["project_id"],
+                )),
+            ])
+        if not shown:
+            elements.append(text_block("尚未配置项目，请先新建项目。"))
+        navigation = []
+        if page:
+            navigation.append(button("上一页", token, "project_bind_list", page=page - 1))
+        if (page + 1) * PAGE_SIZE < len(projects):
+            navigation.append(button("下一页", token, "project_bind_list", page=page + 1))
+        if navigation:
+            elements.append(row(*navigation))
+        elements.append(row(button("新建项目", token, "new_project")))
+        return card("绑定项目", elements)
 
     def _recent(self, settings, user_id, chat_id):
         tasks = self.store.recent_feishu_tasks(settings.app_id, user_id, chat_id)
@@ -430,6 +478,28 @@ class FeishuCards:
         return {"handled": True}
 
     def _console(self, settings, user_id, chat_id):
+        project = self.store.feishu_project(settings.app_id)
+        if project:
+            try:
+                self.store.get_project(project["project_id"])
+            except NotFound:
+                token = self._context(settings, user_id, chat_id, kind="project_unavailable")
+                return card("绑定项目不可用", [
+                    text_block("绑定的项目已删除，请重新选择项目。"),
+                    row(button("更换绑定项目", token, "change_project")),
+                ], "orange")
+            targets = [
+                r for r in self.store.list_terminals()
+                if r.get("project_id") == project["project_id"] and r["visible"]
+            ]
+            if len(targets) == 1:
+                target = targets[0]
+                session = self.chat.conversations.setdefault(
+                    (settings.app_id, user_id, chat_id), Conversation()
+                )
+                session.terminal_id, session.agent = target["terminal_id"], target["agent"]
+                return self._workspace(settings, user_id, chat_id, target)
+            return self._listing(settings, user_id, chat_id)
         fixed = self.store.feishu_terminal(settings.app_id)
         if not fixed:
             return self._listing(settings, user_id, chat_id)
@@ -447,10 +517,35 @@ class FeishuCards:
         return self._workspace(settings, user_id, chat_id, target)
 
     def _matches_fixed(self, settings, context):
+        project = self.store.feishu_project(settings.app_id)
+        if project:
+            if context.get("bound_project") != project:
+                return False
+            try:
+                self.store.get_project(project["project_id"])
+                target = self.store.get_terminal(context["terminal_id"])
+            except (NotFound, KeyError):
+                return False
+            return target.get("project_id") == project["project_id"]
+        if context.get("bound_project"):
+            return False
         fixed = self.store.feishu_terminal(settings.app_id)
         return not fixed or all(context.get(key) == fixed[key] for key in ("terminal_id", "agent"))
 
     def _unbind_confirmation(self, settings, user_id, chat_id):
+        project = self.store.feishu_project(settings.app_id)
+        if project:
+            token = self._context(settings, user_id, chat_id, kind="unbind_confirmation")
+            try:
+                name = self.store.get_project(project["project_id"])["name"]
+            except NotFound:
+                name = project["project_id"]
+            return card("确认解绑项目", [
+                text_block(f"当前绑定项目：{name}"),
+                text_block("解绑后保留私聊授权、终端进程、已提交任务与结果通知。"),
+                row(button("确认解绑", token, "unbind_project", type="danger"),
+                    button("取消", token, "cancel_unbind")),
+            ], "orange")
         fixed = self.store.feishu_terminal(settings.app_id)
         token = self._context(
             settings,
@@ -533,6 +628,7 @@ class FeishuCards:
         if pool_id and pool_id not in {item["pool_id"] for item in pool_items}:
             raise Conflict("任务池模板已失效，请刷新卡片重新选择。")
         fixed = self.store.feishu_terminal(settings.app_id)
+        project = self.store.feishu_project(settings.app_id)
         token = self._context(
             settings,
             user_id,
@@ -558,12 +654,16 @@ class FeishuCards:
             "此机器人已固定到其他终端。若要改用此终端，请先点击「固定到此机器人」。"
             if fixed and not is_fixed else self.chat.submit_block_reason(target, target["agent"])
         )
+        if project and target.get("project_id") != project["project_id"]:
+            blocked = "此终端不属于机器人绑定的项目，请重新打开「终端」。"
         available = not blocked
         elements = [
             text_block(f"{self._summary(target)} · {'可发送任务' if available else '暂不可发送'}")
         ]
         if is_fixed:
             elements.append(text_block("此机器人的固定终端 · 重启服务后仍保留", muted=True))
+        if project:
+            elements.append(text_block("此机器人已绑定项目 · 重启服务后仍保留", muted=True))
         if blocked:
             elements.append(text_block(f"发送限制：{blocked}"))
         if task_id:
@@ -686,8 +786,13 @@ class FeishuCards:
         elements.append(
             self._details(target, task=self.store.get_task(task_id) if task_id else None)
         )
-        if not is_fixed:
-            elements.append(row(button("固定到此机器人", token, "pin_terminal")))
+        if not is_fixed and not project:
+            elements.append(row(button(
+                "绑定此项目" if target.get("project_id") else "固定到此机器人",
+                token, "pin_terminal",
+            )))
+        if project:
+            elements.append(row(button("更换绑定项目", token, "change_project")))
         elements.append(row(
             button("更换固定终端", token, "change_fixed") if fixed
             else button("切换终端", token, "list"),
@@ -815,6 +920,36 @@ class FeishuCards:
                 return response("卡片已过期或此私聊未获授权，请发送「终端」重新打开。", error=True)
             if operation == "console":
                 return response("控制台已刷新", self._console(settings, user_id, chat_id))
+            if operation in {"change_project", "project_bind_list"}:
+                page = value.get("page", 0)
+                if not isinstance(page, int) or isinstance(page, bool):
+                    raise ValueError("invalid page")
+                return response(
+                    "请选择绑定项目", self._project_listing(settings, user_id, chat_id, page)
+                )
+            if operation == "bind_project":
+                project_id = value.get("project_id")
+                if context.get("kind") != "project_list" or project_id not in context.get(
+                    "project_targets", []
+                ):
+                    raise ValueError("project outside card")
+                self.store.set_feishu_project(
+                    settings.app_id, project_id, expected=context.get("bound_project")
+                )
+                for key in list(self.chat.conversations):
+                    if key[0] == settings.app_id:
+                        del self.chat.conversations[key]
+                return response("已绑定项目", self._console(settings, user_id, chat_id))
+            if operation == "unbind_project":
+                if context.get("kind") != "unbind_confirmation":
+                    raise ValueError("wrong unbind context")
+                self.store.clear_feishu_project(
+                    settings.app_id, expected=context.get("bound_project")
+                )
+                for key in list(self.chat.conversations):
+                    if key[0] == settings.app_id:
+                        del self.chat.conversations[key]
+                return response("已解绑项目", self._console(settings, user_id, chat_id))
             if operation in {"unbind_terminal", "cancel_unbind"}:
                 if context.get("kind") != "unbind_confirmation":
                     raise ValueError("wrong unbind context")
@@ -840,6 +975,15 @@ class FeishuCards:
                 if context.get("kind") != "workspace":
                     raise ValueError("wrong pin context")
                 target = self._target(context["terminal_id"], context["agent"])
+                if target.get("project_id"):
+                    self.store.set_feishu_project(
+                        settings.app_id, target["project_id"],
+                        expected=context.get("bound_project"),
+                    )
+                    for key in list(self.chat.conversations):
+                        if key[0] == settings.app_id:
+                            del self.chat.conversations[key]
+                    return response("已绑定项目", self._console(settings, user_id, chat_id))
                 self.store.set_feishu_terminal(
                     settings.app_id,
                     target["terminal_id"],
@@ -974,6 +1118,10 @@ class FeishuCards:
                 if agent is None:
                     raise ValueError("target outside card")
                 target = self._target(terminal_id, agent)
+                if self.store.feishu_project(settings.app_id) and not self._matches_fixed(
+                    settings, {**context, "terminal_id": terminal_id, "agent": agent}
+                ):
+                    raise Conflict("终端所属项目已变化，请重新打开控制台。")
                 if context.get("replace_fixed"):
                     self.store.set_feishu_terminal(
                         settings.app_id,
@@ -1160,8 +1308,11 @@ class FeishuCards:
                 return response(
                     "状态已刷新", self.result_card(settings, user_id, chat_id, context["task_id"])
                 )
-            if operation == "new_task" and self.store.feishu_terminal(settings.app_id):
-                return response("已打开固定终端", self._console(settings, user_id, chat_id))
+            if operation == "new_task" and (
+                self.store.feishu_terminal(settings.app_id)
+                or self.store.feishu_project(settings.app_id)
+            ):
+                return response("已打开终端", self._console(settings, user_id, chat_id))
             target = self._target(context["terminal_id"], context["agent"])
             if operation in {"preset", "new_task", "status"}:
                 default = context.get("draft", "") if operation == "status" else ""
@@ -1215,6 +1366,8 @@ class FeishuCards:
             "terminal_tasks",
             "terminal_bind",
             "terminal_unbind",
+            "project_bind",
+            "project_unbind",
         }:
             return {"ignored": True}
         try:
@@ -1222,9 +1375,9 @@ class FeishuCards:
             chat_id = self.store.feishu_private_chat(settings.app_id, user_id)
             if not chat_id:
                 return {"ignored": True}
-            if event_key == "terminal_bind":
-                content = self._listing(settings, user_id, chat_id, replace_fixed=True)
-            elif event_key == "terminal_unbind":
+            if event_key in {"terminal_bind", "project_bind"}:
+                content = self._project_listing(settings, user_id, chat_id)
+            elif event_key in {"terminal_unbind", "project_unbind"}:
                 content = self._unbind_confirmation(settings, user_id, chat_id)
             elif event_key == "terminal_tasks":
                 content = self._recent(settings, user_id, chat_id)

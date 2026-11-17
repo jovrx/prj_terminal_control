@@ -66,6 +66,9 @@ class Store:
                 app_id TEXT PRIMARY KEY, terminal_id TEXT NOT NULL REFERENCES terminals,
                 agent TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS feishu_project_targets (
+                app_id TEXT PRIMARY KEY, project_id TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS feishu_card_contexts (
                 token TEXT PRIMARY KEY, payload TEXT NOT NULL, expires REAL NOT NULL
             );
@@ -187,6 +190,18 @@ class Store:
         ):
             if name not in terminal_columns:
                 self.db.execute(f"ALTER TABLE terminals ADD COLUMN {name} {definition}")
+
+        # Keep ungrouped legacy bindings until the user chooses a project explicitly.
+        with self.transaction():
+            self.db.execute(
+                "INSERT OR IGNORE INTO feishu_project_targets(app_id,project_id) "
+                "SELECT f.app_id,t.project_id FROM feishu_terminal_targets f "
+                "JOIN terminals t ON t.terminal_id=f.terminal_id WHERE t.project_id IS NOT NULL"
+            )
+            self.db.execute(
+                "DELETE FROM feishu_terminal_targets WHERE app_id IN "
+                "(SELECT app_id FROM feishu_project_targets)"
+            )
 
         if "result_summary" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
             self.db.execute("ALTER TABLE tasks ADD COLUMN result_summary TEXT NOT NULL DEFAULT ''")
@@ -849,6 +864,42 @@ class Store:
                 "INSERT OR IGNORE INTO feishu_bindings VALUES(?,?,?)", (app_id, user_id, chat_id)
             )
 
+    def feishu_project(self, app_id):
+        rows = self._rows(
+            "SELECT project_id FROM feishu_project_targets WHERE app_id=?", (app_id,)
+        )
+        return rows[0] if rows else None
+
+    def set_feishu_project(self, app_id, project_id, *, expected):
+        with self.transaction():
+            current = self.feishu_project(app_id)
+            desired = {"project_id": project_id}
+            if current != expected and current != desired:
+                raise Conflict("绑定项目已更换，请重新打开项目列表。")
+            self.get_project(project_id)
+            if current == desired:
+                return
+            self.db.execute(
+                "INSERT INTO feishu_project_targets VALUES(?,?) "
+                "ON CONFLICT(app_id) DO UPDATE SET project_id=excluded.project_id",
+                (app_id, project_id),
+            )
+            self.db.execute("DELETE FROM feishu_terminal_targets WHERE app_id=?", (app_id,))
+            self.db.execute(
+                "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",
+                (app_id,),
+            )
+
+    def clear_feishu_project(self, app_id, *, expected):
+        with self.transaction():
+            if not expected or self.feishu_project(app_id) != expected:
+                raise Conflict("绑定项目已变化，请重新点击「解绑项目」。")
+            self.db.execute("DELETE FROM feishu_project_targets WHERE app_id=?", (app_id,))
+            self.db.execute(
+                "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",
+                (app_id,),
+            )
+
     def feishu_terminal(self, app_id):
         rows = self._rows(
             "SELECT terminal_id,agent FROM feishu_terminal_targets WHERE app_id=?", (app_id,)
@@ -991,6 +1042,7 @@ class Store:
 
     def _revoke_feishu_bindings(self, app_id):
         self.db.execute("DELETE FROM feishu_bindings WHERE app_id=?", (app_id,))
+        self.db.execute("DELETE FROM feishu_project_targets WHERE app_id=?", (app_id,))
         self.db.execute("DELETE FROM feishu_terminal_targets WHERE app_id=?", (app_id,))
         self.db.execute(
             "DELETE FROM feishu_card_contexts WHERE json_extract(payload,'$.app_id')=?",

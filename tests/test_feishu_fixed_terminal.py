@@ -56,18 +56,15 @@ def menu(context, key, *, user="ou_owner"):
     return result, outgoing[-1][2]["card"]
 
 
-def test_bind_menu_selects_a_persistent_terminal_directly(cards_context):
-    store, target, settings, cards, _ = cards_context
+def test_bind_menu_requires_a_project_instead_of_binding_an_ungrouped_terminal(cards_context):
+    store, _, settings, _, _ = cards_context
     result, listing = menu(cards_context, "terminal_bind")
     assert result == {"handled": True}
     assert store.feishu_terminal(settings.app_id) is None
-    selected = choose(cards, settings, listing, target)
-    assert selected["toast"]["type"] == "success"
-    assert store.feishu_terminal(settings.app_id) == {"terminal_id": target, "agent": "codex"}
-    second = add_terminal(store)
-    _, listing = menu(cards_context, "terminal_bind")
-    choose(cards, settings, listing, second)
-    assert store.feishu_terminal(settings.app_id) == {"terminal_id": second, "agent": "claude"}
+    assert "新建项目" in [b["text"]["content"] for b in buttons(listing)]
+    assert not any(
+        "terminal_id" in b.get("behaviors", [{}])[0].get("value", {}) for b in buttons(listing)
+    )
 
 
 def test_unbind_menu_requires_confirmation_and_preserves_authorization_and_tasks(cards_context):
@@ -146,11 +143,12 @@ def test_unbind_menu_without_target_only_explains_current_state(cards_context):
     assert store.feishu_bound(settings.app_id, "ou_owner", "oc_private")
 
 
-def test_bind_menu_rejects_shell_until_agent_is_recognized(cards_context):
+def test_legacy_pin_rejects_shell_until_agent_is_recognized(cards_context):
     store, target, settings, cards, _ = cards_context
     store.observation(target, Observation(Agent.SHELL, ScreenState.READY, 0.99, "shell"))
-    _, listing = menu(cards_context, "terminal_bind")
-    assert choose(cards, settings, listing, target)["toast"]["type"] == "error"
+    assert click(
+        cards, settings, workspace(cards_context), "固定到此机器人"
+    )["toast"]["type"] == "error"
     assert store.feishu_terminal(settings.app_id) is None
 
 

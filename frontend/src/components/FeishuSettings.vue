@@ -263,11 +263,11 @@ async function copyCommand() {
             申请「以应用的身份发消息」和「获取与上传图片或文件资源」权限，用于发送卡片和终端截图。
           </li>
           <li>
-            在机器人自定义菜单添加「终端控制台」（<code>terminal_console</code>）、
-            「绑定终端」（<code>terminal_bind</code>）和「解绑终端」（<code>terminal_unbind</code>），
+            在机器人自定义菜单添加「终端」（<code>terminal_console</code>）、
+            「绑定项目」（<code>terminal_bind</code>）和「解绑项目」（<code>terminal_unbind</code>），
             类型均选「事件」，并订阅 <code>application.bot.menu_v6</code>。
-            保存并发布后可在聊天底部操作：绑定时选择目标终端，解绑时核对目标并确认。
-            首次仍需完成下方私聊授权；解绑终端保留授权和已提交任务。
+            保存并发布后可在聊天底部操作：绑定时选择项目；项目下仅一个可见终端时直接进入，多个时选择进入。
+            首次仍需完成下方私聊授权；解绑项目保留授权和已提交任务。已有菜单事件 Key 可继续使用。
           </li>
           <li v-if="!websocket">
             在「事件与回调 → 加密策略」获取 Verification Token 和 Encrypt Key，填入下方并保存。
