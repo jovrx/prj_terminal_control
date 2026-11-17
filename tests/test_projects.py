@@ -15,6 +15,80 @@ def create(session, directory, name="项目 A"):
     )
 
 
+def test_detect_project_suggestions_is_manual_and_does_not_assign(client, tmp_path, monkeypatch):
+    session, store, manager = client
+    project = create(session, tmp_path).json()
+    terminal = store.list_terminals()[0]
+    monkeypatch.setattr(
+        manager.backend, "working_directory", lambda window: str(tmp_path / "."), raising=False
+    )
+    route = "/api/terminals/project-suggestions"
+    assert session.post(route).status_code == 401
+    result = session.post(route, headers=AUTH)
+    assert result.status_code == 200
+    data = result.json()
+    assert data["checked"] == 1
+    assert data["unreadable"] == 0
+    assert data["unmatched"] == 0
+    assert [(s["terminal_id"], s["project_id"]) for s in data["suggestions"]] == [
+        (terminal["terminal_id"], project["project_id"])
+    ]
+    assert store.get_terminal(terminal["terminal_id"])["project_id"] is None
+    assert manager.backend.sent == []
+
+
+def test_project_suggestions_require_exact_directory_and_skip_assigned(
+    client, tmp_path, monkeypatch
+):
+    session, store, manager = client
+    project = create(session, tmp_path).json()
+    terminal = store.list_terminals()[0]
+    child = tmp_path / "child"
+    child.mkdir()
+    monkeypatch.setattr(
+        manager.backend, "working_directory", lambda window: str(child), raising=False
+    )
+    route = "/api/terminals/project-suggestions"
+    data = session.post(route, headers=AUTH).json()
+    assert data["suggestions"] == []
+    assert data["unmatched"] == 1
+
+    def unavailable(window):
+        raise OSError("access denied")
+
+    monkeypatch.setattr(manager.backend, "working_directory", unavailable)
+    data = session.post(route, headers=AUTH).json()
+    assert data["unreadable"] == 1
+    assert data["suggestions"] == []
+    store.assign_project(terminal["terminal_id"], project["project_id"])
+    assert session.post(route, headers=AUTH).json()["checked"] == 0
+    store.assign_project(terminal["terminal_id"], None)
+    manager.backend.windows = []
+    assert session.post(route, headers=AUTH).json()["checked"] == 0
+
+
+def test_confirm_suggestion_rechecks_directory_and_assignment(client, tmp_path, monkeypatch):
+    session, store, manager = client
+    project = create(session, tmp_path).json()
+    terminal = store.list_terminals()[0]
+    route = f"/api/terminals/{terminal['terminal_id']}/project-suggestion"
+    body = {"project_id": project["project_id"]}
+    monkeypatch.setattr(
+        manager.backend, "working_directory", lambda window: str(tmp_path), raising=False
+    )
+    assert session.post(route, json=body).status_code == 401
+    assert session.post(route, json={"project_id": None}, headers=AUTH).status_code == 422
+    child = tmp_path / "child"
+    child.mkdir()
+    monkeypatch.setattr(manager.backend, "working_directory", lambda window: str(child))
+    assert session.post(route, json=body, headers=AUTH).status_code == 409
+    assert store.get_terminal(terminal["terminal_id"])["project_id"] is None
+    monkeypatch.setattr(manager.backend, "working_directory", lambda window: str(tmp_path))
+    assert session.post(route, json=body, headers=AUTH).status_code == 200
+    assert store.get_terminal(terminal["terminal_id"])["project_id"] == project["project_id"]
+    assert session.post(route, json=body, headers=AUTH).status_code == 409
+
+
 def test_project_crud_canonical_directory_and_restart(client, tmp_path):
     session, store, _ = client
     folder = tmp_path / "中文 project"

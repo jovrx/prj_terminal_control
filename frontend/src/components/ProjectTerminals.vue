@@ -10,12 +10,14 @@ import {
   TerminalSquare,
   Trash2,
 } from 'lucide-vue-next'
-import { ElButton, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
+import { ElButton, ElDialog, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
 import { canSend, message, terminalState } from '../domain'
 import type {
   Project,
   InstalledAgent,
   ProjectAgentStatus,
+  ProjectSuggestion,
+  ProjectSuggestionResult,
   RequestApi,
   Task,
   Terminal,
@@ -45,6 +47,65 @@ const dialogOpen = ref(false),
 const busy = ref(false),
   error = ref(''),
   assigning = ref(false)
+const suggestionsOpen = ref(false)
+const detecting = ref(false)
+const confirming = ref('')
+const suggestionError = ref('')
+const suggestionResult = ref<ProjectSuggestionResult | null>(null)
+const confirmedCount = ref(0)
+const suggestions = computed(() =>
+  (suggestionResult.value?.suggestions || []).filter((suggestion) => {
+    const item = props.terminals.find((t) => t.terminal_id === suggestion.terminal_id)
+    return (
+      (!item || (item.present && !item.project_id)) &&
+      props.projects.some((p) => p.project_id === suggestion.project_id)
+    )
+  }),
+)
+async function detectProjects() {
+  if (!props.online || detecting.value || confirming.value) return
+  suggestionsOpen.value = true
+  detecting.value = true
+  suggestionError.value = ''
+  suggestionResult.value = null
+  confirmedCount.value = 0
+  try {
+    suggestionResult.value = await props.request<ProjectSuggestionResult>(
+      '/api/terminals/project-suggestions',
+      { method: 'POST' },
+    )
+    emit('refresh')
+  } catch (err) {
+    suggestionError.value = message(err)
+  } finally {
+    detecting.value = false
+  }
+}
+async function confirmSuggestion(suggestion: ProjectSuggestion) {
+  if (!props.online || confirming.value || detecting.value) return
+  confirming.value = suggestion.terminal_id
+  suggestionError.value = ''
+  try {
+    await props.request(`/api/terminals/${suggestion.terminal_id}/project-suggestion`, {
+      method: 'POST',
+      body: JSON.stringify({ project_id: suggestion.project_id }),
+    })
+    if (suggestionResult.value) {
+      suggestionResult.value.suggestions = suggestionResult.value.suggestions.filter(
+        (item) => item.terminal_id !== suggestion.terminal_id,
+      )
+    }
+    confirmedCount.value++
+    selectProject(suggestion.project_id)
+    collapsed.value.delete(suggestion.project_id)
+    emit('refresh')
+    ElMessage.success(`已归入「${suggestion.project_name}」`)
+  } catch (err) {
+    suggestionError.value = message(err)
+  } finally {
+    confirming.value = ''
+  }
+}
 const storageKey = 'terminal-agent-launch-requests'
 function storedRequests(): Record<string, string> {
   try {
@@ -307,10 +368,15 @@ async function remove() {
 </script>
 <template>
   <div class="project-toolbar">
-    <span>{{ projects.length }} 个项目 · {{ terminals.length }} 个终端</span
-    ><ElButton type="primary" :disabled="!online" @click="configure(null)"
-      ><Plus :size="15" />新建项目</ElButton
-    >
+    <span>{{ projects.length }} 个项目 · {{ terminals.length }} 个终端</span>
+    <div class="project-actions">
+      <ElButton :disabled="!online || !!confirming" :loading="detecting" @click="detectProjects">
+        检测未分组终端
+      </ElButton>
+      <ElButton type="primary" :disabled="!online" @click="configure(null)"
+        ><Plus :size="15" />新建项目</ElButton
+      >
+    </div>
   </div>
   <div class="project-workspace">
     <aside class="panel project-tree-panel">
@@ -499,4 +565,65 @@ async function remove() {
     @close="dialogOpen = false"
     @saved="saved"
   />
+  <ElDialog v-model="suggestionsOpen" title="项目归类建议" width="min(640px, calc(100vw - 32px))">
+    <p>检测未分组终端的当前目录，与项目目录一致时建议归类。</p>
+    <p v-if="detecting" role="status">正在检测终端目录…</p>
+    <p v-if="suggestionError" class="project-error" role="alert">{{ suggestionError }}</p>
+    <template v-if="suggestionResult">
+      <p role="status">
+        已检测 {{ suggestionResult.checked }} 个未分组终端，
+        {{ suggestionResult.unmatched }} 个目录未匹配，
+        {{ suggestionResult.unreadable }} 个无法确认目录。
+      </p>
+      <p v-if="suggestionResult.unreadable">无法确认目录的终端可在终端所属项目中手动归类。</p>
+      <div v-for="item in suggestions" :key="item.terminal_id" class="project-suggestion">
+        <div>
+          <strong>{{ item.terminal_name || item.terminal_id }}</strong>
+          <p>建议归入：{{ item.project_name }}</p>
+          <p class="suggestion-directory">{{ item.directory }}</p>
+        </div>
+        <ElButton
+          type="primary"
+          :disabled="!online || !!confirming"
+          :loading="confirming === item.terminal_id"
+          @click="confirmSuggestion(item)"
+          >归入项目</ElButton
+        >
+      </div>
+      <p v-if="!suggestions.length">
+        {{
+          confirmedCount || suggestionResult.suggestions.length
+            ? '当前建议已处理'
+            : '没有找到可归类的终端'
+        }}
+      </p>
+    </template>
+    <template #footer>
+      <ElButton @click="suggestionsOpen = false">关闭</ElButton>
+      <ElButton :disabled="!online || !!confirming" :loading="detecting" @click="detectProjects"
+        >重新检测</ElButton
+      >
+    </template>
+  </ElDialog>
 </template>
+
+<style scoped>
+.project-suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--el-border-color);
+}
+.project-suggestion > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.project-suggestion p {
+  margin: 6px 0 0;
+}
+.suggestion-directory {
+  color: var(--el-text-color-secondary);
+}
+</style>

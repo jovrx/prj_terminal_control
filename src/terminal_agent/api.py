@@ -246,6 +246,20 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     def projects():
         return store.list_projects()
 
+    @app.post("/api/terminals/project-suggestions", dependencies=protected)
+    def detect_project_suggestions():
+        from .project_suggestions import detect
+
+        return detect(manager)
+
+    @app.post("/api/terminals/{terminal_id}/project-suggestion", dependencies=protected)
+    def confirm_project_suggestion(terminal_id: str, body: TerminalProjectRequest):
+        from .project_suggestions import confirm
+
+        if not body.project_id:
+            raise HTTPException(422, "请选择建议的项目")
+        return confirm(manager, terminal_id, body.project_id)
+
     @app.get("/api/agents", dependencies=protected)
     def installed_agents():
         from .agent_discovery import discover_agents

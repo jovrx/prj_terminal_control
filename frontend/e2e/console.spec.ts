@@ -214,6 +214,11 @@ async function backend(
       Object.assign(currentTerminal, route.request().postDataJSON())
       return route.fulfill({ json: currentTerminal })
     }
+    if (path.endsWith('/project-suggestion') && route.request().method() === 'POST') {
+      Object.assign(currentTerminal, route.request().postDataJSON())
+      changes.push({ suggested_project: currentTerminal.project_id })
+      return route.fulfill({ json: currentTerminal })
+    }
     if (path.endsWith('/pairing') && route.request().method() === 'POST')
       return route.fulfill({ json: { command: '绑定 0123456789AB' } })
     if (
@@ -717,6 +722,70 @@ test('project tree configures projects and launches an independent terminal then
   await taskDialog.getByRole('button', { name: '提交任务', exact: true }).click()
   await expect(page.getByRole('dialog', { name: '任务详情' })).toBeVisible()
   expect(api.tasks[0].terminal_id).toBe('terminal-codex')
+})
+
+test('manual directory detection suggests a project and requires confirmation to assign', async ({
+  page,
+}) => {
+  const api = await backend(page)
+  api.projects.push({ project_id: 'project-1', name: '项目 A', directory: 'D:\\work\\a' })
+  let detections = 0
+  await page.route('**/api/terminals/project-suggestions', (route) => {
+    detections++
+    return route.fulfill({
+      json: {
+        checked: 1,
+        unmatched: 0,
+        unreadable: 0,
+        suggestions: [
+          {
+            terminal_id: terminal.terminal_id,
+            terminal_name: terminal.title,
+            project_id: 'project-1',
+            project_name: '项目 A',
+            directory: 'D:\\work\\a',
+          },
+        ],
+      },
+    })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '终端管理', exact: true }).click()
+  expect(detections).toBe(0)
+  await page.getByRole('button', { name: '检测未分组终端', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '项目归类建议' })
+  await expect(dialog.getByText('建议归入：项目 A')).toBeVisible()
+  await expect(dialog.getByText('D:\\work\\a', { exact: true })).toBeVisible()
+  expect(api.changes.filter((c) => c.suggested_project)).toEqual([])
+  await dialog.getByRole('button', { name: '归入项目', exact: true }).click()
+  const group = page.getByRole('treeitem', { name: '项目 A', exact: true })
+  await expect(group.getByRole('treeitem', { name: terminal.title, exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '归入项目', exact: true })).toHaveCount(0)
+  expect(api.changes.filter((c) => c.suggested_project)).toEqual([
+    { suggested_project: 'project-1' },
+  ])
+})
+
+test('directory detection explains unmatched and unreadable terminals and permits retry', async ({
+  page,
+}) => {
+  await backend(page)
+  let fail = true
+  await page.route('**/api/terminals/project-suggestions', (route) =>
+    fail
+      ? route.fulfill({ status: 500, json: { detail: '检测暂时失败' } })
+      : route.fulfill({ json: { checked: 2, unmatched: 1, unreadable: 1, suggestions: [] } }),
+  )
+  await login(page)
+  await page.getByRole('button', { name: '终端管理', exact: true }).click()
+  await page.getByRole('button', { name: '检测未分组终端', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '项目归类建议' })
+  await expect(dialog.getByRole('alert')).toContainText('检测暂时失败')
+  fail = false
+  await dialog.getByRole('button', { name: '重新检测' }).click()
+  await expect(dialog.getByText('没有找到可归类的终端')).toBeVisible()
+  await expect(dialog.getByRole('status')).toContainText('1 个目录未匹配')
+  await expect(dialog.getByRole('status')).toContainText('1 个无法确认目录')
 })
 
 test('ungrouped terminal can be assigned and launch failures remain visible after refresh', async ({

@@ -42,6 +42,19 @@ export interface Project {
   created_at: string
   updated_at: string
 }
+export interface ProjectSuggestion {
+  terminal_id: string
+  terminal_name: string
+  project_id: string
+  project_name: string
+  directory: string
+}
+export interface ProjectSuggestionResult {
+  checked: number
+  unmatched: number
+  unreadable: number
+  suggestions: ProjectSuggestion[]
+}
 export interface InstalledAgent {
   agent: 'codex' | 'claude'
   name: string

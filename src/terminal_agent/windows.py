@@ -254,6 +254,27 @@ class WindowsBackend:
         except (subprocess.SubprocessError, ValueError, TypeError):
             return Screen(title=window.title, readable=False, capture_error="UIA probe failed")
 
+    def working_directory(self, window):
+        if sys.platform != "win32" or not self.validate(window):
+            raise InputError("无法确认终端窗口身份。")
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "terminal_agent.directory_probe"],
+                input=json.dumps({"window": asdict(window), "timeout": self.uia_timeout}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=self.uia_timeout + 5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=True,
+            )
+            directory = json.loads(result.stdout)["directory"]
+            if not self.validate(window):
+                raise InputError("终端窗口身份已变化。")
+            return directory
+        except (subprocess.SubprocessError, ValueError, KeyError) as exc:
+            raise InputError("无法可靠读取此终端的当前目录。") from exc
+
     def screenshot(self, window) -> bytes:
         if not self.validate(window):
             raise InputError("screenshot target identity changed")
