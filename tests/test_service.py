@@ -44,6 +44,130 @@ def ticks(manager, n=2):
         manager.tick()
 
 
+def test_started_task_survives_unknown_output_until_confirmed_completion(setup):
+    store, backend, clock, manager, _ = setup
+    task_id = submit(setup)
+    ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    backend.screen = Screen(text="temporary unrecognized output")
+    manager.tick()
+    clock.advance(11)
+    manager.tick()
+    task = store.get_task(task_id)
+    assert task["status"] == "RUNNING" and task["reserved"]
+    assert task["completed_at"] is None and task["duration_seconds"] is None
+    assert "monitoring continues" in task["summary"]
+    backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\nDone\n›")
+    ticks(manager)
+    assert store.get_task(task_id)["status"] == "COMPLETED"
+    assert len(backend.sent) == 1
+
+
+@pytest.mark.parametrize("operation", ["capture", "enumerate"])
+def test_transient_sampling_failure_keeps_sent_task_and_resumes(setup, operation):
+    store, backend, _, manager, _ = setup
+    task_id = submit(setup)
+    ticks(manager)
+    original = getattr(backend, operation)
+
+    def fail(*_):
+        raise OSError("temporary sampling failure")
+
+    setattr(backend, operation, fail)
+    manager.tick()
+    assert store.get_task(task_id)["status"] == "SENDING"
+    setattr(backend, operation, original)
+    backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\nDone\n›")
+    ticks(manager)
+    assert store.get_task(task_id)["status"] == "COMPLETED"
+    assert len(backend.sent) == 1
+
+
+def test_restart_restores_baseline_without_resending_or_accepting_old_completion(setup):
+    store, backend, clock, manager, _ = setup
+    backend.screen = Screen(text="OpenAI Codex\nWorked for 1s\nOld result\n›")
+    task_id = submit(setup)
+    ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    store.recover()
+    assert store.get_task(task_id)["status"] == "RUNNING"
+    restarted = Manager(manager.settings, store, backend, clock=clock)
+    backend.screen = Screen(text="OpenAI Codex\nWorked for 1s\nOld result\n›")
+    ticks(restarted, 3)
+    assert store.get_task(task_id)["status"] == "RUNNING"
+    backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\nNew result\n›")
+    ticks(restarted)
+    assert store.get_task(task_id)["status"] == "COMPLETED"
+    assert len(backend.sent) == 1
+
+
+def test_restart_does_not_reset_task_timeout(setup):
+    store, backend, clock, manager, _ = setup
+    task_id = submit(setup)
+    ticks(manager)
+    clock.advance(20)
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    store.recover()
+    restarted = Manager(manager.settings, store, backend, clock=clock)
+    clock.advance(11)
+    restarted.tick()
+    assert store.get_task(task_id)["status"] == "TIMEOUT"
+    assert len(backend.sent) == 1
+
+
+def test_restart_counts_downtime_in_timeout_budget(setup):
+    store, backend, clock, manager, _ = setup
+    manager.wall_clock = clock
+    task_id = submit(setup)
+    ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    clock.advance(10)
+    manager.tick()
+    clock.advance(21)
+    store.recover()
+    restarted = Manager(manager.settings, store, backend, clock=clock, wall_clock=clock)
+    restarted.tick()
+    assert store.get_task(task_id)["status"] == "TIMEOUT"
+    assert len(backend.sent) == 1
+
+
+def test_unknown_started_task_still_times_out_without_releasing_reservation(setup):
+    store, backend, clock, manager, _ = setup
+    task_id = submit(setup)
+    ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    backend.screen = Screen(text="temporary unrecognized output")
+    manager.tick()
+    clock.advance(11)
+    manager.tick()
+    clock.advance(20)
+    manager.tick()
+    task = store.get_task(task_id)
+    assert task["status"] == "TIMEOUT" and task["reserved"]
+    assert len(backend.sent) == 1
+
+
+def test_restart_can_resume_from_reopened_database(setup):
+    store, backend, clock, manager, _ = setup
+    task_id = submit(setup)
+    ticks(manager)
+    database = store.db.execute("PRAGMA database_list").fetchone()[2]
+    reopened = Store(database)
+    try:
+        reopened.recover()
+        restarted = Manager(manager.settings, reopened, backend, clock=clock)
+        backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\nDone\n›")
+        ticks(restarted)
+        assert reopened.get_task(task_id)["status"] == "COMPLETED"
+        assert len(backend.sent) == 1
+    finally:
+        reopened.close()
+
+
 def test_rescan_updates_unknown_without_sending_or_releasing_tasks(setup):
     store, backend, _, manager, terminal_id = setup
     task_id = submit(setup)
@@ -592,8 +716,8 @@ def test_agent_exit_back_to_shell_is_failure(setup):
     assert store.get_task(task_id)["reserved"]
 
 
-def test_enumeration_failure_does_not_leave_active_task_unmonitored(setup):
-    store, backend, _, manager, terminal_id = setup
+def test_persistent_enumeration_failure_before_execution_requires_manual_check(setup):
+    store, backend, clock, manager, terminal_id = setup
     task_id = submit(setup)
     ticks(manager)
 
@@ -603,6 +727,9 @@ def test_enumeration_failure_does_not_leave_active_task_unmonitored(setup):
     backend.enumerate = fail
     manager.tick()
     assert store.get_terminal(terminal_id)["present"]
+    assert store.get_task(task_id)["status"] == "SENDING"
+    clock.advance(11)
+    manager.tick()
     assert store.get_task(task_id)["status"] == "NEEDS_MANUAL_CHECK"
 
 

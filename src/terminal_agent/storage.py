@@ -9,6 +9,8 @@ from pathlib import Path
 from .command_catalog import input_kind
 from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
 
+FEISHU_CARD_NO_EXPIRY = -1
+
 
 class Conflict(Exception):
     pass
@@ -50,6 +52,9 @@ class Store:
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_task_per_terminal
                 ON tasks(terminal_id) WHERE reserved=1;
+            CREATE TABLE IF NOT EXISTS task_monitoring (
+                task_id TEXT PRIMARY KEY REFERENCES tasks, payload TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY, task_id TEXT REFERENCES tasks,
                 status TEXT, at TEXT, reason TEXT
@@ -960,7 +965,10 @@ class Store:
 
     def save_feishu_card(self, token, payload, expires, now):
         with self.transaction():
-            self.db.execute("DELETE FROM feishu_card_contexts WHERE expires<=?", (now,))
+            self.db.execute(
+                "DELETE FROM feishu_card_contexts WHERE expires!=? AND expires<=?",
+                (FEISHU_CARD_NO_EXPIRY, now),
+            )
             self.db.execute(
                 "INSERT INTO feishu_card_contexts VALUES(?,?,?)",
                 (token, json.dumps(payload), expires),
@@ -968,7 +976,8 @@ class Store:
 
     def feishu_card(self, token, now):
         rows = self._rows(
-            "SELECT payload FROM feishu_card_contexts WHERE token=? AND expires>?", (token, now)
+            "SELECT payload FROM feishu_card_contexts WHERE token=? AND (expires=? OR expires>?)",
+            (token, FEISHU_CARD_NO_EXPIRY, now),
         )
         return json.loads(rows[0]["payload"]) if rows else None
 
@@ -1226,11 +1235,42 @@ class Store:
             )
             self.audit(task_id, task["terminal_id"], "sent", "input backend returned successfully")
 
+    def monitoring(self, task_id):
+        rows = self._rows("SELECT payload FROM task_monitoring WHERE task_id=?", (task_id,))
+        return json.loads(rows[0]["payload"]) if rows else None
+
+    def save_monitoring(self, task_id, payload):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO task_monitoring(task_id,payload) VALUES(?,?) "
+                "ON CONFLICT(task_id) DO UPDATE SET payload=excluded.payload",
+                (task_id, json.dumps(payload)),
+            )
+
+    def tracking_summary(self, task_id, summary):
+        # A monitoring observation is not a task transition or a result notification.
+        with self.lock:
+            self.db.execute(
+                "UPDATE tasks SET summary=? WHERE task_id=? AND reserved=1 "
+                "AND status IN ('SENDING','RUNNING','WAITING_APPROVAL') AND summary!=?",
+                (summary, task_id, summary),
+            )
+
     def recover(self):
         for task in self.active_tasks():
             if task["status"] == Status.WAITING_RECOVERY and self._rows(
                 "SELECT 1 FROM task_recoveries WHERE task_id=?", (task["task_id"],)
             ):
+                continue
+            if (
+                task["sent_at"]
+                and task["status"] in {Status.SENDING, Status.RUNNING, Status.WAITING_APPROVAL}
+                and self.monitoring(task["task_id"]) is not None
+            ):
+                self.audit(
+                    task["task_id"], task["terminal_id"], "monitoring_restored",
+                    "service restarted; resume observation only; never resend input",
+                )
                 continue
             self.transition(
                 task["task_id"],

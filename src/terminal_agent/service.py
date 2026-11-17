@@ -10,12 +10,14 @@ from .agent_discovery import launch_command
 from .config import Settings
 from .detector import DRAFT_REASON, Detector
 from .hook_store import HookStore
-from .models import Agent, Observation, RawWindow, ScreenState, Status
+from .models import STOPPED, Agent, Observation, RawWindow, ScreenState, Status
+from .parallel_development import SESSION_MARKER, parallel_command
 from .projects import normalize_directory
 from .storage import Conflict, Store
 from .windows import CloseUncertain, InputError, same_window
 
 log = logging.getLogger(__name__)
+UNCERTAIN_TRACKING = "execution state uncertain; monitoring continues"
 
 
 @dataclass
@@ -63,6 +65,7 @@ class Manager:
         wall_clock=time.time,
     ):
         self.settings, self.store, self.backend, self.clock = settings, store, backend, clock
+        self.wall_clock = wall_clock
         self.detector = Detector(settings.detector_rules)
         self.lock = threading.RLock()
         self.launch_lock = threading.Lock()
@@ -75,6 +78,15 @@ class Manager:
         from .recovery import AutomaticRecovery
 
         self.recovery = AutomaticRecovery(self, wall_clock)
+        for task in store.active_tasks():
+            if task["sent_at"] and (saved := store.monitoring(task["task_id"])) is not None:
+                now = self.clock()
+                elapsed = saved["elapsed_seconds"] + max(0, wall_clock() - saved["saved_at"])
+                self.runtimes[task["task_id"]] = Runtime(
+                    now - elapsed, now, sent=now, baseline=saved["baseline"],
+                    saw_running=saved["saw_running"],
+                    saw_command_response=saved["saw_command_response"],
+                )
 
     def refresh(self):
         with self.lock:
@@ -116,9 +128,12 @@ class Manager:
         expected_directory=None,
         guard=None,
         agent=None,
+        parallel=False,
     ):
         if agent not in (None, "codex", "claude"):
             raise ValueError("不支持的 Agent 类型")
+        if parallel and (not project_id or agent not in {"codex", "claude"}):
+            raise Conflict("并行开发需要选择项目及 Codex 或 Claude。")
         # Only launch starts serialize. Sampling does not wait for wt.exe to return.
         with self.launch_lock:
             with self.lock:
@@ -133,13 +148,30 @@ class Manager:
                     )
                     if expected_directory is not None and directory != expected_directory:
                         raise Conflict("项目目录已变化，请重新选择项目后创建终端。")
+                    startup = launch_command(self.settings, agent) if agent else ""
+                else:
+                    startup = existing[0]["startup_command"]
+                    if parallel != (SESSION_MARKER in startup):
+                        raise Conflict("该创建请求已用于其他启动模式，请重新打开表单。")
+            if parallel and not existing:
+                # Git and plugin checks must not hold up sampling or other bot callbacks.
+                startup = parallel_command(startup, directory, agent)
+            with self.lock:
+                if guard is not None and not guard():
+                    raise Conflict("终端操作已过期或授权已撤销。")
+                if parallel and not existing:
+                    current, _ = normalize_directory(
+                        self.store.get_project(project_id)["directory"]
+                    )
+                    if current != directory:
+                        raise Conflict("项目目录已变化，请重新打开并行开发表单。")
                 launch, new = self.store.reserve_launch(
                     project_id,
                     request_id,
                     display_name,
                     directory=directory,
                     agent=agent,
-                    startup_command=launch_command(self.settings, agent) if agent else "",
+                    startup_command=startup,
                 )
             if new:
                 try:
@@ -323,11 +355,7 @@ class Manager:
                 self.last_error = f"window enumeration failed ({type(exc).__name__})"
                 log.error(self.last_error)
                 for task in self.store.active_tasks():
-                    self.store.transition(
-                        task["task_id"],
-                        Status.NEEDS_MANUAL_CHECK,
-                        "window enumeration unavailable; monitoring stopped",
-                    )
+                    self._advance_safely(task, {})
                 return  # Enumeration failure must not mark every window as closed.
             self.last_error = ""
             tasks = {task["terminal_id"]: task for task in self.store.active_tasks()}
@@ -411,6 +439,14 @@ class Manager:
         task_id = task["task_id"]
         runtime = self.runtimes.setdefault(task_id, Runtime(self.clock(), self.clock()))
         try:
+            if task["sent_at"] and runtime.sent is None and task["status"] not in {
+                Status.WAITING_RECOVERY, Status.RECOVERING,
+            }:
+                self.store.transition(
+                    task_id, Status.NEEDS_MANUAL_CHECK,
+                    "monitoring checkpoint missing; inspect terminal; input will not be retried",
+                )
+                return
             self._advance(task, runtime, observations)
         except Exception as exc:
             log.error("Task %s stopped: %s", task_id, type(exc).__name__)
@@ -418,6 +454,31 @@ class Manager:
             if isinstance(exc, InputError):
                 reason += f"; {exc}"
             self.store.transition(task_id, Status.NEEDS_MANUAL_CHECK, reason)
+        finally:
+            if runtime.sent is not None and self.store.get_task(task_id)["status"] not in STOPPED:
+                self._save_monitoring(task_id, runtime)
+
+    def _save_monitoring(self, task_id, runtime):
+        self.store.save_monitoring(task_id, {
+            "baseline": runtime.baseline,
+            "saw_running": runtime.saw_running,
+            "saw_command_response": runtime.saw_command_response,
+            "elapsed_seconds": max(0, self.clock() - runtime.created),
+            "saved_at": self.wall_clock(),
+        })
+
+    def _uncertain_observation(self, task, runtime, reason):
+        runtime.reset()
+        runtime.reset_completion()
+        now = self.clock()
+        if runtime.unknown_since is None:
+            runtime.unknown_since = now
+        if now - runtime.unknown_since < self.settings.unknown_seconds:
+            return
+        if runtime.sent is not None and runtime.saw_running:
+            self.store.tracking_summary(task["task_id"], UNCERTAIN_TRACKING)
+            return
+        self.store.transition(task["task_id"], Status.NEEDS_MANUAL_CHECK, reason)
 
     def _advance(self, task, runtime, observations):
         task_id, status = task["task_id"], Status(task["status"])
@@ -448,7 +509,10 @@ class Manager:
                 if self._advance_hook(task, runtime, observations.get(task["terminal_id"]), turn):
                     return
         if observation is None:
-            change(Status.NEEDS_MANUAL_CHECK, "cannot read target terminal")
+            if runtime.sent is None:
+                change(Status.NEEDS_MANUAL_CHECK, "cannot read target terminal")
+            else:
+                self._uncertain_observation(task, runtime, "cannot read target terminal")
             return
         if status in {Status.RECEIVED, Status.QUEUED}:
             change(Status.LOCATING, "target terminal located")
@@ -526,6 +590,7 @@ class Manager:
             runtime.unknown_since = None
             runtime.reset()
             runtime.reset_completion()
+            self.store.tracking_summary(task_id, "agent execution observed")
             change(Status.RUNNING, "agent execution observed")
             return
         completed_marker = (
@@ -642,12 +707,9 @@ class Manager:
                     screenshot_error=screenshot_error,
                 )
             return
-        runtime.reset()
-        runtime.reset_completion()
-        if runtime.unknown_since is None:
-            runtime.unknown_since = now
-        if now - runtime.unknown_since >= self.settings.unknown_seconds:
-            change(Status.NEEDS_MANUAL_CHECK, "execution/completion cannot be reliably confirmed")
+        self._uncertain_observation(
+            task, runtime, "execution/completion cannot be reliably confirmed"
+        )
 
     def _result_screenshot(self, task_id, window):
         # Capture while the task still owns the terminal; a later retry may show a new task.
@@ -748,6 +810,7 @@ class Manager:
             return True
         runtime.saw_running = True
         self.store.transition(task_id, Status.RUNNING, "project Agent Hook: execution started")
+        self.store.tracking_summary(task_id, "project Agent Hook: execution started")
         if event != "completed":
             runtime.reset_completion()
             return True
@@ -810,8 +873,10 @@ class Manager:
         )
         runtime.baseline = observation.text
         self._send(terminal, task["instruction"], observation)
-        self.store.mark_sent(task_id)
         runtime.sent = self.clock()
+        with self.store.transaction():
+            self.store.mark_sent(task_id)
+            self._save_monitoring(task_id, runtime)
         runtime.unknown_since = self.clock()
         runtime.reset()
         if task["input_kind"] == "command":

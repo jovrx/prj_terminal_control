@@ -264,10 +264,12 @@ async function copyCommand() {
           </li>
           <li>
             在机器人自定义菜单添加「终端」（<code>terminal_console</code>）、
-            「绑定项目」（<code>terminal_bind</code>）和「解绑项目」（<code>terminal_unbind</code>），
+            「绑定项目」（<code>terminal_bind</code>）、「解绑项目」（<code>terminal_unbind</code>）和
+            「并行开发」（<code>terminal_parallel</code>），
             类型均选「事件」，并订阅 <code>application.bot.menu_v6</code>。
             保存并发布后可在聊天底部操作：绑定时选择项目；项目下仅一个可见终端时直接进入，多个时选择进入。
             首次仍需完成下方私聊授权；解绑项目保留授权和已提交任务。已有菜单事件 Key 可继续使用。
+            并行开发默认 Codex，可选 Claude；启动 Superpowers 会话后等待需求，worktree 放在项目主仓库内的 .worktrees/。
           </li>
           <li v-if="!websocket">
             在「事件与回调 → 加密策略」获取 Verification Token 和 Encrypt Key，填入下方并保存。

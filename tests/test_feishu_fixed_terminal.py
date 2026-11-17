@@ -295,6 +295,7 @@ def test_pin_respects_card_authorization(cards_context, invalid):
     store, _, settings, cards, outgoing = cards_context
     content = workspace(cards_context)
     if invalid == "expired":
+        store.db.execute("UPDATE feishu_card_contexts SET expires=1")
         cards.clock = lambda: 10**12
     elif invalid == "revoked":
         store.revoke_feishu_bindings(settings.app_id)

@@ -15,12 +15,18 @@ from .feishu_projects import FeishuProjectControls
 from .feishu_terminal_controls import TerminalControls
 from .models import TaskRequest
 from .scrollshot import HistoryChanged, RestoreError
-from .service import raw_window
-from .storage import Conflict, NotFound
+from .service import UNCERTAIN_TRACKING, raw_window
+from .storage import FEISHU_CARD_NO_EXPIRY, Conflict, NotFound
 from .windows import InputError
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 4
+# Navigation and task cards remain usable; every action still checks current authority.
+PERSISTENT_CARD_KINDS = {"list", "workspace", "result", "fixed_terminal", "project_unavailable"}
+CONFIRMATION_CARD_KINDS = {
+    "release", "clear_confirmation", "unbind_confirmation",
+    "close_terminal_confirmation", "recover_close_confirmation",
+}
 STATES = {
     "ready": "空闲",
     "running": "执行中",
@@ -44,7 +50,7 @@ TASK_STATES = {
     "WAITING_APPROVAL": "等待人工确认",
     "FAILED": "执行失败",
     "TIMEOUT": "超时，结果待确认",
-    "NEEDS_MANUAL_CHECK": "需要检查终端",
+    "NEEDS_MANUAL_CHECK": "执行状态待确认",
     "CANCELLED": "已停止跟踪",
 }
 TASK_HINTS = {
@@ -62,7 +68,7 @@ TASK_HINTS = {
     "COMMAND_SENT": "仅确认命令已发送，请查看截图核对执行结果。",
     "FAILED": "检测到执行异常，请查看截图和任务详情，检查失败原因后再决定后续操作。",
     "TIMEOUT": "跟踪已超时，终端可能仍在执行。请查看截图确认进度，避免重复提交。",
-    "NEEDS_MANUAL_CHECK": "请查看截图，并在电脑上检查终端。",
+    "NEEDS_MANUAL_CHECK": "跟踪已停止，终端可能仍在执行。请查看截图并检查终端，避免重复提交。",
     "CANCELLED": "已停止跟踪；终端中的执行可能仍在继续，请查看截图确认。",
 }
 
@@ -201,7 +207,12 @@ class FeishuCards:
         context["bound_project"] = self.store.feishu_project(settings.app_id)
         if context["bound_project"]:
             context.setdefault("suggested_project", context["bound_project"]["project_id"])
-        self.store.save_feishu_card(token, context, self.clock() + 600, self.clock())
+        now = self.clock()
+        expires = (
+            FEISHU_CARD_NO_EXPIRY if context.get("kind") in PERSISTENT_CARD_KINDS
+            else now + (120 if context.get("kind") in CONFIRMATION_CARD_KINDS else 600)
+        )
+        self.store.save_feishu_card(token, context, expires, now)
         return token
 
     def _bound(self, settings, user_id, chat_id):
@@ -250,6 +261,7 @@ class FeishuCards:
                 button("重新识别", token, "rescan"),
                 button("临时置顶", token, "topmost"),
                 button("新建终端", token, "new_terminal"),
+                button("并行开发", token, "new_parallel"),
                 button("新建项目", token, "new_project"),
                 button("分配项目", token, "open_assign_project"),
             )
@@ -398,6 +410,7 @@ class FeishuCards:
         elements.extend(
             [
                 row(button("新建终端", token, "new_terminal", type="primary_filled")),
+                row(button("并行开发", token, "new_parallel")),
                 row(
                     button("最近任务", token, "tasks"),
                     button("刷新终端", token, "rescan", page=page),
@@ -802,8 +815,6 @@ class FeishuCards:
                 "绑定此项目" if target.get("project_id") else "固定到此机器人",
                 token, "pin_terminal",
             )))
-        if project:
-            elements.append(row(button("更换绑定项目", token, "change_project")))
         elements.append(row(
             button("更换固定终端", token, "change_fixed") if fixed
             else button("切换终端", token, "list"),
@@ -928,13 +939,20 @@ class FeishuCards:
             if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
                 raise ValueError("invalid token")
             context = self.store.feishu_card(token, self.clock())
-            if (
-                not context
-                or (context["app_id"], context["user_id"], context["chat_id"])
-                != (settings.app_id, user_id, chat_id)
-                or not self._bound(settings, user_id, chat_id)
+            if context and (context["app_id"], context["user_id"], context["chat_id"]) != (
+                settings.app_id, user_id, chat_id,
             ):
-                return response("卡片已过期或此私聊未获授权，请发送「终端」重新打开。", error=True)
+                return response(
+                    "此卡片不属于当前用户或会话，请在自己的机器人私聊中打开。", error=True,
+                )
+            if not self._bound(settings, user_id, chat_id):
+                return response(
+                    "此私聊未获授权或授权已撤销，请在本机重新生成绑定码完成授权。", error=True,
+                )
+            if not context:
+                return response(
+                    "卡片已过期或失效，请点击菜单「终端」或发送「终端」重新打开。", error=True,
+                )
             if handled := self.project_suggestions.handle(
                 settings, header, event, context, token, operation
             ):
@@ -1389,6 +1407,7 @@ class FeishuCards:
             "terminal_unbind",
             "project_bind",
             "project_unbind",
+            "terminal_parallel",
         }:
             return {"ignored": True}
         try:
@@ -1407,6 +1426,10 @@ class FeishuCards:
                 content = self._unbind_confirmation(settings, user_id, chat_id)
             elif event_key == "terminal_tasks":
                 content = self._recent(settings, user_id, chat_id)
+            elif event_key == "terminal_parallel":
+                content = self.terminal_controls.create_form(
+                    settings, user_id, chat_id, parallel=True
+                )
             else:
                 content = self._console(settings, user_id, chat_id)
             self.send(
@@ -1474,10 +1497,36 @@ class FeishuCards:
                 controls.append(button("查看截图", token, "screenshot"))
             return card("结果截图", [text_block(notice, muted=True), *actions(*controls)], "green")
         status = TASK_STATES.get(task["status"], "处理中")
+        uncertain = task["summary"] == UNCERTAIN_TRACKING and task["status"] == "RUNNING"
+        if uncertain:
+            status = "执行状态待确认（继续跟踪）"
         if task["duration_seconds"] is not None:
-            status += f" · 耗时 {task['duration_seconds']:g} 秒"
+            status += f" · 已跟踪 {task['duration_seconds']:g} 秒"
         elements = [text_block(status)]
         elements.append(text_block(self._summary(terminal, agent=task["agent"]), muted=True))
+        if task["status"] == "NEEDS_MANUAL_CHECK":
+            reasons = {
+                "service restarted": "服务重启后无法恢复可靠的跟踪信息。",
+                "monitoring checkpoint missing": "服务重启后缺少跟踪记录，无法安全恢复监控。",
+                "execution/completion cannot be reliably confirmed": (
+                    "无法可靠确认终端是否正在执行或已经完成。"
+                ),
+                "cannot read target terminal": "无法读取目标终端画面。",
+                "window enumeration unavailable": "暂时无法读取终端窗口列表。",
+                "operation uncertain": "终端操作结果不确定，指令不会自动重发。",
+                "project Agent Hook: interrupted": "Agent 报告本次执行被中断。",
+            }
+            reason = next(
+                (message for prefix, message in reasons.items()
+                 if task["summary"].startswith(prefix)),
+                "未取得可靠的执行结果，需要人工检查终端。",
+            )
+            elements.append(text_block(f"原因：{reason}", muted=True))
+        elif uncertain:
+            elements.append(text_block(
+                "暂时无法识别执行状态，终端可能仍在执行；监控会继续等待完成证据或任务超时，请勿重复提交。",
+                muted=True,
+            ))
         if route["attempts"] and route["last_status"] != task["status"]:
             elements.append(
                 text_block(
@@ -1507,7 +1556,7 @@ class FeishuCards:
             elif task["status"] in {"FAILED", "TIMEOUT"}:
                 notice = TASK_HINTS[task["status"]]
             elif task["status"] in {"NEEDS_MANUAL_CHECK", "CANCELLED"}:
-                notice = "命令未确认完成，请查看截图并检查终端。"
+                notice = "命令未确认完成，终端可能仍在执行。请查看截图并检查终端。"
             elif task["status"] == "WAITING_APPROVAL":
                 notice = "命令正在等待确认，请在电脑上处理后刷新状态。"
             elif task["status"] != "RUNNING":
@@ -1515,7 +1564,7 @@ class FeishuCards:
             else:
                 notice = "正在跟踪命令响应，返回稳定输入状态后通知完成；菜单需在终端操作。"
             elements.append(text_block(notice, muted=True))
-        else:
+        elif not uncertain:
             elements.append(
                 text_block(TASK_HINTS.get(task["status"], "请刷新状态查看进度。"), muted=True)
             )

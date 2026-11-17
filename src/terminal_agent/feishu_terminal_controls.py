@@ -77,10 +77,14 @@ class TerminalControls:
             raise Conflict("终端项目归属已变化，请刷新后重新分配。")
         return target
 
-    def create_form(self, settings, user, chat, page=0, *, initial_project=None):
+    def create_form(self, settings, user, chat, page=0, *, initial_project=None, parallel=False):
         from .feishu_cards import actions, button, card, form_button, plain, select, text_block
 
         projects = self.store.list_projects()
+        bound = self.store.feishu_project(settings.app_id)
+        if parallel and bound:
+            projects = [p for p in projects if p["project_id"] == bound["project_id"]]
+            initial_project = bound["project_id"]
         if initial_project:
             for index, project in enumerate(projects):
                 if project["project_id"] == initial_project:
@@ -90,21 +94,36 @@ class TerminalControls:
         shown = projects[page * PROJECTS_PER_PAGE : (page + 1) * PROJECTS_PER_PAGE]
         directory = str(Path.cwd().resolve())
         options = {p["project_id"]: {"name": p["name"], "directory": p["directory"]} for p in shown}
-        options["__ungrouped__"] = {"name": "未分组", "directory": directory}
+        if not parallel:
+            options["__ungrouped__"] = {"name": "未分组", "directory": directory}
         token = self.cards._context(
-            settings, user, chat, kind="create_terminal_form", projects=options
+            settings, user, chat, kind="create_terminal_form", projects=options, parallel=parallel
         )
+        if parallel and not projects:
+            return card(
+                "Worktree 并行开发",
+                [
+                    text_block("请先配置一个 Git 项目，再启动并行开发。"),
+                    *actions(
+                        button("新建项目", token, "new_project"),
+                        button("返回终端列表", token, "list"),
+                    ),
+                ],
+            )
         fields = [
             select(
                 "project_id",
                 "所属项目",
                 [(k, f"{p['name']} · {p['directory']}"[:100]) for k, p in options.items()],
-                initial_project if initial_project in options else "__ungrouped__",
+                initial_project
+                if initial_project in options
+                else (next(iter(options)) if parallel else "__ungrouped__"),
             ),
             select(
                 "agent",
                 "Agent 类型",
-                [("codex", "Codex"), ("claude", "Claude"), ("shell", "仅打开终端（不启动 Agent）")],
+                [("codex", "Codex"), ("claude", "Claude")]
+                + ([] if parallel else [("shell", "仅打开终端（不启动 Agent）")]),
                 "codex",
             ),
             {
@@ -115,10 +134,21 @@ class TerminalControls:
                 "label": plain("终端名称（可选）"),
                 "placeholder": plain("例如：开发、测试或调试"),
             },
-            form_button("创建终端", token, "create_terminal", type="primary_filled"),
+            form_button(
+                "启动并行开发" if parallel else "创建终端",
+                token,
+                "create_terminal",
+                type="primary_filled",
+            ),
         ]
         elements = [
-            text_block(f"按项目目录新开 PowerShell 并启动所选 Agent。\n未分组目录：{directory}"),
+            text_block(
+                "在所选项目目录新开独立终端，检查 Git 和 Superpowers 后启动 Agent。"
+                "初始化完成后等待你输入需求，再在主仓库的 .worktrees/ 下隔离开发；"
+                "此时不会创建空 worktree。"
+                if parallel
+                else f"按项目目录新开 PowerShell 并启动所选 Agent。\n未分组目录：{directory}"
+            ),
             {"tag": "form", "name": "create_terminal_form", "elements": fields},
         ]
         navigation = []
@@ -129,7 +159,8 @@ class TerminalControls:
         navigation.append(button("新建项目", token, "new_project"))
         navigation.append(button("返回终端列表", token, "list"))
         elements.extend(actions(*navigation))
-        return card(f"新建终端 · 项目第 {page + 1} 页", elements)
+        title = "Worktree 并行开发" if parallel else "新建终端"
+        return card(f"{title} · 项目第 {page + 1} 页", elements)
 
     def close_controls(self, terminal, token):
         from .feishu_cards import button, row, text_block
@@ -150,6 +181,10 @@ class TerminalControls:
         from .feishu_cards import button, card, response, row, text_block
 
         user, chat = context["user_id"], context["chat_id"]
+        if context.get("parallel") and context.get("bound_project") != self.store.feishu_project(
+            settings.app_id
+        ):
+            raise Conflict("机器人绑定项目已变化，请重新打开并行开发表单。")
         if operation == "open_assign_project":
             if context["kind"] not in {"workspace", "result"}:
                 raise ValueError("wrong assignment context")
@@ -241,13 +276,17 @@ class TerminalControls:
                 raise ValueError("wrong recovery confirmation")
             self._queue(settings, event, token)
             return response("已请求重新检查并解除关闭保护。")
-        if operation == "new_terminal":
+        if operation in {"new_terminal", "new_parallel"}:
             if context["kind"] not in {"list", "workspace", "result"}:
                 raise ValueError("wrong new-terminal context")
             return response(
                 "请选择所属项目",
                 self.create_form(
-                    settings, user, chat, initial_project=context.get("suggested_project")
+                    settings,
+                    user,
+                    chat,
+                    initial_project=context.get("suggested_project"),
+                    parallel=operation == "new_parallel",
                 ),
             )
         if operation == "create_terminal_page":
@@ -256,7 +295,12 @@ class TerminalControls:
             page = event["action"]["value"].get("page")
             if type(page) is not int or page < 0:
                 raise ValueError("invalid project page")
-            return response("项目选项已更新", self.create_form(settings, user, chat, page))
+            return response(
+                "项目选项已更新",
+                self.create_form(
+                    settings, user, chat, page, parallel=context.get("parallel", False)
+                ),
+            )
         if operation == "create_terminal":
             if context["kind"] != "create_terminal_form":
                 raise ValueError("wrong creation context")
@@ -264,10 +308,14 @@ class TerminalControls:
             project = fields.get("project_id")
             if not isinstance(project, str) or project not in context["projects"]:
                 raise ValueError("project outside form")
+            parallel = context.get("parallel", False)
+            agent = fields.get("agent", "codex" if parallel else "shell")
+            if parallel and agent not in {"codex", "claude"}:
+                raise ValueError("parallel development requires an agent")
             request = TerminalLaunchRequest(
                 request_id=token,
                 display_name=fields.get("terminal_name") or None,
-                agent=None if fields.get("agent", "shell") == "shell" else fields.get("agent"),
+                agent=None if agent == "shell" else agent,
             )
             selected = context["projects"][project]
             queued = self.cards._context(
@@ -281,6 +329,7 @@ class TerminalControls:
                 directory=selected["directory"],
                 display_name=request.display_name,
                 agent=request.agent,
+                parallel=parallel,
             )
             self._queue(settings, event, queued)
             return response("已请求新建终端，处理后会发送创建状态。")
@@ -360,6 +409,10 @@ class TerminalControls:
                 and context["app_id"] == settings.app_id
                 and self.cards._bound(settings, context["user_id"], context["chat_id"])
                 and self.store.feishu_card(payload["terminal_control"], self.cards.clock())
+                and (
+                    not context.get("parallel")
+                    or context.get("bound_project") == self.store.feishu_project(settings.app_id)
+                )
             )
 
         if not authorized():
@@ -390,6 +443,7 @@ class TerminalControls:
                     expected_directory=context["directory"],
                     guard=guard,
                     agent=context.get("agent"),
+                    **({"parallel": True} if context.get("parallel") else {}),
                 )
                 description = {
                     "pending": "已请求新建终端，请稍后刷新列表。",
@@ -405,6 +459,13 @@ class TerminalControls:
                 )
                 if result.get("agent"):
                     text += "\n新窗口按后台配置启动 Agent；是否就绪以终端后续识别为准。"
+                if context.get("parallel"):
+                    title = "Worktree 并行开发启动状态"
+                    text += (
+                        "\n已附带 Superpowers 初始化指令：确认就绪后等待你输入需求。"
+                        "\n开发工作区：Git 主仓库的 .worktrees/<任务名>/。"
+                        "\n请刷新并选择新终端发送需求，是否启用成功以 Agent 回复为准。"
+                    )
             elif context["kind"] == "close_terminal_confirmation":
                 if not 0 <= self.cards.clock() - context["issued_at"] <= 120:
                     raise Conflict("关闭确认已过期，请重新选择终端并确认。")

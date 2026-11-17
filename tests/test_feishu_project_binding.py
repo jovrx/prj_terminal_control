@@ -29,6 +29,7 @@ def test_project_menu_enters_single_terminal_and_survives_restart(cards_context)
     p = project(store, target)
     content = bind(cards_context)
     assert "发送任务" in [b["text"]["content"] for b in buttons(content)]
+    assert "更换绑定项目" not in [b["text"]["content"] for b in buttons(content)]
     restarted = Store(store.db.execute("PRAGMA database_list").fetchone()[2])
     outgoing = []
     try:

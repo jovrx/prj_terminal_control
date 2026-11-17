@@ -187,6 +187,7 @@ def test_wrong_owner_chat_expired_and_revoked_cards_do_not_act(cards_context):
     for changes in [{"user": "ou_other"}, {"chat": "oc_other"}]:
         result = click(cards, settings, listing, "选择此终端", **changes)
         assert result["toast"]["type"] == "error"
+    store.db.execute("UPDATE feishu_card_contexts SET expires=1")
     cards.clock = lambda: 10**12
     assert click(cards, settings, listing, "选择此终端")["toast"]["type"] == "error"
     cards.clock = __import__("time").time
@@ -195,6 +196,72 @@ def test_wrong_owner_chat_expired_and_revoked_cards_do_not_act(cards_context):
     store.bind_feishu(settings.app_id, "ou_owner", "oc_private")
     assert click(cards, settings, listing, "选择此终端")["toast"]["type"] == "error"
     assert not store.list_tasks()
+
+
+def test_old_workspace_still_refreshes_after_restart_and_rechecks_live_state(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    cards.clock = lambda: 100
+    listing = panel(cards, settings, outgoing)
+    workspace = click(cards, settings, listing, "选择此终端")["card"]["data"]
+    restarted = FeishuCards(cards.chat, cards.send, clock=lambda: 100 + 30 * 86400)
+    # Saving another card also runs expired-context cleanup.
+    panel(restarted, settings, outgoing)
+    store.observation(target, Observation(Agent.CODEX, ScreenState.BUSY, 0.99, "busy"))
+    result = click(restarted, settings, workspace, "查看状态")
+    assert result["toast"]["type"] == "success"
+    assert "暂不可发送" in json.dumps(result["card"]["data"], ensure_ascii=False)
+    rejected = click(restarted, settings, workspace, "发送任务", form="work")
+    assert rejected["toast"]["type"] == "error" and not store.list_tasks()
+    assert click(restarted, settings, listing, "选择此终端")["toast"]["type"] == "success"
+
+
+def test_old_result_card_refreshes_current_task_state(result_context):
+    store, settings, cards, task_id = result_context
+    cards.clock = lambda: 100
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    cards.clock = lambda: 100 + 30 * 86400
+    store.transition(task_id, Status.TIMEOUT, "task time limit reached; agent may still be running")
+    refreshed = click(cards, settings, content, "刷新状态")
+    assert refreshed["toast"]["type"] == "success"
+    assert "超时，结果待确认" in json.dumps(refreshed["card"]["data"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("invalid,expected", [
+    ("expired", "卡片已过期"),
+    ("revoked", "未获授权"),
+    ("wrong_user", "不属于当前用户或会话"),
+])
+def test_invalid_card_reports_distinct_reason(cards_context, invalid, expected):
+    store, _, settings, cards, outgoing = cards_context
+    listing = panel(cards, settings, outgoing)
+    if invalid == "expired":
+        store.db.execute("UPDATE feishu_card_contexts SET expires=1")
+    elif invalid == "revoked":
+        store.revoke_feishu_bindings(settings.app_id)
+    result = click(
+        cards, settings, listing, "选择此终端",
+        user="ou_other" if invalid == "wrong_user" else "ou_owner",
+    )
+    assert result["toast"]["type"] == "error"
+    assert expected in result["toast"]["content"]
+    assert "过期或此私聊" not in result["toast"]["content"]
+
+
+def test_force_release_confirmation_expires_even_though_workspace_remains_valid(cards_context):
+    from terminal_agent.models import TaskRequest
+
+    store, target, settings, cards, outgoing = cards_context
+    cards.clock = lambda: 100
+    task, _ = store.create_task(TaskRequest(agent="codex", terminal_id=target, instruction="work"))
+    workspace = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    confirmation = click(cards, settings, workspace, "强制释放占用")["card"]["data"]
+    cards.clock = lambda: 221
+    expired = click(cards, settings, confirmation, "确认强制释放")
+    assert expired["toast"]["type"] == "error" and "过期" in expired["toast"]["content"]
+    assert store.get_task(task["task_id"])["reserved"]
+    assert click(cards, settings, workspace, "查看状态")["toast"]["type"] == "success"
 
 
 def test_old_card_never_targets_replacement_window_and_busy_form_is_rejected(cards_context):
@@ -869,6 +936,79 @@ def test_result_card_does_not_invent_summary_or_offer_missing_saved_screenshot(r
     assert "internal completion evidence" not in visible and "RuntimeError" not in visible
     labels = [b["text"]["content"] for b in buttons(content)]
     assert "继续任务" in labels and "查看截图" not in labels
+
+
+@pytest.mark.parametrize("reason,explanation", [
+    ("service restarted; inspect terminal before releasing reservation", "服务重启"),
+    ("execution/completion cannot be reliably confirmed", "无法可靠确认"),
+    ("cannot read target terminal", "无法读取"),
+])
+def test_manual_check_card_explains_tracking_stop_instead_of_completion(
+    result_context, reason, explanation,
+):
+    store, settings, cards, task_id = result_context
+    store.mark_sent(task_id)
+    store.transition(task_id, Status.NEEDS_MANUAL_CHECK, reason)
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    visible = "\n".join(
+        e["text"]["content"] for e in content["body"]["elements"] if e["tag"] == "div"
+    )
+    assert "执行状态待确认" in visible
+    assert "已跟踪" in visible and "耗时" not in visible
+    assert "可能仍在执行" in visible and explanation in visible
+
+
+def test_uncertain_running_task_does_not_send_premature_result_card(cards_context):
+    from types import SimpleNamespace
+
+    from terminal_agent.config import Settings
+    from terminal_agent.models import Screen, TaskRequest
+    from terminal_agent.service import Manager
+
+    from .helpers import Clock, FakeWindows
+
+    store, target, settings, cards, _ = cards_context
+    backend, clock = FakeWindows(), Clock()
+    backend.window = RawWindow(10, 20, "WindowsTerminal.exe", 1, "Backend")
+    backend.windows = [backend.window]
+    manager = Manager(
+        Settings(unknown_seconds=10, completion_stable_samples=2, completion_quiet_seconds=0),
+        store, backend, clock=clock,
+    )
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="修复状态跟踪"),
+        feishu_origin={"app_id": settings.app_id, "user_id": "ou_owner", "chat_id": "oc_private"},
+    )
+    manager.tick()
+    manager.tick()
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    backend.screen = Screen(text="temporary unrecognized output")
+    manager.tick()
+    clock.advance(11)
+    manager.tick()
+    sent = []
+    notifier = SimpleNamespace(
+        send_card=lambda *a, **kw: sent.append(a), upload_image=lambda _: "img_result",
+    )
+    cards.flush_results(settings, notifier)
+    cards.flush_results(settings, notifier)
+    assert not sent
+    content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"])
+    visible = "\n".join(
+        e["text"]["content"] for e in content["body"]["elements"] if e["tag"] == "div"
+    )
+    assert "继续跟踪" in visible and "跟踪已停止" not in visible
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
+    assert store.get_task(task["task_id"])["summary"] == "agent execution observed"
+    backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\nDone\n›")
+    manager.tick()
+    manager.tick()
+    cards.flush_results(settings, notifier)
+    cards.flush_results(settings, notifier)
+    assert len(sent) == 1
+    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
 
 
 @pytest.mark.parametrize("instruction", ["优化飞书卡片", "/status"])
