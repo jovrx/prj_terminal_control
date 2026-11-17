@@ -58,9 +58,12 @@ def context(client, tmp_path, monkeypatch):
     )
 
 
-def open_and_detect(context):
+def open_and_detect(context, *, manual=False):
     c = context
     c.cards.open(c.settings, "ou_owner", "oc_private", "om_open")
+    if manual:
+        initial = next(p["card"] for _, _, p in reversed(c.outgoing) if "card" in p)
+        click(c.cards, c.settings, initial, "检测项目归属")
     payload = c.outgoing[-1][2]
     assert "project_suggestions" in payload
     c.cards.project_suggestions.deliver(c.settings, payload, c.notifier, c.manager)
@@ -95,6 +98,93 @@ def test_open_and_select_callbacks_never_read_terminal_directories(context):
     selected = click(c.cards, c.settings, initial, "选择此终端")["card"]["data"]
     assert "检测项目归属" in [b["text"]["content"] for b in buttons(selected)]
     assert c.reads == []
+
+
+def test_returning_to_console_does_not_repeat_automatic_detection(context):
+    c = context
+    content = open_and_detect(c)
+    before = len(c.outgoing)
+    click(c.cards, c.settings, content, "返回终端")
+    assert len(c.outgoing) == before
+    c.cards.open(c.settings, "ou_owner", "oc_private", "om_another")
+    assert len([p for _, _, p in c.outgoing if "project_suggestions" in p]) == 1
+
+
+@pytest.mark.parametrize("change", ["cooldown", "project", "terminal", "bot"])
+def test_automatic_detection_runs_again_after_cooldown_or_scope_change(context, change):
+    from dataclasses import replace
+
+    c = context
+    c.cards.clock = lambda: 1000
+    open_and_detect(c)
+    # A new controller must retain the same cooldown through the shared store.
+    c.cards = FeishuCards(c.cards.chat, c.cards.send, clock=lambda: 1001)
+    c.cards.open(c.settings, "ou_owner", "oc_private", "om_suppressed")
+    assert len([p for _, _, p in c.outgoing if "project_suggestions" in p]) == 1
+    if change == "cooldown":
+        c.cards.clock = lambda: 1600
+    elif change == "project":
+        create(c.session, c.directory, "Nested").raise_for_status()
+    elif change == "terminal":
+        window = c.manager.backend.windows[0]
+        c.manager.backend.windows.append(replace(window, hwnd=window.hwnd + 1))
+        c.manager.refresh()
+    else:
+        c.settings = c.settings.model_copy(update={"app_id": "cli_another"})
+        c.store.bind_feishu(c.settings.app_id, "ou_owner", "oc_private")
+    c.cards.open(c.settings, "ou_owner", "oc_private", "om_changed")
+    assert len([p for _, _, p in c.outgoing if "project_suggestions" in p]) == 2
+
+
+def test_auto_cooldown_does_not_expire_other_operation_deduplication(context):
+    store = context.store
+    assert store.claim_capture_request("screenshot-once", 1000)
+    assert store.claim_capture_request("auto-scope", 1000, ttl_seconds=600)
+    assert store.claim_capture_request("auto-scope", 1600, ttl_seconds=600)
+    assert not store.claim_capture_request("screenshot-once", 1600)
+
+
+@pytest.mark.parametrize("entry", ["message", "menu"])
+def test_replayed_console_entry_does_not_send_more_cards_or_scans(context, entry):
+    c = context
+
+    def receive():
+        if entry == "message":
+            c.cards.chat.handle(
+                c.settings, "ou_owner", "oc_private", "p2p", "event-replayed", "om_replayed", "终端"
+            )
+        else:
+            c.cards.handle_menu(
+                c.settings,
+                {"event_id": "menu-replayed"},
+                {
+                    "event_key": "terminal_console",
+                    "operator": {"operator_id": {"open_id": "ou_owner"}},
+                },
+            )
+
+    receive()
+    assert len(c.outgoing) == 2
+    c.cards = FeishuCards(c.cards.chat, c.cards.send)
+    c.cards.chat.cards = c.cards
+    receive()
+    assert len(c.outgoing) == 2
+
+
+def test_empty_bound_auto_detection_is_silent_but_manual_detection_returns_result(context):
+    c = context
+    other = c.directory.parent.parent / "other"
+    other.mkdir()
+    project = create(c.session, other, "Other").json()
+    c.store.set_feishu_project(c.settings.app_id, project["project_id"], expected=None)
+    c.cards.open(c.settings, "ou_owner", "oc_private", "om_open")
+    initial = c.outgoing[0][2]["card"]
+    c.cards.project_suggestions.deliver(c.settings, c.outgoing[-1][2], c.notifier, c.manager)
+    assert c.delivered == []
+    click(c.cards, c.settings, initial, "检测项目归属")
+    c.cards.project_suggestions.deliver(c.settings, c.outgoing[-1][2], c.notifier, c.manager)
+    assert len(c.delivered) == 1
+    assert "未发现可归入绑定项目的终端" in json.dumps(c.delivered[0], ensure_ascii=False)
 
 
 @pytest.mark.parametrize(
@@ -150,7 +240,7 @@ def test_bound_project_never_offers_terminal_from_another_project(context):
     other.mkdir()
     p = create(c.session, other, "Other project").json()
     c.store.set_feishu_project(c.settings.app_id, p["project_id"], expected=None)
-    content = open_and_detect(c)
+    content = open_and_detect(c, manual=True)
     assert "Target project" not in json.dumps(content)
     assert "归入此项目" not in [b["text"]["content"] for b in buttons(content)]
 
@@ -180,7 +270,7 @@ def test_unreadable_directory_explains_failure_and_allows_manual_assignment(cont
         raise OSError("unreadable")
 
     monkeypatch.setattr(c.manager.backend, "working_directory", unavailable)
-    content = open_and_detect(c)
+    content = open_and_detect(c, manual=True)
     assert "归入此项目" not in [b["text"]["content"] for b in buttons(content)]
     response = click(c.cards, c.settings, content, "手动选择")
     assert "保存项目归属" in [b["text"]["content"] for b in buttons(response["card"]["data"])]

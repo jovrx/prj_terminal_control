@@ -349,10 +349,14 @@ class Store:
     def list_projects(self):
         return self._rows("SELECT * FROM projects ORDER BY sort_order, created_at, project_id")
 
-    def claim_capture_request(self, request_id, timestamp):
+    def claim_capture_request(self, request_id, timestamp, *, ttl_seconds=86400):
         with self.transaction():
             self.db.execute(
                 "DELETE FROM feishu_capture_requests WHERE created_at<?", (timestamp - 86400,)
+            )
+            self.db.execute(
+                "DELETE FROM feishu_capture_requests WHERE request_id=? AND created_at<=?",
+                (request_id, timestamp - ttl_seconds),
             )
             return (
                 self.db.execute(

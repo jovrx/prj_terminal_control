@@ -1,5 +1,7 @@
 """Directory suggestions are read and confirmed by the Feishu outbox worker."""
 
+import hashlib
+import json
 from dataclasses import asdict
 
 from .project_suggestions import confirm, detect
@@ -40,7 +42,7 @@ class FeishuProjectSuggestions:
         elements = []
         if context["scan_terminal_ids"]:
             elements.append(
-                text_block("支持按终端当前目录检测项目归属，检测结果将单独发送。", muted=True)
+                text_block("自动检测发现匹配项目时会发送建议，也可手动检测项目归属。", muted=True)
             )
         elements.append(
             row(
@@ -66,15 +68,29 @@ class FeishuProjectSuggestions:
                 value = behavior.get("value", {})
                 if value.get("action") == "detect_project_assignment" and value.get("auto_detect"):
                     token = value["token"]
+                    context = self.store.feishu_card(token, self.cards.clock())
+                    if not self._authorized(settings, token, context):
+                        continue
+                    scope = [
+                        settings.app_id,
+                        context["user_id"],
+                        context["chat_id"],
+                        context.get("bound_project"),
+                        sorted(context["scan_terminal_ids"]),
+                        [(p["project_id"], p["directory"]) for p in self.store.list_projects()],
+                    ]
+                    digest = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
                     if self.store.claim_capture_request(
-                        "project-suggestion-auto:" + token, self.cards.clock()
+                        "project-suggestion-auto-scope:" + digest,
+                        self.cards.clock(),
+                        ttl_seconds=600,
                     ):
-                        self._queue(settings, token, token)
+                        self._queue(settings, token, token, automatic=True)
             return
         for item in content.values():
             self.auto(settings, item)
 
-    def _queue(self, settings, token, request_id):
+    def _queue(self, settings, token, request_id, *, automatic=False):
         self.cards.send(
             settings,
             "",
@@ -82,6 +98,7 @@ class FeishuProjectSuggestions:
                 "project_suggestions": token,
                 "request_id": request_id,
                 "queued_at": self.cards.clock(),
+                "automatic": automatic,
             },
         )
 
@@ -235,6 +252,12 @@ class FeishuProjectSuggestions:
                 )
                 if not authorized():
                     return
+                bound = context.get("bound_project")
+                if payload.get("automatic") and not any(
+                    not bound or item["project_id"] == bound["project_id"]
+                    for item in result["suggestions"]
+                ):
+                    return
                 content = self._render(settings, context, result)
             elif context["kind"] == "project_assignment_suggestion":
                 bound = context.get("bound_project")
@@ -274,10 +297,9 @@ class FeishuProjectSuggestions:
             else:
                 return
             # The consumed confirmation remains valid for this one delivery only.
-            if (
-                not self.cards._bound(settings, context["user_id"], context["chat_id"])
-                or self.store.feishu_project(settings.app_id) != context.get("bound_project")
-            ):
+            if not self.cards._bound(
+                settings, context["user_id"], context["chat_id"]
+            ) or self.store.feishu_project(settings.app_id) != context.get("bound_project"):
                 return
             notifier.send_card(context["chat_id"], content, uuid="project-suggestion:" + token)
             self.auto(settings, content)

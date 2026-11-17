@@ -1396,6 +1396,11 @@ class FeishuCards:
             chat_id = self.store.feishu_private_chat(settings.app_id, user_id)
             if not chat_id:
                 return {"ignored": True}
+            if not self.store.claim_capture_request(
+                f"feishu-menu:{settings.app_id}:{user_id}:{event_key}:{header['event_id']}",
+                self.clock(),
+            ):
+                return {"handled": True, "duplicate": True}
             if event_key in {"terminal_bind", "project_bind"}:
                 content = self._project_listing(settings, user_id, chat_id)
             elif event_key in {"terminal_unbind", "project_unbind"}:

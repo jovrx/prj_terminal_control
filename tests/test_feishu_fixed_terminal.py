@@ -45,7 +45,7 @@ def menu(context, key, *, user="ou_owner"):
     before = len(outgoing)
     result = cards.handle_menu(
         settings,
-        {"event_id": "terminal-menu"},
+        {"event_id": f"terminal-menu-{before}"},
         {
             "operator": {"operator_id": {"open_id": user}},
             "event_key": key,

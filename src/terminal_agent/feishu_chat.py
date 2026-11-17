@@ -154,6 +154,10 @@ class FeishuChat:
             and text in {"控制台", "终端", "终端列表", "terminal", "terminals", "帮助", "help"}
             and self.store.feishu_bound(*key)
         ):
+            if not self.store.claim_capture_request(
+                f"feishu-console-message:{settings.app_id}:{message_id}", self.cards.clock()
+            ):
+                return {"handled": True, "duplicate": True}
             return self.cards.open(settings, user_id, chat_id, message_id)
         # Keep the original structured task format available after authorization.
         if text.startswith("{") or (
