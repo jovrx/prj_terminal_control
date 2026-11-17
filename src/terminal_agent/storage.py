@@ -1001,6 +1001,8 @@ class Store:
             "AND (EXISTS(SELECT 1 FROM feishu_bindings b WHERE b.app_id=r.app_id "
             "AND b.user_id=r.user_id AND b.chat_id=r.chat_id) "
             f"OR (r.user_id IN ({users}) AND (?=0 OR r.chat_id IN ({chats})))) "
+            "AND NOT EXISTS (SELECT 1 FROM recovery_notifications n WHERE n.app_id=r.app_id "
+            "AND n.user_id=r.user_id AND n.chat_id=r.chat_id AND n.delivered_at IS NULL) "
             "AND r.last_status!=t.status AND t.status IN "
             "('COMPLETED','COMMAND_SENT','FAILED','TIMEOUT','NEEDS_MANUAL_CHECK',"
             "'CANCELLED','WAITING_APPROVAL') "

@@ -8,6 +8,7 @@ from terminal_agent.feishu import Notifier
 from terminal_agent.feishu_cards import FeishuCards
 from terminal_agent.feishu_chat import FeishuChat
 from terminal_agent.models import RawWindow, Screen, TaskRequest
+from terminal_agent.recovery import record_notice
 from terminal_agent.service import Manager
 from terminal_agent.storage import Store
 
@@ -239,6 +240,78 @@ def test_private_notifications_retry_snapshots_and_respect_revoked_routes(fleet)
         store._revoke_feishu_bindings("app_one")
         cards.flush_results(settings, notifier)
         assert len(sent) == 2
+
+
+@pytest.mark.parametrize("blocked", ["failure", "backoff"])
+@pytest.mark.parametrize("other_notification", ["recovery", "result"])
+def test_failed_conversation_does_not_block_other_notifications(fleet, blocked, other_notification):
+    store, _, clock, manager, tasks = fleet
+    settings = FeishuSettings(app_id="app_one", app_secret="secret")
+    for task_id, user, chat_id in (
+        (tasks[0], "owner", "broken"),
+        (tasks[1], "other", "healthy"),
+        (tasks[2], "owner", "broken"),
+    ):
+        store.bind_feishu(settings.app_id, user, chat_id)
+        store.db.execute(
+            "INSERT INTO feishu_task_routes(task_id,app_id,user_id,chat_id) VALUES(?,?,?,?)",
+            (task_id, settings.app_id, user, chat_id),
+        )
+    record_notice(store, tasks[0], "interrupted", "first interruption", clock())
+    record_notice(store, tasks[0], "recovered", "execution resumed", clock())
+    manager.cancel(tasks[0])
+    manager.cancel(tasks[2])
+    if other_notification == "recovery":
+        record_notice(store, tasks[1], "interrupted", "other interruption", clock())
+    else:
+        manager.cancel(tasks[1])
+    if blocked == "backoff":
+        store.db.execute(
+            "UPDATE recovery_notifications SET next_attempt=100 WHERE id="
+            "(SELECT MIN(id) FROM recovery_notifications)"
+        )
+
+    unavailable = True
+    attempted, delivered = [], []
+
+    def transport(request):
+        if request.url.path.endswith("tenant_access_token/internal"):
+            return httpx.Response(
+                200, json={"code": 0, "tenant_access_token": "token", "expire": 7200}
+            )
+        body = json.loads(request.content)
+        attempted.append(body)
+        if unavailable and body["receive_id"] == "broken":
+            return httpx.Response(400, json={"code": 230001, "msg": "chat unavailable"})
+        delivered.append(body)
+        return httpx.Response(200, json={"code": 0})
+
+    chat = FeishuChat(store, lambda *_: None, lambda: 0.9)
+    cards = FeishuCards(chat, lambda *_: None, clock=clock)
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        notifier = Notifier(settings, store, client=client, clock=clock)
+        cards.flush_results(settings, notifier)
+        assert [body["receive_id"] for body in delivered] == ["healthy"]
+        cards.flush_results(settings, notifier)
+        assert [body["receive_id"] for body in delivered] == ["healthy"]
+        assert sum(body["receive_id"] == "broken" for body in attempted) == (
+            1 if blocked == "failure" else 0
+        )
+        assert store.feishu_task_route(tasks[0])["last_status"] == ""
+        assert store.feishu_task_route(tasks[2])["last_status"] == ""
+
+        unavailable = False
+        clock.advance(100)
+        for _ in range(5):
+            cards.flush_results(settings, notifier)
+        recovered = [body for body in delivered if body["receive_id"] == "broken"]
+        assert [body["msg_type"] for body in recovered] == [
+            "text", "text", "interactive", "interactive",
+        ]
+        assert "first interruption" in json.loads(recovered[0]["content"])["text"]
+        assert "execution resumed" in json.loads(recovered[1]["content"])["text"]
+        assert store.feishu_task_route(tasks[0])["last_status"] == "CANCELLED"
+        assert store.feishu_task_route(tasks[2])["last_status"] == "CANCELLED"
 
 
 def test_uncertain_input_stops_without_replaying(fleet):
