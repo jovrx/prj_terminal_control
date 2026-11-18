@@ -9,6 +9,7 @@ import time
 from pydantic import ValidationError
 
 from .command_catalog import CATEGORIES, input_kind, resets_context, shortcut_catalog
+from .feishu import FeishuBusy
 from .feishu_chat import AGENTS, Conversation
 from .feishu_project_suggestions import FeishuProjectSuggestions
 from .feishu_projects import FeishuProjectControls
@@ -1410,10 +1411,8 @@ class FeishuCards:
             chat_id = self.store.feishu_private_chat(settings.app_id, user_id)
             if not chat_id:
                 return {"ignored": True}
-            if not self.store.claim_capture_request(
-                f"feishu-menu:{settings.app_id}:{user_id}:{event_key}:{header['event_id']}",
-                self.clock(),
-            ):
+            claim = f"feishu-menu:{settings.app_id}:{user_id}:{event_key}:{header['event_id']}"
+            if not self.store.claim_capture_request(claim, self.clock()):
                 return {"handled": True, "duplicate": True}
             if event_key in {"terminal_bind", "project_bind"}:
                 content = self._project_listing(settings, user_id, chat_id)
@@ -1427,15 +1426,19 @@ class FeishuCards:
                 )
             else:
                 content = self._console(settings, user_id, chat_id)
-            self.send(
-                settings,
-                "",
-                {
-                    "chat_id": chat_id,
-                    "card": content,
-                    "uuid": header["event_id"],
-                },
-            )
+            try:
+                self.send(
+                    settings,
+                    "",
+                    {
+                        "chat_id": chat_id,
+                        "card": content,
+                        "uuid": header["event_id"],
+                    },
+                )
+            except FeishuBusy:
+                self.store.release_capture_request(claim)
+                raise
             self.project_suggestions.auto(settings, content)
             return {"handled": True}
         except (KeyError, TypeError):

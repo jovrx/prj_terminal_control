@@ -2,17 +2,20 @@
 
 import logging
 import threading
+import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from queue import Empty, Full, Queue
 
 from fastapi import HTTPException
 from pydantic import ValidationError
 
 from .config import Settings
-from .feishu import FeishuIngress, Notifier
+from .feishu import FeishuBusy, FeishuIngress, Notifier
 from .feishu_cards import FeishuCards
 from .feishu_chat import FeishuChat
 from .feishu_settings import persist_fleet
+from .scheduler import run_worker
 from .storage import Conflict, NotFound
 
 log = logging.getLogger(__name__)
@@ -26,6 +29,11 @@ class FeishuRuntime:
         self.store, self.manager = store, manager
         self.notifier = Notifier(settings, store)
         self.replies = Queue(maxsize=100)
+        self.queue_lock = threading.RLock()
+        self.delivery_lock = threading.RLock()
+        self.pending_reads = set()
+        self.stop = threading.Event()
+        self.worker = None
         self.reply_failed = False
         self.chat = FeishuChat(
             store, self.enqueue_reply, lambda: manager.settings.minimum_confidence
@@ -42,14 +50,44 @@ class FeishuRuntime:
     def enqueue_reply(self, settings, message_id, content):
         if settings is not self.settings or not settings.enabled:
             return
-        try:
-            self.replies.put_nowait((settings, message_id, content))
-        except Full:
-            self.reply_failed = True
+        key = self._read_key(content)
+        with self.queue_lock:
+            if key and key in self.pending_reads:
+                return
+            try:
+                if (
+                    self.replies.qsize() + len(self.notifier.pending_messages)
+                    >= self.replies.maxsize
+                ):
+                    raise Full
+                self.replies.put_nowait((settings, message_id, content))
+            except Full:
+                self.reply_failed = True
+                log.warning("Feishu queue full pending=%s", self.replies.qsize())
+                raise FeishuBusy("请求较多，队列已满，本次操作未受理，请稍后重试。") from None
+            if key:
+                self.pending_reads.add(key)
+
+    @staticmethod
+    def _read_key(content):
+        if isinstance(content, dict):
+            for operation in ("rescan", "screenshot", "history_screenshot"):
+                if operation in content:
+                    return operation, content[operation], content.get("page", 0)
+        return None
+
+    def clear_replies(self):
+        with self.queue_lock:
+            while True:
+                try:
+                    self.replies.get_nowait()
+                except Empty:
+                    break
+            self.pending_reads.clear()
+            self.notifier.pending_messages.clear()
 
     def replace(self, settings):
-        while not self.replies.empty():
-            self.replies.get_nowait()
+        self.clear_replies()
         self.ingress.settings = self.notifier.settings = settings
         self.notifier.token, self.notifier.token_expiry = "", 0
         self.chat.pairing = None
@@ -58,62 +96,101 @@ class FeishuRuntime:
         self.reply_failed = False
 
     def flush(self, *, global_notifications=False):
+        with self.delivery_lock:
+            self._flush(global_notifications=global_notifications)
+
+    def _flush(self, *, global_notifications=False):
         if not self.settings.enabled:
             return
-        try:
-            config, message_id, content = self.replies.get_nowait()
-        except Empty:
-            pass
-        else:
-            if config is self.settings:
-                try:
-                    if isinstance(content, dict) and "project_suggestions" in content:
-                        self.cards.project_suggestions.deliver(
-                            config, content, self.notifier, self.manager
-                        )
-                    elif isinstance(content, dict) and "project_control" in content:
-                        self.cards.projects.deliver(config, content, self.notifier)
-                    elif isinstance(content, dict) and "force_release" in content:
-                        self.cards.deliver_force_release(
-                            config, content, self.notifier, self.manager
-                        )
-                    elif isinstance(content, dict) and "terminal_control" in content:
-                        self.cards.terminal_controls.deliver(
-                            config, content, self.notifier, self.manager
-                        )
-                    elif isinstance(content, dict) and "history_screenshot" in content:
-                        self.cards.deliver_history_screenshot(
-                            config, content, self.notifier, self.manager
-                        )
-                    elif isinstance(content, dict) and "terminal_key" in content:
-                        self.cards.deliver_terminal_key(
-                            config, content, self.notifier, self.manager
-                        )
-                    elif isinstance(content, dict) and "topmost" in content:
-                        self.cards.deliver_topmost(config, content, self.notifier, self.manager)
-                    elif isinstance(content, dict) and "rescan" in content:
-                        self.cards.deliver_rescan(config, content, self.notifier, self.manager)
-                    elif isinstance(content, dict) and "screenshot" in content:
-                        self.cards.deliver_screenshot(
-                            config, content, self.notifier, self.manager.backend
-                        )
-                    elif isinstance(content, dict) and "chat_id" in content:
-                        self.notifier.send_card(
-                            content["chat_id"], content["card"], uuid=content["uuid"]
-                        )
-                    else:
-                        self.notifier.reply(message_id, content)
-                    self.reply_failed = False
-                except Exception:
-                    self.reply_failed = True
-                    log.warning("Feishu conversation reply failed")
+        retried = self.notifier.retry_messages()
+        if retried is not None:
+            self.reply_failed = not retried
+        if self.notifier.pending_messages:
+            return
+        reply_error = False
+        item = None
+        with self.queue_lock:
+            try:
+                item = self.replies.get_nowait()
+            except Empty:
+                pass
+        if item is not None:
+            config, message_id, content = item
+            started = time.monotonic()
+            try:
+                if config is self.settings:
+                    with self.notifier.defer_messages():
+                        self._deliver_reply(config, message_id, content)
+                    self.reply_failed = bool(self.notifier.pending_messages)
+            except Exception as exc:
+                reply_error = True
+                self.reply_failed = True
+                log.warning(
+                    "Feishu conversation reply failed error=%s pending=%s elapsed_ms=%s",
+                    type(exc).__name__,
+                    self.replies.qsize(),
+                    int((time.monotonic() - started) * 1000),
+                )
+            finally:
+                with self.queue_lock:
+                    self.pending_reads.discard(self._read_key(content))
+        # Preserve send order while a response message waits for network recovery.
+        if self.notifier.pending_messages:
+            delivered = self.notifier.retry_messages()
+            self.reply_failed = reply_error or not delivered
+            reply_error = reply_error or delivered is False
+            if self.notifier.pending_messages:
+                return
         if global_notifications:
             self.notifier.flush(limit=1)
         delivered = self.cards.flush_results(self.settings, self.notifier)
         if delivered is not None:
-            self.reply_failed = not delivered
+            self.reply_failed = reply_error or not delivered
+
+    def _deliver_reply(self, config, message_id, content):
+        if isinstance(content, dict) and "project_suggestions" in content:
+            self.cards.project_suggestions.deliver(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "project_control" in content:
+            self.cards.projects.deliver(config, content, self.notifier)
+        elif isinstance(content, dict) and "force_release" in content:
+            self.cards.deliver_force_release(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "terminal_control" in content:
+            self.cards.terminal_controls.deliver(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "history_screenshot" in content:
+            self.cards.deliver_history_screenshot(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "terminal_key" in content:
+            self.cards.deliver_terminal_key(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "topmost" in content:
+            self.cards.deliver_topmost(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "rescan" in content:
+            self.cards.deliver_rescan(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "screenshot" in content:
+            self.cards.deliver_screenshot(config, content, self.notifier, self.manager.backend)
+        elif isinstance(content, dict) and "chat_id" in content:
+            self.notifier.send_card(content["chat_id"], content["card"], uuid=content["uuid"])
+        else:
+            self.notifier.reply(message_id, content)
+
+    def start_delivery(self, *, global_notifications=False):
+        if self.worker is not None or self.stop.is_set():
+            return
+        self.worker = threading.Thread(
+            target=run_worker,
+            args=(
+                lambda: self.flush(global_notifications=global_notifications),
+                lambda: 0.2,
+                self.stop,
+            ),
+            name="feishu-delivery",
+            daemon=True,
+        )
+        self.worker.start()
 
     def close(self):
+        self.stop.set()
+        self.notifier.stop.set()
+        if self.worker is not None:
+            self.worker.join()
         self.websocket.close()
         self.notifier.close()
 
@@ -145,9 +222,20 @@ class FeishuFleet:
         if self.store.active_tasks():
             raise Conflict("活动任务尚未结束，请等待完成或取消跟踪后再修改飞书配置")
 
+    @contextmanager
+    def delivery_guard(self):
+        # Never wait for a slow delivery while holding the callback or SQLite lock.
+        with self.notification_lock, ExitStack() as stack:
+            with self.lock:
+                runtimes = list(self.runtimes.values())
+            for runtime in runtimes:
+                stack.enter_context(runtime.delivery_lock)
+            with self.lock, self.store.lock:
+                yield
+
     def change(self, *, bot_id=None, patch=None, create=False, delete=False, shared=False):
         # Match delivery's lock order; persist before touching working connections.
-        with self.notification_lock, self.lock, self.store.lock:
+        with self.delivery_guard():
             self.guard()
             values = self.settings.model_dump()
             if create:
@@ -228,13 +316,12 @@ class FeishuFleet:
                     self.runtimes[current_id] = allocated[current_id]
 
     def pairing(self, bot_id, *, revoke=False):
-        with self.notification_lock, self.lock, self.store.lock:
+        with self.delivery_guard():
             self.guard()
             runtime = self.get(bot_id)
             if revoke:
                 runtime.chat.revoke(runtime.settings)
-                while not runtime.replies.empty():
-                    runtime.replies.get_nowait()
+                runtime.clear_replies()
                 runtime.chat.seen.clear()
             else:
                 if not runtime.settings.enabled:
@@ -242,11 +329,16 @@ class FeishuFleet:
                 return runtime.chat.issue_code(runtime.settings)
 
     def flush_notifications(self):
-        with self.notification_lock:
-            with self.lock:
-                runtimes = list(self.runtimes.items())
-            for bot_id, runtime in runtimes:
-                runtime.flush(global_notifications=bot_id == "default")
+        with self.lock:
+            runtimes = list(self.runtimes.items())
+        for bot_id, runtime in runtimes:
+            runtime.flush(global_notifications=bot_id == "default")
+
+    def dispatch_notifications(self):
+        with self.lock:
+            for bot_id, runtime in self.runtimes.items():
+                if runtime.settings.enabled:
+                    runtime.start_delivery(global_notifications=bot_id == "default")
 
     def tick(self):
         with self.lock:
@@ -268,10 +360,16 @@ class FeishuFleet:
                     **runtime.websocket.status(),
                     "paired_count": self.store.feishu_binding_count(runtime.settings.app_id),
                     "reply_failed": runtime.reply_failed,
+                    "pending_replies": runtime.replies.qsize()
+                    + len(runtime.notifier.pending_messages),
                 }
                 for bot_id, runtime in self.runtimes.items()
             ]
 
     def close(self):
-        for runtime in [*self.runtimes.values(), *self.retired]:
+        runtimes = [*self.runtimes.values(), *self.retired]
+        for runtime in runtimes:
+            runtime.stop.set()
+            runtime.notifier.stop.set()
+        for runtime in runtimes:
             runtime.close()

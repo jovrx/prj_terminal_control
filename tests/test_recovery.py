@@ -202,6 +202,7 @@ def test_private_notifications_retry_snapshots_and_respect_revoked_routes(fleet)
     backend.screens[10] = Screen(text="OpenAI Codex v1\n• Ran pytest\nWorked for 2s\n›")
     manager.tick()
     sent, attempted = [], []
+    available = False
 
     def transport(request):
         if request.url.path.endswith("tenant_access_token/internal"):
@@ -210,7 +211,7 @@ def test_private_notifications_retry_snapshots_and_respect_revoked_routes(fleet)
             )
         body = json.loads(request.content)
         attempted.append(body)
-        if len(attempted) == 1:
+        if not available:
             return httpx.Response(503)
         sent.append(body)
         return httpx.Response(200, json={"code": 0})
@@ -219,9 +220,13 @@ def test_private_notifications_retry_snapshots_and_respect_revoked_routes(fleet)
     cards = FeishuCards(chat, lambda *_: None, clock=clock)
     with httpx.Client(transport=httpx.MockTransport(transport)) as client:
         notifier = Notifier(settings, store, client=client, clock=clock)
+        notifier.wait = lambda seconds: False
         cards.flush_results(settings, notifier)
+        failed_attempts = len(attempted)
+        assert failed_attempts > 0 and not sent
         cards.flush_results(settings, notifier)
-        assert len(attempted) == 1
+        assert len(attempted) == failed_attempts
+        available = True
         clock.advance(3)
         cards.flush_results(settings, notifier)
         cards.flush_results(settings, notifier)
@@ -419,22 +424,27 @@ def test_global_notifications_keep_interruption_ahead_of_recovery_after_delivery
     )
     settings = FeishuSettings(webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test")
     attempts = []
+    available = False
 
     def transport(request):
         text = json.loads(request.content)["content"]["text"]
         attempts.append(text)
-        return httpx.Response(503) if len(attempts) == 1 else httpx.Response(200, json={"code": 0})
+        return httpx.Response(200, json={"code": 0}) if available else httpx.Response(503)
 
     with httpx.Client(transport=httpx.MockTransport(transport)) as client:
         notifier = Notifier(settings, store, client=client, clock=clock)
+        notifier.wait = lambda seconds: False
         notifier.flush()
+        failed_attempts = len(attempts)
+        assert failed_attempts > 0
         notifier.flush()
-        assert len(attempts) == 1
+        assert len(attempts) == failed_attempts
+        available = True
         clock.advance(3)
         notifier.flush()
-        assert len(attempts) == 3
-        assert "等待自动恢复" in attempts[1]
-        assert "已恢复执行" in attempts[2]
+        assert len(attempts) == failed_attempts + 2
+        assert "等待自动恢复" in attempts[failed_attempts]
+        assert "已恢复执行" in attempts[failed_attempts + 1]
 
 
 def test_claude_plain_reply_confirms_recovery_without_tool_calls(tmp_path):

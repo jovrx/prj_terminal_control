@@ -391,6 +391,7 @@ def test_api_reply_worker_routes_directory_browsing_and_project_creation(
 ):
     import threading
     import uuid
+    from queue import Queue
 
     from fastapi.testclient import TestClient
 
@@ -421,20 +422,32 @@ def test_api_reply_worker_routes_directory_browsing_and_project_creation(
     monkeypatch.setattr(instance, "MUTEX_NAME", "Local\\ProjectWorkerTest." + uuid.uuid4().hex)
     app = api.create_app(settings, store=store, manager=Manager(settings, store, FakeWindows()))
     replies, sent = [], []
+    delivered = Queue()
+
+    def reply(message, content):
+        replies.append(content)
+        delivered.put("reply")
+
+    def send_card(chat, content, **kwargs):
+        sent.append(content)
+        delivered.put("card")
+
     monkeypatch.setattr(
-        app.state.notifier, "reply", lambda message, content: replies.append(content)
+        app.state.notifier, "reply", reply
     )
     monkeypatch.setattr(
-        app.state.notifier, "send_card", lambda chat, content, **kw: sent.append(content)
+        app.state.notifier, "send_card", send_card
     )
     with TestClient(app):
         assert ready.wait(3)
         cards = ingress[0].chat.cards
         cards.open(settings.feishu, "ou_owner", "oc_private", "om_open")
         operations["flush_notifications"]()
+        assert delivered.get(timeout=3) == "reply"
         listing = replies[-1]["card"]
         assert click(cards, settings.feishu, listing, "新建项目")["toast"]["type"] == "success"
         operations["flush_notifications"]()
+        assert delivered.get(timeout=3) == "card"
         assert field(sent[-1], "directory")["default_value"] == str(tmp_path)
         click(
             cards,
@@ -444,6 +457,7 @@ def test_api_reply_worker_routes_directory_browsing_and_project_creation(
             fields={"project_name": "后台接线", "directory": str(tmp_path)},
         )
         operations["flush_notifications"]()
+        assert delivered.get(timeout=3) == "card"
         assert sent[-1]["header"]["title"]["content"] == "项目已创建"
         assert store.list_projects()[0]["name"] == "后台接线"
 

@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import asdict
 
+from .feishu import FeishuBusy
 from .project_suggestions import confirm, detect
 from .service import raw_window
 from .storage import Conflict, NotFound
@@ -80,12 +81,17 @@ class FeishuProjectSuggestions:
                         [(p["project_id"], p["directory"]) for p in self.store.list_projects()],
                     ]
                     digest = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+                    claim = "project-suggestion-auto-scope:" + digest
                     if self.store.claim_capture_request(
-                        "project-suggestion-auto-scope:" + digest,
+                        claim,
                         self.cards.clock(),
                         ttl_seconds=600,
                     ):
-                        self._queue(settings, token, token, automatic=True)
+                        try:
+                            self._queue(settings, token, token, automatic=True)
+                        except FeishuBusy:
+                            # This optional scan must not reject an accepted user action.
+                            self.store.release_capture_request(claim)
             return
         for item in content.values():
             self.auto(settings, item)

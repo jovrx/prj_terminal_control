@@ -371,6 +371,10 @@ class Store:
                 == 1
             )
 
+    def release_capture_request(self, request_id):
+        with self.transaction():
+            self.db.execute("DELETE FROM feishu_capture_requests WHERE request_id=?", (request_id,))
+
     def get_project(self, project_id):
         rows = self._rows("SELECT * FROM projects WHERE project_id=?", (project_id,))
         if not rows:

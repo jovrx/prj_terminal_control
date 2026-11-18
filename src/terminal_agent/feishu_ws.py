@@ -1,6 +1,7 @@
 """Supervise the Feishu SDK child and dispatch only events from the current session."""
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -9,8 +10,10 @@ import time
 
 import psutil
 
-from .feishu import EventError
+from .feishu import EventError, FeishuBusy
 from .storage import Conflict, NotFound
+
+log = logging.getLogger(__name__)
 
 
 class FeishuWebsocket:
@@ -39,6 +42,7 @@ class FeishuWebsocket:
             return {"state": state, "last_event": self.last_event if active else ""}
 
     def _dispatch(self, process, settings, item):
+        started = time.monotonic()
         with self.lock:
             if (
                 self.process is not process
@@ -77,11 +81,15 @@ class FeishuWebsocket:
                     self.last_event = "duplicate" if accepted["duplicate"] else "accepted"
             except EventError as exc:
                 self.last_event = "unauthorized" if exc.status_code == 403 else "invalid"
+            except FeishuBusy:
+                self.last_event = "busy"
+                result = "retry"
             except (Conflict, NotFound):
                 self.last_event = "target_unavailable"
-            except Exception:
+            except Exception as exc:
                 self.last_event = "storage_error"
                 result = "retry"
+                log.warning("Feishu event processing failed error=%s", type(exc).__name__)
             if (callback or callback_response is not None) and result == "ok":
                 callback_response = callback_response or {
                     "toast": {
@@ -93,6 +101,9 @@ class FeishuWebsocket:
         # The SDK waits for this result before acknowledging the event.
         process.stdin.write(result + "\n")
         process.stdin.flush()
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if elapsed_ms >= 1000:
+            log.warning("Feishu event acknowledgement slow elapsed_ms=%s", elapsed_ms)
         return True
 
     def _read(self, process, settings):

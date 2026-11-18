@@ -70,7 +70,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     channels = ChannelService(store, manager)
 
     def flush_notifications():
-        fleet.flush_notifications()
+        fleet.dispatch_notifications()
 
     stop = threading.Event()
     workers = []

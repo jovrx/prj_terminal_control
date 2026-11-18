@@ -3,8 +3,14 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
+import threading
 import time
+from collections import deque
+from contextlib import contextmanager
+from copy import deepcopy
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
@@ -14,9 +20,57 @@ from pydantic import ValidationError
 
 from .config import FeishuSettings
 from .models import TaskRequest
+from .storage import Conflict
 
 log = logging.getLogger(__name__)
 API_ROOT = "https://open.feishu.cn/open-apis"
+
+
+class FeishuBusy(Conflict):
+    """The operation was not admitted; the caller must not report success."""
+
+
+class FeishuAPIError(RuntimeError):
+    def __init__(self, response):
+        self.status_code = response.status_code
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        code = data.get("code", data.get("StatusCode")) if isinstance(data, dict) else None
+        self.code = code if type(code) is int else None
+        request_id = response.headers.get("x-tt-logid", response.headers.get("x-request-id", ""))
+        self.request_id = re.sub(r"[^A-Za-z0-9_-]", "", request_id)[:128]
+        self.retryable = (
+            self.status_code in {401, 429}
+            or 500 <= self.status_code < 600
+            or self.code in {99991400, 99991429, 230020, 99991663, 99991668}
+        )
+        retry_after = response.headers.get("retry-after", "0")
+        try:
+            self.retry_after = max(0, float(retry_after))
+        except ValueError:
+            try:
+                self.retry_after = max(
+                    0, parsedate_to_datetime(retry_after).timestamp() - time.time()
+                )
+            except (TypeError, ValueError, OverflowError):
+                self.retry_after = 0
+        if not math.isfinite(self.retry_after):
+            self.retry_after = 0
+        # Never include the response body, URL, credentials or task content.
+        super().__init__(
+            f"Feishu request failed (status={self.status_code}, code={self.code}, "
+            f"request_id={self.request_id})"
+        )
+
+
+def retryable_failure(exc):
+    return (
+        isinstance(exc, FeishuAPIError)
+        and exc.retryable
+        or isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+    )
 
 
 class EventError(ValueError):
@@ -203,9 +257,16 @@ class FeishuIngress:
 class Notifier:
     def __init__(self, settings: FeishuSettings, store, *, client=None, clock=time.time):
         self.settings, self.store, self.clock = settings, store, clock
+        self.bot_id = getattr(settings, "bot_id", "default")
         self.client = client or httpx.Client(timeout=httpx.Timeout(8, connect=3), trust_env=False)
         self.owns_client = client is None
         self.token, self.token_expiry = "", 0
+        self.stop = threading.Event()
+        self.wait = self.stop.wait
+        self.request_lock = threading.RLock()
+        self.next_request = 0.0
+        self.pending_messages = deque()
+        self.deferring = False
 
     @property
     def configured(self):
@@ -215,18 +276,119 @@ class Notifier:
         )
 
     def close(self):
+        self.stop.set()
         if self.owns_client:
             self.client.close()
 
     @staticmethod
     def _check(response):
-        response.raise_for_status()
-        data = response.json()
+        if not response.is_success:
+            raise FeishuAPIError(response)
+        try:
+            data = response.json()
+        except ValueError:
+            raise FeishuAPIError(response) from None
+        if not isinstance(data, dict):
+            raise FeishuAPIError(response)
         code = data.get("code", data.get("StatusCode"))
         if code != 0:
-            # Do not log the response body: it may echo secrets or task content.
-            raise RuntimeError("Feishu returned an unsuccessful application code")
+            raise FeishuAPIError(response)
         return data
+
+    def _post(self, url, *, operation, authenticated=False, **kwargs):
+        """Retry the HTTP request with the same UUID, never its originating UI action."""
+        with self.request_lock:
+            for attempt in range(3):
+                if self.stop.is_set():
+                    raise RuntimeError("Feishu delivery stopped")
+                if authenticated:
+                    self._ensure_token()
+                    kwargs["headers"] = {"Authorization": f"Bearer {self.token}"}
+                delay = self.next_request - time.monotonic()
+                if delay > 0 and self.wait(delay):
+                    raise RuntimeError("Feishu delivery stopped")
+                self.next_request = time.monotonic() + 0.2
+                started = time.monotonic()
+                try:
+                    response = self.client.post(url, **kwargs)
+                    if authenticated:
+                        return self._check_token_response(response)
+                    return self._check(response)
+                except Exception as exc:
+                    log.warning(
+                        "Feishu request failed bot=%s operation=%s status=%s code=%s request_id=%s "
+                        "error=%s attempt=%s elapsed_ms=%s",
+                        self.bot_id,
+                        operation,
+                        getattr(exc, "status_code", None),
+                        getattr(exc, "code", None),
+                        getattr(exc, "request_id", ""),
+                        type(exc).__name__,
+                        attempt + 1,
+                        int((time.monotonic() - started) * 1000),
+                    )
+                    delay = max(2**attempt, getattr(exc, "retry_after", 0))
+                    if retryable_failure(exc):
+                        self.next_request = max(self.next_request, time.monotonic() + delay)
+                    if not retryable_failure(exc) or attempt == 2 or delay > 30:
+                        raise
+                    if self.wait(delay):
+                        raise RuntimeError("Feishu delivery stopped") from None
+
+    @contextmanager
+    def defer_messages(self):
+        """Keep failed response messages separately from the operation that produced them."""
+        self.deferring = True
+        try:
+            yield
+        finally:
+            self.deferring = False
+
+    def _message(self, url, *, operation, **kwargs):
+        item = {
+            "settings": self.settings,
+            "url": url,
+            "operation": operation,
+            "kwargs": deepcopy(kwargs),
+            "attempts": 0,
+            "next_attempt": 0,
+        }
+        if self.deferring:
+            # Operation handlers may hold terminal or SQLite locks. Send only after
+            # they return, so network latency cannot block other callbacks.
+            self.pending_messages.append(item)
+            return
+        self._post(url, operation=operation, authenticated=True, **kwargs)
+
+    def retry_messages(self):
+        if not self.pending_messages:
+            return None
+        item = self.pending_messages[0]
+        if item["settings"] is not self.settings or not self.settings.enabled:
+            self.pending_messages.popleft()
+            return None
+        if self.clock() < item["next_attempt"]:
+            return False
+        try:
+            self._post(
+                item["url"], operation=item["operation"], authenticated=True, **item["kwargs"]
+            )
+        except Exception as exc:
+            if retryable_failure(exc):
+                item["attempts"] += 1
+                item["next_attempt"] = self.clock() + max(
+                    min(300, 2 ** min(item["attempts"] + 1, 8)),
+                    getattr(exc, "retry_after", 0),
+                )
+                log.warning(
+                    "Feishu response queued for retry bot=%s pending=%s",
+                    self.bot_id, len(self.pending_messages),
+                )
+            else:
+                self.pending_messages.popleft()
+            return False
+        self.pending_messages.popleft()
+        return not self.pending_messages
 
     @staticmethod
     def _text(payload):
@@ -263,13 +425,13 @@ class Notifier:
                         hmac.new(signing_key, b"", hashlib.sha256).digest()
                     ).decode(),
                 )
-            self._check(self.client.post(settings.webhook_url, json=body))
+            self._post(settings.webhook_url, operation="webhook", json=body)
             return
-        self._ensure_token()
-        response = self.client.post(
+        self._post(
             f"{API_ROOT}/im/v1/messages",
+            operation="notification",
+            authenticated=True,
             params={"receive_id_type": settings.receive_id_type},
-            headers={"Authorization": f"Bearer {self.token}"},
             json={
                 "receive_id": settings.receive_id,
                 "msg_type": "text",
@@ -277,58 +439,52 @@ class Notifier:
                 "uuid": hashlib.sha256(f"{row['task_id']}:{row['id']}".encode()).hexdigest()[:32],
             },
         )
-        self._check_token_response(response)
 
     def _ensure_token(self):
         settings = self.settings
         if not settings.enabled:
             raise RuntimeError("Feishu bot is disabled")
         if not self.token or self.clock() >= self.token_expiry:
-            data = self._check(
-                self.client.post(
-                    f"{API_ROOT}/auth/v3/tenant_access_token/internal",
-                    json={"app_id": settings.app_id, "app_secret": settings.app_secret},
-                )
+            data = self._post(
+                f"{API_ROOT}/auth/v3/tenant_access_token/internal",
+                operation="tenant_token",
+                json={"app_id": settings.app_id, "app_secret": settings.app_secret},
             )
             self.token = data["tenant_access_token"]
             self.token_expiry = self.clock() + max(1, data["expire"] - 60)
 
     def reply(self, message_id, text):
-        self._ensure_token()
         mid = quote(message_id, safe="")
         is_card = isinstance(text, dict) and "card" in text
         kind = "interactive" if is_card else "text"
         content = text["card"] if is_card else {"text": text}
-        response = self.client.post(
+        self._message(
             f"{API_ROOT}/im/v1/messages/{mid}/reply",
-            headers={"Authorization": f"Bearer {self.token}"},
+            operation="reply_message",
             json={
                 "msg_type": kind,
                 "content": json.dumps(content, ensure_ascii=False),
                 "uuid": hashlib.sha256(f"reply:{message_id}:{kind}".encode()).hexdigest()[:32],
             },
         )
-        self._check_token_response(response)
 
     def upload_image(self, png):
         if not png or len(png) > 10_000_000:
             raise ValueError("invalid screenshot size")
-        self._ensure_token()
-        response = self.client.post(
+        data = self._post(
             f"{API_ROOT}/im/v1/images",
-            headers={"Authorization": f"Bearer {self.token}"},
+            operation="upload_image",
+            authenticated=True,
             data={"image_type": "message"},
             files={"image": ("terminal.png", png, "image/png")},
         )
-        self._check_token_response(response)
-        return response.json()["data"]["image_key"]
+        return data["data"]["image_key"]
 
     def _send(self, chat_id, kind, content, uuid):
-        self._ensure_token()
-        response = self.client.post(
+        self._message(
             f"{API_ROOT}/im/v1/messages",
+            operation="send_message",
             params={"receive_id_type": "chat_id"},
-            headers={"Authorization": f"Bearer {self.token}"},
             json={
                 "receive_id": chat_id,
                 "msg_type": kind,
@@ -336,7 +492,6 @@ class Notifier:
                 "uuid": hashlib.sha256(uuid.encode()).hexdigest()[:32],
             },
         )
-        self._check_token_response(response)
 
     def send_card(self, chat_id, content, *, uuid):
         self._send(chat_id, "interactive", content, uuid)
@@ -346,7 +501,7 @@ class Notifier:
 
     def _check_token_response(self, response):
         try:
-            self._check(response)
+            return self._check(response)
         except Exception:
             try:
                 code = response.json().get("code")

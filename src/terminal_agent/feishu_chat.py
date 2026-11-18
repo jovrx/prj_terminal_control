@@ -11,7 +11,7 @@ from datetime import datetime
 from pydantic import ValidationError
 
 from .detector import DRAFT_REASON
-from .feishu import EventError
+from .feishu import EventError, FeishuBusy
 from .models import TaskRequest
 from .storage import Conflict, NotFound
 
@@ -154,11 +154,14 @@ class FeishuChat:
             and text in {"控制台", "终端", "终端列表", "terminal", "terminals", "帮助", "help"}
             and self.store.feishu_bound(*key)
         ):
-            if not self.store.claim_capture_request(
-                f"feishu-console-message:{settings.app_id}:{message_id}", self.cards.clock()
-            ):
+            claim = f"feishu-console-message:{settings.app_id}:{message_id}"
+            if not self.store.claim_capture_request(claim, self.cards.clock()):
                 return {"handled": True, "duplicate": True}
-            return self.cards.open(settings, user_id, chat_id, message_id)
+            try:
+                return self.cards.open(settings, user_id, chat_id, message_id)
+            except FeishuBusy:
+                self.store.release_capture_request(claim)
+                raise
         # Keep the original structured task format available after authorization.
         if text.startswith("{") or (
             re.search(r"(?im)^\s*Agent\s*[:：]", text)
@@ -176,17 +179,19 @@ class FeishuChat:
             self.conversations.popitem(last=False)
 
         def respond(value):
+            result = reply(value)
             self.seen[message_id] = True
             if len(self.seen) > 2048:
                 self.seen.popitem(last=False)
-            return reply(value)
+            return result
 
         if text in {"终端", "终端列表", "terminal", "terminals"}:
             rows = self.store.list_terminals()[:30]
             project = self.store.feishu_project(settings.app_id)
             if project:
                 rows = [
-                    r for r in self.store.list_terminals()
+                    r
+                    for r in self.store.list_terminals()
                     if r.get("project_id") == project["project_id"] and r["visible"]
                 ][:30]
             session.targets = tuple(row["terminal_id"] for row in rows)
@@ -238,7 +243,8 @@ class FeishuChat:
                     return respond("绑定项目已删除，请重新绑定项目。")
                 if not terminal_id:
                     targets = [
-                        r for r in self.store.list_terminals()
+                        r
+                        for r in self.store.list_terminals()
                         if r.get("project_id") == project["project_id"] and r["visible"]
                     ]
                     if len(targets) == 1:
@@ -251,7 +257,8 @@ class FeishuChat:
             if not row or not self._can_submit(row, agent):
                 return respond(
                     "固定终端暂不可用，请发送「终端」查看状态或更换固定终端。"
-                    if fixed else "所选终端已不可用，请发送「终端」重新选择。"
+                    if fixed
+                    else "所选终端已不可用，请发送「终端」重新选择。"
                 )
             try:
                 request = TaskRequest(
