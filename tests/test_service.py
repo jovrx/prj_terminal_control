@@ -4,7 +4,7 @@ import time
 import pytest
 
 from terminal_agent.config import Settings
-from terminal_agent.models import Screen, TaskRequest
+from terminal_agent.models import Screen, Status, TaskRequest
 from terminal_agent.service import Manager
 from terminal_agent.storage import Conflict, Store
 
@@ -103,7 +103,7 @@ def test_restart_restores_baseline_without_resending_or_accepting_old_completion
     assert len(backend.sent) == 1
 
 
-def test_restart_does_not_reset_task_timeout(setup):
+def test_restart_does_not_reset_long_running_reminder_threshold(setup):
     store, backend, clock, manager, _ = setup
     task_id = submit(setup)
     ticks(manager)
@@ -114,11 +114,12 @@ def test_restart_does_not_reset_task_timeout(setup):
     restarted = Manager(manager.settings, store, backend, clock=clock)
     clock.advance(11)
     restarted.tick()
-    assert store.get_task(task_id)["status"] == "TIMEOUT"
+    assert store.get_task(task_id)["status"] == "RUNNING"
+    assert store.get_task(task_id)["tracking_overdue"]
     assert len(backend.sent) == 1
 
 
-def test_restart_counts_downtime_in_timeout_budget(setup):
+def test_restart_counts_downtime_toward_long_running_reminder(setup):
     store, backend, clock, manager, _ = setup
     manager.wall_clock = clock
     task_id = submit(setup)
@@ -130,11 +131,12 @@ def test_restart_counts_downtime_in_timeout_budget(setup):
     store.recover()
     restarted = Manager(manager.settings, store, backend, clock=clock, wall_clock=clock)
     restarted.tick()
-    assert store.get_task(task_id)["status"] == "TIMEOUT"
+    assert store.get_task(task_id)["status"] == "RUNNING"
+    assert store.get_task(task_id)["tracking_overdue"]
     assert len(backend.sent) == 1
 
 
-def test_unknown_started_task_still_times_out_without_releasing_reservation(setup):
+def test_unknown_started_task_keeps_tracking_beyond_reminder_without_releasing_reservation(setup):
     store, backend, clock, manager, _ = setup
     task_id = submit(setup)
     ticks(manager)
@@ -147,7 +149,9 @@ def test_unknown_started_task_still_times_out_without_releasing_reservation(setu
     clock.advance(20)
     manager.tick()
     task = store.get_task(task_id)
-    assert task["status"] == "TIMEOUT" and task["reserved"]
+    assert task["status"] == "RUNNING" and task["reserved"]
+    assert task["tracking_overdue"]
+    assert "monitoring continues" in task["summary"]
     assert len(backend.sent) == 1
 
 
@@ -346,24 +350,29 @@ def test_unknown_wrong_agent_or_busy_never_receives_input(setup, text):
     assert store.get_task(task_id)["status"] == "NEEDS_MANUAL_CHECK"
 
 
-def test_timeout_retains_reservation(setup):
-    store, _, clock, manager, terminal_id = setup
+def test_long_running_task_retains_reservation(setup):
+    store, backend, clock, manager, terminal_id = setup
     task_id = submit(setup)
     ticks(manager)
+    backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
+    manager.tick()
     clock.advance(31)
     manager.tick()
-    assert store.get_task(task_id)["status"] == "TIMEOUT"
+    assert store.get_task(task_id)["status"] == "RUNNING"
+    assert store.get_task(task_id)["tracking_overdue"]
     with pytest.raises(Conflict):
         store.create_task(TaskRequest(agent="codex", terminal_id=terminal_id, instruction="next"))
 
 
 def timeout_running_task(setup):
+    # Simulate a historical timeout record; new sent tasks continue tracking instead.
     store, backend, clock, manager, _ = setup
     task_id = submit(setup)
     ticks(manager)
     backend.screen = Screen(text="OpenAI Codex\n• Working (esc to interrupt)")
     manager.tick()
     clock.advance(31)
+    store.transition(task_id, Status.TIMEOUT, "task time limit reached; agent may still be running")
     manager.tick()
     assert store.get_task(task_id)["status"] == "TIMEOUT"
     return task_id
@@ -1023,7 +1032,7 @@ def test_native_commands_do_not_complete_in_unsafe_or_failed_states(setup, scree
     assert result["status"] == expected and result["reserved"] and not backend.screenshots
 
 
-def test_native_command_without_response_times_out_without_resending(setup):
+def test_native_command_without_response_requires_inspection_without_resending(setup):
     store, backend, clock, manager, target = setup
     task, _ = store.create_task(
         TaskRequest(agent="codex", terminal_id=target, instruction="/clear")
@@ -1032,7 +1041,7 @@ def test_native_command_without_response_times_out_without_resending(setup):
     clock.advance(31)
     ticks(manager)
     result = store.get_task(task["task_id"])
-    assert result["status"] == "TIMEOUT" and result["reserved"]
+    assert result["status"] == "NEEDS_MANUAL_CHECK" and result["reserved"]
     assert backend.sent == ["/clear"] and not backend.screenshots
 
 

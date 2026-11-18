@@ -581,6 +581,88 @@ def test_submit_block_reason_names_actual_condition(cards_context, changes, expe
     assert not cards.chat._can_submit(terminal, terminal["agent"])
 
 
+def test_workspace_screenshot_is_independent_of_task_form(cards_context):
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    task_form = next(e for e in selected["body"]["elements"] if e.get("tag") == "form")
+    assert "查看截图" not in {b["text"]["content"] for b in buttons(task_form)}
+    shot = next(b for b in buttons(selected) if b["text"]["content"] == "查看截图")
+    assert shot["behaviors"][0]["value"]["action"] == "screenshot"
+    assert "form_action_type" not in shot
+    result = click(cards, settings, selected, "查看截图", form="")
+    assert result["toast"]["type"] == "success"
+    assert outgoing[-1][2]["screenshot"]["kind"] == "workspace"
+    assert not store.list_tasks()
+
+
+def test_screenshot_callback_accepts_null_button_name(cards_context):
+    from terminal_agent.feishu_cards import button
+
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    shot = next(b for b in buttons(selected) if b["text"]["content"] == "查看截图")
+    token = shot["name"].split("_")[1] if shot.get("name") else (
+        shot["behaviors"][0]["value"]["token"]
+    )
+    shot.clear()
+    shot.update(button("查看截图", token, "screenshot"), name=None)
+    result = click(cards, settings, selected, "查看截图")
+    assert result["toast"]["type"] == "success"
+    assert outgoing[-1][2]["screenshot"]
+    assert not store.list_tasks()
+
+
+def test_legacy_form_screenshot_remains_usable_with_empty_instruction(cards_context):
+    from terminal_agent.feishu_cards import form_button
+
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    shot = next(b for b in buttons(selected) if b["text"]["content"] == "查看截图")
+    token = shot["name"].split("_")[1] if shot.get("name") else (
+        shot["behaviors"][0]["value"]["token"]
+    )
+    shot.clear()
+    shot.update(form_button("查看截图", token, "screenshot"))
+    result = click(cards, settings, selected, "查看截图", form="")
+    assert result["toast"]["type"] == "success"
+    assert outgoing[-1][2]["screenshot"]
+    assert not store.list_tasks()
+
+
+@pytest.mark.parametrize("instruction", ["", "   ", "x" * 1001])
+def test_invalid_task_content_keeps_specific_error(cards_context, instruction):
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    result = click(cards, settings, selected, "发送任务", form=instruction)
+    assert result["toast"]["type"] == "error"
+    assert "任务正文不能为空或超过 1000 字" in result["toast"]["content"]
+    assert not store.list_tasks()
+
+
+def test_invalid_callback_does_not_report_task_content_error(cards_context, caplog):
+    store, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    shot = next(b for b in buttons(selected) if b["text"]["content"] == "查看截图")
+    shot["behaviors"][0]["value"]["action"] = "unsupported"
+    result = click(cards, settings, selected, "查看截图", form="private draft")
+    assert result["toast"]["type"] == "error"
+    assert "任务正文" not in result["toast"]["content"]
+    assert "重新打开" in result["toast"]["content"]
+    assert "Feishu card callback rejected" in caplog.text
+    assert "private draft" not in caplog.text
+    assert not store.list_tasks()
+
+
 def test_screenshot_callback_only_enqueues_and_menu_opens_bound_private_chat(cards_context):
     _, _, settings, cards, outgoing = cards_context
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
@@ -919,7 +1001,9 @@ def test_completed_result_card_displays_screenshot_and_followup_actions(
         "alt": {"tag": "plain_text", "content": "终端执行结果截图"},
         "preview": True, "scale_type": "fit_horizontal",
     }
-    assert [b["text"]["content"] for b in buttons(content)] == ["截取最近3屏", "新任务"]
+    assert [b["text"]["content"] for b in buttons(content)] == [
+        "截取最近3屏", "新任务", "查看文字",
+    ]
     assert "完成四项优化" not in json.dumps(content, ensure_ascii=False)
     assert store.get_task(task_id)["result_summary"] == "完成四项优化\n168 项测试通过"
 

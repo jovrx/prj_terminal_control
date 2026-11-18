@@ -376,3 +376,79 @@ def test_operation_response_is_sent_after_releasing_database_lock(delivery_fleet
         runtime.enqueue_reply(runtime.settings, "om_card", {"project_control": "token"})
         runtime.flush()
     assert unlocked == [True]
+
+
+def test_real_screenshot_callback_coalesces_context_dict_and_clears_after_delivery(
+    delivery_fleet, monkeypatch,
+):
+    fleet, store = delivery_fleet
+    runtime = fleet.get("default")
+    target = store.sync_windows([RawWindow(10, 20, "WindowsTerminal.exe", 1, "Terminal")])[0]
+    store.observation(
+        target["terminal_id"], Observation(Agent.CODEX, ScreenState.READY, 0.99, "ready")
+    )
+    store.bind_feishu("cli_one", "ou_owner", "oc_private")
+    workspace = runtime.cards._workspace(
+        runtime.settings, "ou_owner", "oc_private", store.get_terminal(target["terminal_id"])
+    )
+    delivered = []
+    monkeypatch.setattr(
+        runtime.cards, "deliver_screenshot", lambda *args: delivered.append(args[1])
+    )
+    monkeypatch.setattr(runtime.cards, "flush_results", lambda *args: None)
+    runtime.manager.backend = object()
+    for index in range(3):
+        result = click(
+            runtime.cards, runtime.settings, workspace, "查看截图", event_id=f"shot-{index}"
+        )
+        assert result["toast"]["type"] == "success"
+    assert runtime.replies.qsize() == 1
+    runtime.flush()
+    assert len(delivered) == 1
+    assert not runtime.pending_reads
+    click(runtime.cards, runtime.settings, workspace, "查看截图", event_id="shot-again")
+    assert runtime.replies.qsize() == 1
+
+
+def test_terminal_text_uses_worker_and_coalesces_separately_from_screenshots(
+    delivery_fleet, monkeypatch,
+):
+    fleet, store = delivery_fleet
+    runtime = fleet.get("default")
+    target = store.sync_windows([RawWindow(10, 20, "WindowsTerminal.exe", 1, "Terminal")])[0]
+    store.observation(
+        target["terminal_id"], Observation(Agent.CODEX, ScreenState.READY, 0.99, "ready")
+    )
+    store.bind_feishu("cli_one", "ou_owner", "oc_private")
+    workspace = runtime.cards._workspace(
+        runtime.settings, "ou_owner", "oc_private", store.get_terminal(target["terminal_id"])
+    )
+    captured, sent, screenshots = [], [], []
+
+    def capture(window):
+        from terminal_agent.models import Screen
+
+        captured.append(window)
+        return Screen(text="queued text")
+
+    runtime.manager.backend = SimpleNamespace(capture=capture)
+    monkeypatch.setattr(runtime.notifier, "send_text", lambda *a, **kw: sent.append(a))
+    monkeypatch.setattr(runtime.cards, "deliver_screenshot", lambda *a: screenshots.append(a))
+    monkeypatch.setattr(runtime.cards, "flush_results", lambda *args: None)
+    for index in range(3):
+        response = click(
+            runtime.cards, runtime.settings, workspace, "查看文字", event_id=f"text-{index}"
+        )
+        assert response["toast"]["type"] == "success"
+    click(runtime.cards, runtime.settings, workspace, "查看截图", event_id="shot")
+    assert not captured and not sent
+    assert runtime.replies.qsize() == 2
+    runtime.flush()
+    assert len(captured) == 1
+    assert sent[-1] == ("oc_private", "queued text")
+    assert not screenshots
+    runtime.flush()
+    assert len(screenshots) == 1
+    assert not runtime.pending_reads
+    click(runtime.cards, runtime.settings, workspace, "查看文字", event_id="text-again")
+    assert runtime.replies.qsize() == 1

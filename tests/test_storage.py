@@ -108,3 +108,27 @@ def test_window_lifetime_tag_distinguishes_recycled_handle_in_same_process(store
     )[0]
     assert old["terminal_id"] != new["terminal_id"]
     assert not store.get_terminal(old["terminal_id"])["present"]
+
+
+def test_existing_database_adds_long_running_tracking_fields_without_changing_history(tmp_path):
+    database = tmp_path / "old.db"
+    old = Store(database)
+    terminal_id = register(old)["terminal_id"]
+    old.bind_feishu("cli_test", "ou_owner", "oc_private")
+    task, _ = old.create_task(
+        request(terminal_id),
+        feishu_origin={"app_id": "cli_test", "user_id": "ou_owner", "chat_id": "oc_private"},
+    )
+    old.transition(task["task_id"], Status.TIMEOUT, "historical timeout")
+    old.db.execute("ALTER TABLE tasks DROP COLUMN tracking_overdue")
+    old.db.execute("ALTER TABLE feishu_task_routes DROP COLUMN overdue_notified")
+    old.close()
+    reopened = Store(database)
+    try:
+        historical = reopened.get_task(task["task_id"])
+        assert historical["status"] == "TIMEOUT" and historical["reserved"]
+        assert not historical["tracking_overdue"]
+        assert not reopened.feishu_task_route(task["task_id"])["overdue_notified"]
+        assert historical["summary"] == "historical timeout"
+    finally:
+        reopened.close()

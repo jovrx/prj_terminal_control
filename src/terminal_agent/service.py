@@ -459,6 +459,10 @@ class Manager:
             self.store.transition(task_id, Status.NEEDS_MANUAL_CHECK, reason)
         finally:
             if runtime.sent is not None and self.store.get_task(task_id)["status"] not in STOPPED:
+                if self.clock() - runtime.created >= (
+                    task["timeout_seconds"] or self.settings.timeout_seconds
+                ):
+                    self.store.mark_tracking_overdue(task_id)
                 self._save_monitoring(task_id, runtime)
 
     def _save_monitoring(self, task_id, runtime):
@@ -493,8 +497,11 @@ class Manager:
         observation = observations.get(task["terminal_id"])
         if self.recovery.handle(task, runtime, observation):
             return
-        if now - runtime.created >= (task["timeout_seconds"] or self.settings.timeout_seconds):
-            change(Status.TIMEOUT, "task time limit reached; agent may still be running")
+        # Once input is sent, the deadline is a reminder; keep observing the same task.
+        if runtime.sent is None and now - runtime.created >= (
+            task["timeout_seconds"] or self.settings.timeout_seconds
+        ):
+            change(Status.TIMEOUT, "task time limit reached before input was sent")
             return
         terminal = self.store.get_terminal(task["terminal_id"])
         if not terminal["present"]:

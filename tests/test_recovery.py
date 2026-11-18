@@ -385,7 +385,7 @@ def test_disabled_recovery_leaves_request_failure_to_existing_handling(fleet):
     assert store.get_task(tasks[0])["status"] == "SENDING"
     clock.advance(61)
     manager.tick()
-    assert store.get_task(tasks[0])["status"] == "TIMEOUT"
+    assert store.get_task(tasks[0])["status"] == "NEEDS_MANUAL_CHECK"
     assert len(backend.sent) == 3
 
 

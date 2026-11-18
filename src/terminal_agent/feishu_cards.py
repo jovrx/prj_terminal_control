@@ -5,6 +5,7 @@ import logging
 import re
 import secrets
 import time
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -97,6 +98,24 @@ def card(title, elements, color="blue"):
             "elements": elements,
         },
     }
+
+
+def terminal_links(text):
+    links = []
+    for match in re.finditer(
+        r"https?://[^\s<>\"'`\x00-\x1f，。；！？、]+", text, flags=re.IGNORECASE,
+    ):
+        url = match.group().rstrip(".,;!，。；！？、")
+        # Keep balanced parentheses in paths while dropping surrounding prose punctuation.
+        for left, right in (("(", ")"), ("[", "]"), ("{", "}")):
+            while url.endswith(right) and url.count(right) > url.count(left):
+                url = url[:-1]
+        try:
+            if urlsplit(url).hostname and url not in links:
+                links.append(url)
+        except ValueError:
+            continue
+    return links
 
 
 def collapsed(title, elements, *, expanded=False):
@@ -760,10 +779,7 @@ class FeishuCards:
                 type="primary_filled",
                 disabled=not available,
             ),
-            row(
-                form_button("查看状态", token, "status"),
-                form_button("查看截图", token, "screenshot"),
-            ),
+            form_button("查看状态", token, "status"),
             collapsed("快捷命令与任务", controls),
         ]
         if pool_items or pool_id:
@@ -796,6 +812,10 @@ class FeishuCards:
                 "elements": form_controls,
             }
         )
+        elements.append(row(
+            button("查看截图", token, "screenshot"),
+            button("查看文字", token, "terminal_text"),
+        ))
         elements.append(self._terminal_keys(token))
         if self.store.closing_terminal(target["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(target, token))
@@ -854,8 +874,12 @@ class FeishuCards:
                 raise Conflict("终端项目已变化，请刷新卡片重新选择任务池。")
             if blocked := self.chat.submit_block_reason(target, context["agent"]):
                 raise Conflict(blocked)
-            if not isinstance(instruction, str) or len(instruction) > 1000:
-                raise ValueError("invalid task content")
+            if (
+                not isinstance(instruction, str)
+                or not instruction.strip()
+                or len(instruction) > 1000
+            ):
+                raise Conflict("任务正文不能为空或超过 1000 字。")
             request = TaskRequest(
                 agent=context["agent"], terminal_id=context["terminal_id"], instruction=instruction
             )
@@ -918,6 +942,7 @@ class FeishuCards:
         return result
 
     def _handle_action(self, settings, header, event):
+        operation, context = None, None
         try:
             user_id = event["operator"]["open_id"]
             chat_id = event["context"]["open_chat_id"]
@@ -934,7 +959,7 @@ class FeishuCards:
                 r"project_open|project_up|project_jump|project_page|project_drive|project_create|"
                 r"project_sort_save)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
-                action.get("name", ""),
+                action.get("name") or "",
             )
             operation = form_action[1] if form_action else value.get("action")
             token = form_action[2] if form_action else value.get("token")
@@ -1338,6 +1363,13 @@ class FeishuCards:
                     if context.get("history_cursor")
                     else "已请求最近3屏长截图，完成后回到底部并发送到此私聊。"
                 )
+            if operation == "terminal_text":
+                self.send(
+                    settings,
+                    event["context"]["open_message_id"],
+                    {"terminal_text": context, "request_id": header["event_id"]},
+                )
+                return response("已请求文字，稍后发送到此私聊。")
             if operation == "screenshot":
                 self.send(
                     settings,
@@ -1392,10 +1424,14 @@ class FeishuCards:
             raise ValueError("unknown action")
         except Conflict as exc:
             return response(str(exc), error=True)
-        except (KeyError, TypeError, ValueError, NotFound, ValidationError):
-            return response(
-                "卡片操作无效，请刷新卡片；任务正文不能为空或超过 1000 字。", error=True
+        except (KeyError, TypeError, ValueError, NotFound, ValidationError) as exc:
+            log.warning(
+                "Feishu card callback rejected operation=%s kind=%s error_type=%s",
+                operation,
+                context.get("kind") if context else None,
+                type(exc).__name__,
             )
+            return response("卡片操作无效，请重新打开「终端」后重试。", error=True)
 
     def handle_menu(self, settings, header, event):
         event_key = event.get("event_key")
@@ -1482,6 +1518,7 @@ class FeishuCards:
                     button("截取最近3屏", token, "history_screenshot"),
                     button("新任务", token, "new_task", type="primary_filled"),
                 ),
+                row(button("查看文字", token, "terminal_text")),
             ])
             content.pop("header")
             return content
@@ -1493,13 +1530,19 @@ class FeishuCards:
                 if task["screenshot_status"] == "captured"
                 else "结果截图不可用，可在电脑上查看终端结果。"
             )
-            controls = [button("继续任务", token, "new_task", type="primary_filled")]
+            controls = [
+                button("继续任务", token, "new_task", type="primary_filled"),
+                button("查看文字", token, "terminal_text"),
+            ]
             if task["screenshot_status"] == "captured":
                 controls.append(button("查看截图", token, "screenshot"))
             return card("结果截图", [text_block(notice, muted=True), *actions(*controls)], "green")
         status = TASK_STATES.get(task["status"], "处理中")
         uncertain = task["summary"] == UNCERTAIN_TRACKING and task["status"] == "RUNNING"
-        if uncertain:
+        long_running = task.get("tracking_overdue") and task["status"] in {"SENDING", "RUNNING"}
+        if long_running:
+            status = "执行时间较长，继续跟踪"
+        elif uncertain:
             status = "执行状态待确认（继续跟踪）"
         if task["duration_seconds"] is not None:
             status += f" · 已跟踪 {task['duration_seconds']:g} 秒"
@@ -1525,7 +1568,12 @@ class FeishuCards:
             elements.append(text_block(f"原因：{reason}", muted=True))
         elif uncertain:
             elements.append(text_block(
-                "暂时无法识别执行状态，终端可能仍在执行；监控会继续等待完成证据或任务超时，请勿重复提交。",
+                "暂时无法识别执行状态，终端可能仍在执行；监控会继续等待完成证据，请勿重复提交。",
+                muted=True,
+            ))
+        if long_running:
+            elements.append(text_block(
+                "已超过设定的等待时间，仍在跟踪原任务；确认完成后会自动发送结果，请勿重复提交。",
                 muted=True,
             ))
         if route["attempts"] and route["last_status"] != task["status"]:
@@ -1565,7 +1613,7 @@ class FeishuCards:
             else:
                 notice = "正在跟踪命令响应，返回稳定输入状态后通知完成；菜单需在终端操作。"
             elements.append(text_block(notice, muted=True))
-        elif not uncertain:
+        elif not uncertain and not long_running:
             elements.append(
                 text_block(TASK_HINTS.get(task["status"], "请刷新状态查看进度。"), muted=True)
             )
@@ -1582,6 +1630,7 @@ class FeishuCards:
         else:
             primary = button("刷新状态", token, "status", type="primary_filled")
             secondary = [button("查看截图", token, "screenshot")]
+        secondary.append(button("查看文字", token, "terminal_text"))
         elements.append(row(primary))
         elements.extend(actions(*secondary))
         if screenshot:
@@ -1808,6 +1857,89 @@ class FeishuCards:
             terminal_id=context["terminal_id"], agent=context["agent"], task_id=context["task_id"],
         )
         return [button("新任务", token, "new_task", type="primary_filled")]
+
+    def deliver_terminal_text(self, settings, payload, notifier, backend):
+        context = payload["terminal_text"]
+
+        def authorized():
+            return settings.enabled and context["app_id"] == settings.app_id and self._bound(
+                settings, context["user_id"], context["chat_id"]
+            )
+
+        if not authorized():
+            return
+        try:
+            command_response = False
+            if task_id := context.get("task_id"):
+                route = self.store.feishu_task_route(task_id)
+                if not route or any(
+                    route[key] != context[key] for key in ("app_id", "user_id", "chat_id")
+                ):
+                    return
+                task = self.store.get_task(task_id)
+                command_response = (
+                    task["status"] == "COMMAND_SENT" and task["input_kind"] == "command"
+                )
+            if command_response:
+                target = self.store.get_terminal(context["terminal_id"])
+                if not target["present"] or not target["visible"]:
+                    raise Conflict("目标窗口已关闭或不可见。")
+            else:
+                target = self._target(context["terminal_id"], context["agent"])
+            # Coordinate with scroll capture so UIA does not read a temporary history page.
+            with self.store.lock:
+                if context["terminal_id"] in self.store.capturing_windows:
+                    raise Conflict("目标终端正在读取或截图，请稍后重试。")
+                self.store.capturing_windows.add(context["terminal_id"])
+            try:
+                screen = backend.capture(raw_window(target))
+            finally:
+                with self.store.lock:
+                    self.store.capturing_windows.discard(context["terminal_id"])
+            if not authorized():
+                return
+            if not screen.readable or screen.tabs != 1 or screen.panes != 1:
+                raise Conflict("当前无法可靠读取终端文字，请使用「查看截图」。")
+            if not screen.text.strip():
+                raise Conflict("当前未读到终端文字，请使用「查看截图」。")
+            request_id = payload["request_id"]
+            notifier.send_text(
+                context["chat_id"],
+                "当前终端文字（终端当前保留的内容，非历史任务快照）\n"
+                + self._terminal_project_text(context["terminal_id"]),
+                uuid="terminal-text:" + request_id + ":header",
+            )
+            # Keep even four-byte Unicode comfortably within Feishu's text message limit.
+            for index, start in enumerate(range(0, len(screen.text), 4000)):
+                if not authorized():
+                    return
+                notifier.send_text(
+                    context["chat_id"], screen.text[start:start + 4000],
+                    uuid=f"terminal-text:{request_id}:{index}",
+                )
+            links = terminal_links(screen.text)
+            if links and authorized():
+                elements = [text_block("从当前终端文字中识别，请确认地址后打开。", muted=True)]
+                for index, url in enumerate(links[:10], 1):
+                    control = button(f"打开链接 {index}", "", "")
+                    control["behaviors"] = [{"type": "open_url", "default_url": url}]
+                    elements.extend([text_block(urlsplit(url).netloc), row(control)])
+                if len(links) > 10:
+                    elements.append(text_block("仅列出前 10 个链接，其他地址可从上方文字复制。"))
+                notifier.send_card(
+                    context["chat_id"], card("终端中的链接", elements),
+                    uuid="terminal-text-links:" + request_id,
+                )
+        except Exception as exc:
+            if not authorized():
+                return
+            notifier.send_text(
+                context["chat_id"],
+                str(exc) if isinstance(exc, Conflict)
+                else "文字读取暂不可用，请使用「查看截图」或检查目标窗口。",
+                uuid="terminal-text-error:" + payload["request_id"],
+            )
+            raise
 
     def deliver_screenshot(self, settings, payload, notifier, backend):
         context = payload["screenshot"]
@@ -2101,6 +2233,11 @@ class FeishuCards:
                 task = self.store.get_task(route["task_id"])
                 if task["status"] not in TASK_STATES:
                     continue
+                notification_status = task["status"]
+                if task["status"] in {"SENDING", "RUNNING"}:
+                    if not task.get("tracking_overdue") or route["overdue_notified"]:
+                        continue
+                    notification_status = "LONG_RUNNING"
                 if (
                     task["status"] == "COMPLETED"
                     and task["screenshot_status"] == "captured"
@@ -2125,9 +2262,10 @@ class FeishuCards:
                     delivery_retry=True,
                 )
                 notifier.send_card(
-                    route["chat_id"], content, uuid=f"result:{route['task_id']}:{task['status']}"
+                    route["chat_id"], content,
+                    uuid=f"result:{route['task_id']}:{notification_status}",
                 )
-                self.store.feishu_result_attempt(route["task_id"], status=task["status"])
+                self.store.feishu_result_attempt(route["task_id"], status=notification_status)
                 return True
             except Exception:
                 self.store.feishu_result_attempt(

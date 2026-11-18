@@ -73,9 +73,14 @@ class FeishuRuntime:
     @staticmethod
     def _read_key(content):
         if isinstance(content, dict):
-            for operation in ("rescan", "screenshot", "history_screenshot"):
+            for operation in ("rescan", "screenshot", "history_screenshot", "terminal_text"):
                 if operation in content:
-                    return operation, content[operation], content.get("page", 0)
+                    target = content[operation]
+                    if isinstance(target, dict):
+                        target = tuple(target.get(key) for key in (
+                            "app_id", "user_id", "chat_id", "terminal_id", "agent", "task_id",
+                        ))
+                    return operation, target, content.get("page", 0)
         return None
 
     def clear_replies(self):
@@ -170,6 +175,8 @@ class FeishuRuntime:
             self.cards.deliver_rescan(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "screenshot" in content:
             self.cards.deliver_screenshot(config, content, self.notifier, self.manager.backend)
+        elif isinstance(content, dict) and "terminal_text" in content:
+            self.cards.deliver_terminal_text(config, content, self.notifier, self.manager.backend)
         elif isinstance(content, dict) and "chat_id" in content:
             self.notifier.send_card(content["chat_id"], content["card"], uuid=content["uuid"])
         else:

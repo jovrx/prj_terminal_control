@@ -226,9 +226,18 @@ class Store:
             ("recovery_started_at", "REAL"),
             ("recovery_next_at", "REAL"),
             ("recovery_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("tracking_overdue", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+        route_columns = {
+            row[1] for row in self.db.execute("PRAGMA table_info(feishu_task_routes)")
+        }
+        if "overdue_notified" not in route_columns:
+            self.db.execute(
+                "ALTER TABLE feishu_task_routes ADD COLUMN "
+                "overdue_notified INTEGER NOT NULL DEFAULT 0"
+            )
         # Routing subscriptions can be revoked; provenance must survive their deletion.
         self.db.execute(
             "UPDATE tasks SET feishu_managed=1 WHERE feishu_managed=0 AND "
@@ -1008,9 +1017,11 @@ class Store:
             f"OR (r.user_id IN ({users}) AND (?=0 OR r.chat_id IN ({chats})))) "
             "AND NOT EXISTS (SELECT 1 FROM recovery_notifications n WHERE n.app_id=r.app_id "
             "AND n.user_id=r.user_id AND n.chat_id=r.chat_id AND n.delivered_at IS NULL) "
-            "AND r.last_status!=t.status AND t.status IN "
+            "AND ((r.last_status!=t.status AND t.status IN "
             "('COMPLETED','COMMAND_SENT','FAILED','TIMEOUT','NEEDS_MANUAL_CHECK',"
-            "'CANCELLED','WAITING_APPROVAL') "
+            "'CANCELLED','WAITING_APPROVAL')) "
+            "OR (t.tracking_overdue=1 AND r.overdue_notified=0 "
+            "AND t.status IN ('SENDING','RUNNING'))) "
             "ORDER BY t.updated_at LIMIT ?",
             (app_id, now, *allowed_users, len(allowed_chats), *allowed_chats, limit),
         )
@@ -1043,7 +1054,13 @@ class Store:
 
     def feishu_result_attempt(self, task_id, *, status=None, next_attempt=0):
         with self.lock:
-            if status is not None:
+            if status == "LONG_RUNNING":
+                self.db.execute(
+                    "UPDATE feishu_task_routes SET overdue_notified=1,attempts=0,next_attempt=0 "
+                    "WHERE task_id=?",
+                    (task_id,),
+                )
+            elif status is not None:
                 self.db.execute(
                     "UPDATE feishu_task_routes SET last_status=?,attempts=0,next_attempt=0 "
                     "WHERE task_id=?",
@@ -1253,6 +1270,22 @@ class Store:
                 "ON CONFLICT(task_id) DO UPDATE SET payload=excluded.payload",
                 (task_id, json.dumps(payload)),
             )
+
+    def mark_tracking_overdue(self, task_id):
+        """Persist a reminder without ending monitoring or releasing the terminal."""
+        with self.transaction():
+            updated = self.db.execute(
+                "UPDATE tasks SET tracking_overdue=1,updated_at=? WHERE task_id=? "
+                "AND tracking_overdue=0 AND reserved=1 AND sent_at IS NOT NULL "
+                "AND status IN ('SENDING','RUNNING','WAITING_APPROVAL')",
+                (now_iso(), task_id),
+            )
+            if updated.rowcount:
+                task = self.get_task(task_id)
+                self.audit(
+                    task_id, task["terminal_id"], "tracking_overdue",
+                    "task time limit reached; monitoring continues without resending input",
+                )
 
     def tracking_summary(self, task_id, summary):
         # A monitoring observation is not a task transition or a result notification.
