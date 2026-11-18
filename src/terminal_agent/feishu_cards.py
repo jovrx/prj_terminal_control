@@ -685,6 +685,9 @@ class FeishuCards:
             elements.append(text_block("此机器人已绑定项目 · 重启服务后仍保留", muted=True))
         if blocked:
             elements.append(text_block(f"发送限制：{blocked}"))
+        elements.append(text_block(
+            "也可在机器人私聊直接发送图片，交给当前选中的空闲终端分析。", muted=True
+        ))
         if not target.get("project_id"):
             elements.extend(self.project_suggestions.elements(
                 settings, user_id, chat_id, target["terminal_id"]

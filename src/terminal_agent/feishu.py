@@ -100,9 +100,10 @@ def parse_command(text: str) -> TaskRequest:
 
 
 class FeishuIngress:
-    def __init__(self, settings: FeishuSettings, store, *, clock=time.time, chat=None):
+    def __init__(self, settings: FeishuSettings, store, *, clock=time.time, chat=None, images=None):
         self.settings, self.store, self.clock = settings, store, clock
         self.chat = chat
+        self.images = images
 
     def _verify(self, body, headers):
         settings = self.settings
@@ -209,7 +210,8 @@ class FeishuIngress:
         try:
             event = payload["event"]
             sender, message = event["sender"], event["message"]
-            if sender.get("sender_type") != "user" or message.get("message_type") != "text":
+            kind = message.get("message_type")
+            if sender.get("sender_type") != "user" or kind not in {"text", "image"}:
                 return {"ignored": True}
             user_id, chat_id = sender["sender_id"]["open_id"], message["chat_id"]
             if chat is None:
@@ -224,6 +226,20 @@ class FeishuIngress:
             ):
                 raise EventError("invalid event identifiers", 400)
             content = json.loads(message["content"])
+            if not isinstance(content, dict):
+                raise ValueError("message content must be an object")
+            if kind == "image":
+                if self.images is None:
+                    return {"ignored": True}
+                return self.images.accept(
+                    self.settings,
+                    user_id,
+                    chat_id,
+                    message.get("chat_type"),
+                    event_id,
+                    message_id,
+                    content.get("image_key"),
+                )
             text = content["text"]
             if not isinstance(text, str):
                 raise ValueError("text required")
@@ -382,7 +398,8 @@ class Notifier:
                 )
                 log.warning(
                     "Feishu response queued for retry bot=%s pending=%s",
-                    self.bot_id, len(self.pending_messages),
+                    self.bot_id,
+                    len(self.pending_messages),
                 )
             else:
                 self.pending_messages.popleft()
@@ -479,6 +496,44 @@ class Notifier:
             files={"image": ("terminal.png", png, "image/png")},
         )
         return data["data"]["image_key"]
+
+    def download_image(self, message_id, image_key):
+        from .feishu_images import MAX_IMAGE_BYTES
+
+        mid, key = quote(message_id, safe=""), quote(image_key, safe="")
+        with self.request_lock:
+            for attempt in range(2):
+                self._ensure_token()
+                with self.client.stream(
+                    "GET",
+                    f"{API_ROOT}/im/v1/messages/{mid}/resources/{key}",
+                    params={"type": "image"},
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    follow_redirects=False,
+                ) as response:
+                    content_type = response.headers.get("content-type", "").split(";", 1)[0]
+                    if (
+                        not response.is_success
+                        or content_type.strip().lower() == "application/json"
+                    ):
+                        response.read()
+                        try:
+                            self._check_token_response(response)
+                        except FeishuAPIError as exc:
+                            if attempt == 0 and (
+                                exc.status_code == 401 or exc.code in {99991663, 99991668}
+                            ):
+                                continue
+                            raise
+                        raise FeishuAPIError(response)
+                    if int(response.headers.get("content-length", "0")) > MAX_IMAGE_BYTES:
+                        raise Conflict("图片超过 10 MB，请缩小后重新发送。")
+                    data = bytearray()
+                    for chunk in response.iter_bytes(chunk_size=65536):
+                        if len(data) + len(chunk) > MAX_IMAGE_BYTES:
+                            raise Conflict("图片超过 10 MB，请缩小后重新发送。")
+                        data.extend(chunk)
+                    return bytes(data)
 
     def _send(self, chat_id, kind, content, uuid):
         self._message(

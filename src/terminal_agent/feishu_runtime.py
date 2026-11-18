@@ -14,6 +14,7 @@ from .config import Settings
 from .feishu import FeishuBusy, FeishuIngress, Notifier
 from .feishu_cards import FeishuCards
 from .feishu_chat import FeishuChat
+from .feishu_images import FeishuImages
 from .feishu_settings import persist_fleet
 from .scheduler import run_worker
 from .storage import Conflict, NotFound
@@ -40,7 +41,8 @@ class FeishuRuntime:
         )
         self.cards = FeishuCards(self.chat, self.enqueue_reply)
         self.chat.cards = self.cards
-        self.ingress = FeishuIngress(settings, store, chat=self.chat)
+        self.images = FeishuImages(self.chat, lock, manager.settings.database_path)
+        self.ingress = FeishuIngress(settings, store, chat=self.chat, images=self.images)
         self.websocket = websocket_factory(self.ingress, lock)
 
     @property
@@ -148,7 +150,9 @@ class FeishuRuntime:
             self.reply_failed = reply_error or not delivered
 
     def _deliver_reply(self, config, message_id, content):
-        if isinstance(content, dict) and "project_suggestions" in content:
+        if isinstance(content, dict) and "incoming_image" in content:
+            self.images.deliver(config, content["incoming_image"], self.notifier)
+        elif isinstance(content, dict) and "project_suggestions" in content:
             self.cards.project_suggestions.deliver(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "project_control" in content:
             self.cards.projects.deliver(config, content, self.notifier)
