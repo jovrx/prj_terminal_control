@@ -1167,6 +1167,14 @@ test('channels retain active task and offline write restrictions', async ({ page
   await page.waitForResponse((response) => response.url().endsWith('/api/tasks?limit=1000'))
   await page.getByRole('button', { name: '渠道', exact: true }).click()
   await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeDisabled()
+  await page.getByText('共用快捷命令', { exact: true }).click()
+  await page.getByLabel('快捷项 1 名称', { exact: true }).fill('任务中编辑')
+  await page.getByRole('button', { name: '保存共用快捷命令', exact: true }).click()
+  await expect(page.getByText('共用快捷命令已保存', { exact: false })).toBeVisible()
+  expect(api.changes[0]).toMatchObject({
+    shortcut_catalogs: { codex: { native: [{ label: '任务中编辑', instruction: '/compact' }] } },
+  })
+  expect(api.tasks[0].status).toBe('RUNNING')
   api.tasks.splice(0)
   await page.waitForResponse((response) => response.url().endsWith('/api/settings'))
   await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeEnabled({
@@ -1176,7 +1184,9 @@ test('channels retain active task and offline write restrictions', async ({ page
   await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeDisabled({
     timeout: 12000,
   })
-  expect(api.changes).toHaveLength(0)
+  await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '保存共用快捷命令', exact: true })).toBeDisabled()
+  expect(api.changes).toHaveLength(1)
 })
 
 test('configure Feishu task reception, keep secrets blank and build terminal message', async ({

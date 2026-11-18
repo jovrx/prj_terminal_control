@@ -56,7 +56,7 @@ def test_parallel_launch_bootstraps_in_project_and_never_replays(repository, boo
     config = Settings(codex_command="custom-codex --profile work", claude_command="custom-claude")
     backend, starts = FakeWindows(), []
     backend.launch_terminal = lambda directory, marker, command=None: starts.append(
-        (directory, command)
+        (directory, command, marker)
     )
     project = store.create_project("Project", str(repository), str(repository))
     manager = Manager(config, store, backend)
@@ -65,6 +65,18 @@ def test_parallel_launch_bootstraps_in_project_and_never_replays(repository, boo
             project["project_id"], "parallel", agent=agent, parallel=True
         )
         assert len(starts) == 1 and starts[0][0] == str(repository)
+        assert result["display_name"] == "并行终端 1"
+        assert starts[0][2].startswith("并行 ")
+        assert starts[0][2] == result["marker"]
+        from terminal_agent.models import RawWindow
+
+        store.sync_windows(
+            [RawWindow(10, 20, "WindowsTerminal.exe", 1, result["marker"], window_token=7)]
+        )
+        associated = store.get_launch("parallel")
+        assert associated["status"] == "opened"
+        assert store.get_terminal(associated["terminal_id"])["display_name"] == "并行终端 1"
+        result = associated
         command = starts[0][1]
         assert command.startswith("custom-" + agent)
         invocation = (

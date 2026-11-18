@@ -116,7 +116,7 @@ def test_shared_shortcuts_apply_to_every_bot_and_are_strict(fleet):
     )
 
 
-def test_active_tasks_guard_every_fleet_configuration_write(fleet):
+def test_active_tasks_guard_connection_configuration_writes(fleet):
     client, _, store, _ = fleet
     bot = add(client)
     store.create_task(
@@ -129,9 +129,36 @@ def test_active_tasks_guard_every_fleet_configuration_write(fleet):
         ("post", BASE + "/bots", {"name": "blocked"}),
         ("patch", path, {"enabled": False}),
         ("delete", path, None),
-        ("patch", BASE + "/shared", {"quick_tasks": []}),
+        ("patch", BASE, {"app_id": "blocked", "quick_tasks": []}),
     ]:
         assert client.request(method, url, headers=AUTH, json=body).status_code == 409
+
+
+@pytest.mark.parametrize("path", [BASE + "/shared", BASE])
+def test_shortcuts_save_during_active_task_without_resetting_runtime(fleet, path):
+    client, settings, store, _ = fleet
+    add(client)
+    task, _ = store.create_task(
+        TaskRequest(
+            agent="codex", terminal_id=store.list_terminals()[0]["terminal_id"], instruction="busy"
+        )
+    )
+    runtimes = client.app.state.feishu_fleet.runtimes
+    previous = {key: runtime.settings for key, runtime in runtimes.items()}
+    for runtime in runtimes.values():
+        runtime.chat.seen["existing-event"] = True
+        runtime.enqueue_reply(runtime.settings, "queued-reply", "pending")
+    catalogs = client.get("/api/settings", headers=AUTH).json()["feishu"]["shortcut_catalogs"]
+    catalogs["codex"]["native"][0]["label"] = "运行中修改"
+    response = client.patch(path, headers=AUTH, json={"shortcut_catalogs": catalogs})
+    assert response.status_code == 200, response.text
+    assert store.get_task(task["task_id"]) == task
+    assert all(bot["shortcut_catalogs"] == catalogs for bot in response.json()["feishu_bots"])
+    for key, runtime in runtimes.items():
+        assert runtime.settings is previous[key]
+        assert "existing-event" in runtime.chat.seen
+        assert runtime.replies.qsize() == 1
+    assert settings.feishu.shortcut_catalogs.model_dump() == catalogs
 
 
 def test_pairing_and_reply_delivery_stay_with_origin_and_revoke_is_local(fleet, monkeypatch):

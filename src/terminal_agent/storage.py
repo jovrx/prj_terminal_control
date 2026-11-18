@@ -591,6 +591,7 @@ class Store:
         directory=None,
         agent=None,
         startup_command="",
+        parallel=False,
     ):
         with self.transaction():
             existing = self._rows(
@@ -618,8 +619,8 @@ class Store:
                     request_id,
                     project_id,
                     directory,
-                    display_name or f"终端 {sequence}",
-                    f"tam-{uuid.uuid4().hex}",
+                    display_name or f"{'并行' if parallel else ''}终端 {sequence}",
+                    f"{'并行 ' if parallel else ''}tam-{uuid.uuid4().hex}",
                     now_iso(),
                     agent,
                     startup_command,

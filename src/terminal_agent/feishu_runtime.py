@@ -236,7 +236,9 @@ class FeishuFleet:
     def change(self, *, bot_id=None, patch=None, create=False, delete=False, shared=False):
         # Match delivery's lock order; persist before touching working connections.
         with self.delivery_guard():
-            self.guard()
+            changes = patch.model_dump(exclude_unset=True, exclude_none=True) if patch else {}
+            if create or delete or not changes or not changes.keys() <= SHARED:
+                self.guard()
             values = self.settings.model_dump()
             if create:
                 values["feishu_bots"].append(
@@ -253,7 +255,6 @@ class FeishuFleet:
                     bot for bot in values["feishu_bots"] if bot["bot_id"] != bot_id
                 ]
             else:
-                changes = patch.model_dump(exclude_unset=True, exclude_none=True)
                 # The legacy singleton route may still edit the common commands.
                 common = {key: changes.pop(key) for key in list(changes) if key in SHARED}
                 if common:

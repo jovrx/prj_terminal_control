@@ -174,6 +174,7 @@ class Manager:
                     directory=directory,
                     agent=agent,
                     startup_command=startup,
+                    parallel=parallel,
                 )
             if new:
                 try:

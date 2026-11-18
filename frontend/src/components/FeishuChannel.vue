@@ -167,7 +167,7 @@ async function remove(bot: FeishuBot) {
         </li>
       </ul>
       <p v-if="hasActiveTasks" class="inline-notice">
-        存在活动任务，请等待完成或取消跟踪后再修改飞书配置。
+        存在活动任务，机器人连接配置暂不可修改；共用快捷命令仍可编辑和保存。
       </p>
       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
     </section>
@@ -189,7 +189,6 @@ async function remove(bot: FeishuBot) {
     <FeishuSharedSettings
       :data="current.feishu"
       :online="online"
-      :has-active-tasks="hasActiveTasks"
       :request="request"
       @saved="saved"
     />

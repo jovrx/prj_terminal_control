@@ -12,7 +12,6 @@ import { message } from '../domain'
 const props = defineProps<{
   data: Preferences['feishu']
   online: boolean
-  hasActiveTasks: boolean
   request: RequestApi
 }>()
 const emit = defineEmits<{ saved: [data: Preferences] }>()
@@ -27,8 +26,9 @@ const shortcutItems = computed(
 const busy = ref(false),
   error = ref(''),
   success = ref(false)
+const locked = computed(() => busy.value || !props.online)
 async function save() {
-  if (busy.value || !props.online || props.hasActiveTasks) return
+  if (locked.value) return
   busy.value = true
   error.value = ''
   success.value = false
@@ -52,11 +52,7 @@ async function save() {
     <details class="feishu-details">
       <summary>共用快捷命令</summary>
       <p class="field-help">所有机器人共用一份命令。保存后重新打开飞书卡片即可使用。</p>
-      <ElForm
-        label-position="top"
-        :disabled="busy || !online || hasActiveTasks"
-        @submit.prevent="save"
-      >
+      <ElForm label-position="top" :disabled="locked" @submit.prevent="save">
         <div class="feishu-message-builder">
           <h4>卡片快捷命令</h4>
           <p class="field-help">
@@ -69,6 +65,7 @@ async function save() {
               <ElSelect
                 id="feishu-shortcut-agent"
                 v-model="shortcutAgent"
+                :disabled="locked"
                 aria-label="快捷项 Agent"
               >
                 <ElOption label="Codex" value="codex" />
@@ -79,6 +76,7 @@ async function save() {
               <ElSelect
                 id="feishu-shortcut-category"
                 v-model="shortcutCategory"
+                :disabled="locked"
                 aria-label="快捷项分类"
               >
                 <ElOption label="原生命令" value="native" />
@@ -93,32 +91,36 @@ async function save() {
             class="form-two-col"
           >
             <ElFormItem :label="`快捷项 ${index + 1} 名称`" :for="`shortcut-label-${index}`">
-              <ElInput :id="`shortcut-label-${index}`" v-model="task.label" maxlength="40" />
+              <ElInput
+                :id="`shortcut-label-${index}`"
+                v-model="task.label"
+                :disabled="locked"
+                maxlength="40"
+              />
             </ElFormItem>
             <ElFormItem :label="`快捷项 ${index + 1} 内容`" :for="`shortcut-content-${index}`">
               <ElInput
                 :id="`shortcut-content-${index}`"
                 v-model="task.instruction"
+                :disabled="locked"
                 type="textarea"
                 :rows="2"
                 maxlength="1000"
               />
-              <ElButton text @click="shortcutItems.splice(index, 1)">删除此快捷项</ElButton>
+              <ElButton text :disabled="locked" @click="shortcutItems.splice(index, 1)"
+                >删除此快捷项</ElButton
+              >
             </ElFormItem>
           </div>
           <ElButton
-            :disabled="shortcutItems.length >= 12"
+            :disabled="locked || shortcutItems.length >= 12"
             @click="shortcutItems.push({ label: '', instruction: '' })"
             >添加快捷项</ElButton
           >
         </div>
         <p v-if="error" class="form-error" role="alert">{{ error }}</p>
         <p v-if="success" class="save-success" role="status">共用快捷命令已保存</p>
-        <ElButton
-          native-type="submit"
-          type="primary"
-          :loading="busy"
-          :disabled="!online || hasActiveTasks"
+        <ElButton native-type="submit" type="primary" :loading="busy" :disabled="locked"
           >保存共用快捷命令</ElButton
         ></ElForm
       >
