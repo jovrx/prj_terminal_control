@@ -1347,10 +1347,7 @@ class FeishuCards:
                 return response(
                     "状态已刷新", self.result_card(settings, user_id, chat_id, context["task_id"])
                 )
-            if operation == "new_task" and (
-                self.store.feishu_terminal(settings.app_id)
-                or self.store.feishu_project(settings.app_id)
-            ):
+            if operation == "new_task" and self.store.feishu_terminal(settings.app_id):
                 return response("已打开终端", self._console(settings, user_id, chat_id))
             target = self._target(context["terminal_id"], context["agent"])
             if operation in {"preset", "new_task", "status"}:
