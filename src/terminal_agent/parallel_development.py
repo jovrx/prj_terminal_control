@@ -114,24 +114,8 @@ def repository_root(directory):
 
 
 def parallel_command(command, directory, agent):
-    root = repository_root(directory)
-    skill = superpowers_skill(agent, directory)
-    prompt = (
-        f"{SESSION_MARKER}。用户已选择使用 Superpowers 进行独立任务的 worktree 并行开发。"
-        f"启动目录：{directory}；Git 主仓库：{root}。"
-        f"先读取并使用 using-superpowers 技能（{skill}），并遵循项目指令。"
-        "当前没有开发需求：只检查技能和 Git 环境，简短确认就绪，然后等待用户输入；"
-        "此初始化步骤不要修改代码、创建 worktree、安装依赖或启动开发服务。"
-        "收到具体需求后按 Superpowers 流程澄清、规划、开发和验证，使用 using-git-worktrees 技能。"
-        f"所有新 worktree 必须放在主仓库内的 {root / '.worktrees'} / <任务名>，"
-        "禁止使用用户目录、项目外目录或在 worktree 内嵌套创建。"
-        "先用 git worktree list 检查当前隔离状态并复用合适的工作区；"
-        "创建前用 git check-ignore 检查 .worktrees/，未忽略时先补充主仓库 .gitignore。"
-        "根据选定提交创建任务分支，主目录未提交修改不会自动带入；不要自动暂存、丢弃或复制这些修改。"
-        "实际代码修改和测试必须在该任务 worktree 内进行，主目录仅用于协调。"
-        "每次会话处理一个独立需求；不在未收到需求时自动拆分任务或启动子 Agent。"
-        "完成后汇报分支、worktree 路径、改动和验证结果，等待用户决定合并或清理；"
-        "不得仅因关闭终端而删除 worktree。若技能无法加载，明确说明并等待，不要声称已经启用。"
-    )
-    # One literal PowerShell argument; paths and prompts cannot expand $ or execute commands.
+    repository_root(directory)
+    superpowers_skill(agent, directory)
+    prompt = "$using-git-worktrees" if agent == "codex" else "/superpowers:using-git-worktrees"
+    # One literal PowerShell argument; the Codex skill's $ must not expand.
     return command + " '" + prompt.replace("'", "''") + "'"

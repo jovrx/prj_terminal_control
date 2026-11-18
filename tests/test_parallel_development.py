@@ -67,10 +67,11 @@ def test_parallel_launch_bootstraps_in_project_and_never_replays(repository, boo
         assert len(starts) == 1 and starts[0][0] == str(repository)
         command = starts[0][1]
         assert command.startswith("custom-" + agent)
-        assert "using-superpowers" in command and "using-git-worktrees" in command
-        assert ".worktrees" in command and "等待" in command
-        assert str(repository).replace("'", "''") in command
-        assert "check-ignore" in command
+        invocation = (
+            "$using-git-worktrees" if agent == "codex" else "/superpowers:using-git-worktrees"
+        )
+        base = "custom-codex --profile work" if agent == "codex" else "custom-claude"
+        assert command == f"{base} '{invocation}'"
         assert not (repository / ".worktrees").exists()
         assert not (repository / ".gitignore").exists()
         assert (
@@ -211,7 +212,7 @@ def test_parallel_callback_only_queues_and_worker_starts_once(
     for _ in range(2):
         cards.terminal_controls.deliver(settings, outgoing[-1][2], notifier, manager)
     assert len(starts) == 1 and starts[0][0] == str(repository)
-    assert "using-superpowers" in starts[0][1]
+    assert "using-git-worktrees" in starts[0][1]
     assert store.list_launches()[0]["agent"] == (agent or "codex")
     assert "等待" in json.dumps(sent, ensure_ascii=False)
     assert not store.list_tasks()
@@ -318,9 +319,7 @@ def test_parallel_bootstrap_is_one_literal_argument(repository, bootstrap):
     )
     value = json.loads(output.read_text(encoding="utf-8-sig"))
     assert value["count"] == 1
-    assert str(repository) in value["prompt"]
-    assert str(bootstrap) in value["prompt"]
-    assert "$test" in value["prompt"]
+    assert value["prompt"] == "$using-git-worktrees"
 
 
 def test_parallel_rejects_project_change_during_environment_check(

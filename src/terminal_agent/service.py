@@ -151,7 +151,9 @@ class Manager:
                     startup = launch_command(self.settings, agent) if agent else ""
                 else:
                     startup = existing[0]["startup_command"]
-                    if parallel != (SESSION_MARKER in startup):
+                    if parallel != (
+                        SESSION_MARKER in startup or "using-git-worktrees" in startup
+                    ):
                         raise Conflict("该创建请求已用于其他启动模式，请重新打开表单。")
             if parallel and not existing:
                 # Git and plugin checks must not hold up sampling or other bot callbacks.
