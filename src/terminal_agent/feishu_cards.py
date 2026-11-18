@@ -390,8 +390,6 @@ class FeishuCards:
                 "该项目当前没有可见终端，请打开或新建终端并分配到此项目。" if project
                 else "当前没有可见终端，请在电脑上打开 Windows Terminal。"
             ))
-        if project:
-            elements.append(row(button("更换绑定项目", token, "change_project")))
         if not project or not rows:
             elements.extend(self.project_suggestions.elements(settings, user_id, chat_id))
         if project_details:
