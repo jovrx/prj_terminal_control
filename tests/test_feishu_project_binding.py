@@ -4,6 +4,7 @@ import pytest
 
 from terminal_agent.feishu_cards import FeishuCards
 from terminal_agent.feishu_chat import FeishuChat
+from terminal_agent.models import Status
 from terminal_agent.storage import Store
 
 from .test_feishu_cards import buttons, click, panel
@@ -67,6 +68,46 @@ def test_multiple_project_terminals_require_selection_and_exclude_other_projects
         settings, "ou_owner", "oc_private", "p2p", "chosen", "om_chosen", "任务：执行"
     )
     assert store.get_task(result["task_id"])["terminal_id"] == second
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_new_tasks_keep_chosen_project_terminal_until_menu_selection(cards_context, restart):
+    store, target, settings, cards, outgoing = cards_context
+    p = project(store, target)
+    second = add_terminal(store)
+    store.assign_project(second, p["project_id"])
+    listing = bind(cards_context)
+    workspace = choose(cards, settings, listing, second)["card"]["data"]
+    click(cards, settings, workspace, "发送任务", form="第一项任务")
+    first = store.list_tasks()[0]
+    for state in (Status.LOCATING, Status.READY, Status.SENDING, Status.COMPLETED):
+        store.transition(first["task_id"], state, "fixture")
+    if restart:
+        chat = FeishuChat(store, lambda *args: outgoing.append(args), lambda: 0.9)
+        cards = FeishuCards(chat, lambda *args: outgoing.append(args))
+        chat.cards = cards
+    for index in range(2):
+        task = store.list_tasks()[0]
+        result = cards.result_card(
+            settings, "ou_owner", "oc_private", task["task_id"], image_key="img_result"
+        )
+        workspace = click(cards, settings, result, "新任务")["card"]["data"]
+        assert "选择此终端" not in [b["text"]["content"] for b in buttons(workspace)]
+        submitted = click(
+            cards, settings, workspace, "发送任务", form=f"后续任务 {index}",
+            event_id=f"followup-{index}",
+        )
+        assert submitted["toast"]["type"] == "success"
+        task = store.list_tasks()[0]
+        assert task["terminal_id"] == second
+        for state in (Status.LOCATING, Status.READY, Status.SENDING, Status.COMPLETED):
+            store.transition(task["task_id"], state, "fixture")
+    context = store, target, settings, cards, outgoing
+    _, listing = menu(context, "terminal_console")
+    assert len([b for b in buttons(listing) if b["text"]["content"] == "选择此终端"]) == 2
+    workspace = choose(cards, settings, listing, target)["card"]["data"]
+    click(cards, settings, workspace, "发送任务", form="切换终端后的任务", event_id="switched")
+    assert store.list_tasks()[0]["terminal_id"] == target
 
 
 def test_empty_project_can_bind_without_exposing_unrelated_terminals(cards_context):
