@@ -779,7 +779,6 @@ class FeishuCards:
                 type="primary_filled",
                 disabled=not available,
             ),
-            form_button("查看状态", token, "status"),
             collapsed("快捷命令与任务", controls),
         ]
         if pool_items or pool_id:
@@ -837,9 +836,10 @@ class FeishuCards:
                 "绑定此项目" if target.get("project_id") else "固定到此机器人",
                 token, "pin_terminal",
             )))
+        if fixed:
+            elements.append(row(button("更换固定终端", token, "change_fixed")))
         elements.append(row(
-            button("更换固定终端", token, "change_fixed") if fixed
-            else button("切换终端", token, "list"),
+            button("查看状态", token, "status"),
             button("最近任务", token, "tasks"),
         ))
         return card("终端操作", elements)

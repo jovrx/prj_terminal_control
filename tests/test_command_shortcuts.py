@@ -87,12 +87,18 @@ def test_category_switch_keeps_draft_and_exposes_configured_tasks(cards_context,
     assert store.list_tasks()[0]["instruction"] == expected
 
 
-def test_status_refresh_keeps_unsubmitted_form_draft(cards_context):
+def test_status_refresh_is_at_bottom_and_keeps_saved_draft(cards_context):
     store, _, settings, cards, _ = cards_context
     content = workspace(cards_context)
-    refreshed = click(cards, settings, content, "查看状态", form="尚未发送的任务草稿")["card"][
+    content = click(cards, settings, content, "常用任务", form="尚未发送的任务草稿")["card"][
         "data"
     ]
+    elements = content["body"]["elements"]
+    assert [b["text"]["content"] for b in buttons(elements[-1])] == ["查看状态", "最近任务"]
+    assert "切换终端" not in [b["text"]["content"] for b in buttons(content)]
+    form = next(element for element in elements if element["tag"] == "form")
+    assert "查看状态" not in [b["text"]["content"] for b in buttons(form)]
+    refreshed = click(cards, settings, content, "查看状态")["card"]["data"]
     assert input_value(refreshed) == "尚未发送的任务草稿"
     assert not store.list_tasks()
 
