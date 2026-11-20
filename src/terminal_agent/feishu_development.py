@@ -2,23 +2,42 @@
 
 import hashlib
 import os
+from datetime import datetime
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import psutil
 
 from .command_catalog import DEVELOPMENT_RESET_COMMAND
 from .development import Development
-from .development_history import MERGE_ACTIONS, record, stop_queued
+from .development_history import MERGE_ACTIONS, project_merges, record, stop_queued
 from .models import STOPPED
 from .storage import Conflict, NotFound
 
 LABELS = {
+    "queued": "已排队",
+    "submitting": "正在提交需求分支",
+    "committed": "正在提交需求分支",
     "pending": "待准备",
-    "preparing": "准备中",
-    "ready": "待确认",
+    "starting_prepare": "正在试合并",
+    "preparing": "正在试合并",
+    "integrated": "正在试合并",
+    "rechecking": "正在运行检查",
+    "checking": "正在运行检查",
+    "ready": "待确认合入",
+    "confirming": "正在确认合入",
     "conflict": "合并冲突",
-    "failed": "准备失败",
+    "failed": "检查或试合并失败",
+    "interrupted": "操作中断",
     "merged": "已合入",
+}
+RUNNING = {
+    "queued", "submitting", "committed", "starting_prepare", "preparing",
+    "integrated", "rechecking", "checking", "confirming",
+}
+RETRY_LABELS = {
+    "prepare": "重新准备合并",
+    "recheck": "修复后重新检查",
+    "confirm": "确认合入",
 }
 
 
@@ -39,8 +58,9 @@ def progress_link(settings, project_id, entry_id):
 
 
 class DevelopmentControls:
-    def __init__(self, cards):
+    def __init__(self, cards, console_settings=None):
         self.cards, self.store = cards, cards.store
+        self.console_settings = console_settings
         self.development = Development(self.store)
 
     def entry(self, terminal_id, token):
@@ -48,6 +68,13 @@ class DevelopmentControls:
 
         if self.development.for_terminal(terminal_id):
             return row(button("开发与合并", token, "development"))
+        return None
+
+    def tools_entry(self, terminal_id, token):
+        from .feishu_cards import button, row
+
+        if self.development.for_terminal(terminal_id):
+            return row(button("需求与会话", token, "development_tools"))
         return None
 
     def _authorized(self, settings, context):
@@ -79,52 +106,55 @@ class DevelopmentControls:
             and linked["workspace_id"] == workspace["workspace_id"]
         )
 
-    def panel(self, settings, user, chat, terminal_id, notice="", page=0):
-        from .feishu_cards import button, card, collapsed, form_button, plain, row, text_block
-
-        w = self.development.for_terminal(terminal_id)
-        if not w:
+    def _workspace_context(self, settings, user, chat, terminal_id, *, prefill=True):
+        workspace = self.development.for_terminal(terminal_id)
+        if not workspace:
             raise Conflict("此终端没有系统管理的开发工作区。")
         name = self.cards._terminal_name(self.store.get_terminal(terminal_id))
-        default_title = self._default_title(w, name, settings.app_id, user, chat)
-        token = self.cards._context(
-            settings,
-            user,
-            chat,
-            kind="development",
-            terminal_id=terminal_id,
-            workspace_id=w["workspace_id"],
-            branch=w["branch"],
-            default_title=default_title,
-            fixed_terminal=self.store.feishu_terminal(settings.app_id),
+        default_title = ""
+        if prefill:
+            default_title = self._default_title(workspace, name, settings.app_id, user, chat)
+        token = self._token(
+            settings, user, chat, terminal_id, workspace, default_title=default_title
         )
         if not self._authorized(settings, self.store.feishu_card(token, self.cards.clock())):
             raise Conflict("项目或固定终端已变化，请重新打开终端列表。")
-        elements = [text_block(notice)] if notice else []
-        elements.extend(
-            [
-                text_block(f"终端：{name}"),
-                text_block(f"合入目标 · {w['target']}", muted=True),
-                {
-                    "tag": "form",
-                    "name": "development_form",
-                    "elements": [
-                        {
-                            "tag": "input",
-                            "name": "development_title",
-                            "max_length": 200,
-                            "required": False,
-                            "label": plain("需求名称（选填）"),
-                            "default_value": default_title,
-                        },
-                        row(
-                            form_button("提交并申请合并", token, "development_submit"),
-                            form_button("开始新需求", token, "development_next"),
-                        ),
-                    ],
-                },
-            ]
+        return workspace, name, default_title, token
+
+    def _token(self, settings, user, chat, terminal_id, workspace, **values):
+        return self.cards._context(
+            settings, user, chat, kind="development", terminal_id=terminal_id,
+            workspace_id=workspace["workspace_id"], branch=workspace["branch"],
+            fixed_terminal=self.store.feishu_terminal(settings.app_id), **values,
         )
+
+    @staticmethod
+    def _title_form(default_title, control):
+        from .feishu_cards import plain, row
+
+        return {
+            "tag": "form",
+            "name": "development_form",
+            "elements": [
+                {
+                    "tag": "input",
+                    "name": "development_title",
+                    "max_length": 200,
+                    "required": False,
+                    "label": plain("需求名称（选填）"),
+                    "default_value": default_title,
+                },
+                row(control),
+            ],
+        }
+
+    def tools(self, settings, user, chat, terminal_id):
+        from .feishu_cards import button, card, form_button, row, text_block
+
+        w, name, _, token = self._workspace_context(
+            settings, user, chat, terminal_id, prefill=False
+        )
+        elements = [text_block(f"终端：{name}")]
         if w["reset_required"]:
             reset_tasks = self.store._rows(
                 "SELECT status FROM tasks WHERE terminal_id=? AND reserved=1 "
@@ -135,15 +165,61 @@ class DevelopmentControls:
                 elements.append(text_block("正在重建新会话，请稍候。"))
             else:
                 elements.append(row(button("重建新会话", token, "development_reset")))
-        requests = self.development.requests(w["workspace_id"])
-        requests.sort(key=lambda r: r["status"] == "merged")
-        pages = max(1, (len(requests) + 4) // 5)
+        else:
+            elements.extend([
+                text_block("从最新本地主分支开始；有依赖时，等依赖的需求合入后再开始。"),
+                self._title_form("", form_button("开始新需求", token, "development_next")),
+            ])
+        elements.append(row(button("返回终端", token, "development_terminal")))
+        return card("需求与会话", elements)
+
+    def panel(self, settings, user, chat, terminal_id, *, page=0, focus=None, submit=False):
+        from .feishu_cards import button, card, collapsed, form_button, row, text_block
+
+        w, name, default_title, token = self._workspace_context(settings, user, chat, terminal_id)
+        entries = project_merges(self.store, w["project_id"], workspace_id=w["workspace_id"])
+        entries.sort(key=lambda entry: entry["status"] == "merged")
+        if focus:
+            index = next((i for i, entry in enumerate(entries) if entry["id"] == focus), None)
+            if index is not None:
+                page = index // 5
+        pages = max(1, (len(entries) + 4) // 5)
         page = min(page, pages - 1)
-        if requests:
-            heading = f"合并申请 · {page + 1}/{pages} 页" if pages > 1 else "合并申请"
-            elements.append(text_block(heading))
-        for r in requests[page * 5 : (page + 1) * 5]:
-            elements.extend(self._merge_request(settings, user, chat, terminal_id, w, r))
+        visible = entries[page * 5 : (page + 1) * 5]
+        current = None
+        if not submit:
+            current = next(
+                (entry for entry in visible if entry["id"] == focus), None
+            ) or next(
+                (entry for entry in visible
+                 if entry["branch"] == w["branch"] and entry["status"] != "merged"), None
+            )
+
+        elements = [text_block(f"终端：{name}", muted=True)]
+        if current:
+            detail = project_merges(self.store, w["project_id"], current["id"])
+            elements.extend(self._request_elements(settings, user, chat, terminal_id, w, detail))
+            if current["status"] not in RUNNING:
+                elements.append(row(button("提交需求更新", token, "development_submit_open")))
+        else:
+            elements.extend([
+                text_block(f"合入目标 · {w['target']}"),
+                self._title_form(
+                    default_title, form_button("提交并申请合并", token, "development_submit")
+                ),
+                text_block("提交工作区改动后，系统会自动试合并并运行检查。", muted=True),
+            ])
+
+        others = [entry for entry in visible if current is None or entry["id"] != current["id"]]
+        completed = []
+        for entry in others:
+            link = self._request_link(token, entry)
+            if entry["status"] == "merged" and not entry["attention"]:
+                completed.append(link)
+            else:
+                elements.append(link)
+        if completed:
+            elements.append(collapsed("已合入历史", completed))
         navigation = []
         if page:
             navigation.append(button("上一页", token, "development_page", page=page - 1))
@@ -151,26 +227,24 @@ class DevelopmentControls:
             navigation.append(button("下一页", token, "development_page", page=page + 1))
         if navigation:
             elements.append(row(*navigation))
-        elements.append(
-            collapsed(
-                "工作区详情",
-                [
-                    text_block(f"工作区：{w['path']}\n当前分支：{w['branch']}"),
-                    text_block(
-                        "提交包含工作区所有未忽略的改动。新需求从最新本地主分支开始。"
-                        "如有依赖，等依赖的需求合入后再开始。\n"
-                        "主分支更新后，可在申请详情里重新准备合并。"
-                        "主目录未提交的改动会自动备份，合入后恢复。\n"
-                        "默认检查 Git 差异中的空白错误。"
-                        "可配置 development_check_commands 运行测试。"
-                    ),
-                ],
-            )
-        )
-        elements.append(
-            row(button("刷新", token, "development"), button("返回终端列表", token, "list"))
-        )
+        elements.append(collapsed(
+            "工作区详情",
+            [text_block(f"工作区：{w['path']}\n当前分支：{w['branch']}")],
+        ))
+        elements.append(row(
+            button("刷新", token, "development_page", page=page, focus=current and current["id"]),
+            button("返回终端", token, "development_terminal"),
+        ))
         return card("开发与合并", elements)
+
+    @staticmethod
+    def _request_link(token, entry):
+        from .feishu_cards import button, row
+
+        label = "需要处理" if entry["attention"] else LABELS[entry["status"]]
+        return row(button(
+            f"{entry['title']} · {label}", token, "development_show", focus=entry["id"]
+        ))
 
     def _default_title(self, workspace, terminal_name, app_id, user_id, chat_id):
         if workspace["title"]:
@@ -192,83 +266,108 @@ class DevelopmentControls:
         name = "".join(c if ord(c) >= 32 else " " for c in terminal_name).strip()
         return f"{name[:100]} · 需求 {workspace['generation']}"
 
-    def _merge_request(self, settings, user, chat, terminal_id, w, request):
+    def _request_elements(self, settings, user, chat, terminal_id, w, entry):
         from .feishu_cards import button, collapsed, row, text_block
 
-        status = request["status"]
-        path = request["integration_path"]
-        details = [text_block(f"分支：{request['branch']}\n提交：{request['source_sha'][:12]}")]
-        if path:
+        status = entry["status"]
+        attention = entry["attention"]
+        path = entry["integration_path"]
+        label = "需要处理" if attention and status != "merged" else LABELS[status]
+        elements = [text_block(f"{entry['title']} · {label}")]
+        target = entry["target"]
+        if status == "merged":
+            updated_at = entry["updated_at"]
+            at = datetime.fromisoformat(updated_at).astimezone() if updated_at else None
+            timestamp = f" · {at:%Y-%m-%d %H:%M}" if at else ""
+            elements.append(text_block(f"合入目标 · {target}{timestamp}", muted=True))
+        elif status == "ready" and not attention:
+            elements.append(text_block(f"检查通过，等待合入 {target}。"))
+        else:
+            elements.append(text_block(f"合入目标 · {target}", muted=True))
+
+        action = None
+        if attention:
+            elements.append(text_block(attention["message"]))
+            action = attention["next_action"]
+        elif status == "ready":
+            action = "confirm"
+        elif status == "conflict":
+            elements.append(text_block("请在集成目录解决冲突并提交，然后重新检查。"))
+            action = "recheck"
+        elif status in {"pending", "failed", "interrupted"}:
+            if not entry["request_id"]:
+                action = "submit"
+            elif path and entry["result_sha"]:
+                elements.append(text_block("请查看检查输出，修复后重新检查。"))
+                action = "recheck"
+            else:
+                action = "prepare"
+        if path and action == "recheck":
+            elements.append(text_block(f"集成目录：{path}"))
+
+        details = [text_block(f"分支：{entry['branch']} → {target}")]
+        if entry["source_sha"]:
+            details.append(text_block(f"需求提交：{entry['source_sha']}"))
+        if entry["result_sha"]:
+            details.append(text_block(f"集成提交：{entry['result_sha']}"))
+        if path and action != "recheck":
             details.append(text_block(f"集成目录：{path}"))
-        if request["detail"]:
-            details.append(text_block("检查与操作记录\n" + request["detail"][-2400:]))
+        latest_event = entry["events"][-1] if entry["events"] else None
+        logs = entry["detail"]
+        if latest_event and (not logs or attention and status != "merged"):
+            logs = latest_event["detail"] or logs
+        if logs:
+            details.append(text_block("检查与操作记录\n" + logs[-2400:]))
 
-        actions = []
-        primary = None
-        if status != "merged":
-            action_token = self.cards._context(
-                settings,
-                user,
-                chat,
-                kind="development",
-                terminal_id=terminal_id,
-                workspace_id=w["workspace_id"],
-                branch=w["branch"],
-                request_id=request["request_id"],
-                expected_result_sha=request["result_sha"],
-                expected_target_sha=request["target_sha"],
-                fixed_terminal=self.store.feishu_terminal(settings.app_id),
+        if action == "submit":
+            token = self._token(settings, user, chat, terminal_id, w)
+            elements.append(
+                row(button("返回提交需求", token, "development_submit_open", type="primary"))
             )
-            if status == "ready":
-                actions.append(button("确认合入", action_token, "development_confirm"))
-            prepare_label = "准备合并" if status == "pending" else "重新准备合并"
-            actions.append(button(prepare_label, action_token, "development_prepare"))
-            if path:
-                recheck = button("修复后重新检查", action_token, "development_recheck")
-                if status == "conflict" or (status == "failed" and request["result_sha"]):
-                    actions.insert(0, recheck)
-                else:
-                    actions.append(recheck)
-            if status != "preparing":
-                primary = actions.pop(0)
-            if actions:
-                details.append(row(*actions))
-
-        elements = [collapsed(f"{request['title']} · {LABELS[status]}", details)]
-        if status == "conflict" and path:
-            elements.append(text_block("展开上方详情查看集成目录，解决冲突并提交后重新检查。"))
-        if request.get("stash_state") == "conflict":
-            elements.append(text_block("主目录改动恢复失败，备份已保留。请展开详情处理。"))
-        if primary:
-            elements.append(row(primary | {"type": "primary"}))
+        elif action:
+            token = self._token(
+                settings, user, chat, terminal_id, w, request_id=entry["request_id"],
+                expected_result_sha=entry["result_sha"], expected_target_sha=entry["target_sha"],
+            )
+            button_label = RETRY_LABELS[action]
+            if action == "prepare" and status == "pending":
+                button_label = "准备合并"
+            elements.append(
+                row(button(button_label, token, f"development_{action}", type="primary"))
+            )
+            if action == "recheck" or (action == "confirm" and not attention):
+                details.append(row(button("重新准备合并", token, "development_prepare")))
+        elements.append(collapsed("合并详情", details))
         return elements
 
     def handle(self, settings, header, event, context, token, operation):
-        from .feishu_cards import response
+        from .feishu_cards import button, card, response, row, text_block
 
-        if operation == "development":
-            return response(
-                "开发状态已刷新",
-                self.panel(
-                    settings, context["user_id"], context["chat_id"], context["terminal_id"]
-                ),
-            )
-        if operation == "development_page":
-            if context["kind"] != "development" or not self._authorized(settings, context):
+        if operation in {"development", "development_tools", "development_terminal",
+                         "development_page", "development_show", "development_submit_open"}:
+            is_entry = operation in {"development", "development_tools"}
+            if not is_entry and (
+                context["kind"] != "development" or not self._authorized(settings, context)
+            ):
                 raise Conflict("开发卡片已过期，请重新打开。")
-            page = event["action"]["value"].get("page")
-            if type(page) is not int or page < 0:
-                raise ValueError("invalid development page")
-            return response(
-                "合并申请已翻页",
-                self.panel(
-                    settings,
-                    context["user_id"],
-                    context["chat_id"],
-                    context["terminal_id"],
-                    page=page,
-                ),
-            )
+            args = (settings, context["user_id"], context["chat_id"], context["terminal_id"])
+            if operation == "development_tools":
+                content = self.tools(*args)
+            elif operation == "development_terminal":
+                target = self.store.get_terminal(context["terminal_id"])
+                content = self.cards._workspace(*args[:3], target)
+            else:
+                values = event["action"].get("value") or {}
+                page = values.get("page", 0)
+                focus = values.get("focus")
+                if type(page) is not int or page < 0:
+                    raise ValueError("invalid development navigation")
+                if focus is not None and not isinstance(focus, str):
+                    raise ValueError("invalid selected merge")
+                content = self.panel(
+                    *args, page=page, focus=focus, submit=operation == "development_submit_open"
+                )
+            return {"card": {"type": "raw", "data": content}}
         if not operation or not operation.startswith("development_"):
             return None
         action = operation.removeprefix("development_")
@@ -329,6 +428,16 @@ class DevelopmentControls:
                     record(self.store, operation_id, "queued")
                     if self.cards.send(settings, message_id, payload) is False:
                         raise Conflict("飞书配置已变化，请重新打开卡片后重试。")
+            if inserted and self.console_settings:
+                w = self.development.workspace(context["workspace_id"])
+                entry_id = context.get("request_id") or operation_id
+                content = card("合并进度", [
+                    text_block("已排队，处理后会发送结果。"),
+                    text_block(f"合入目标 · {w['target']}", muted=True),
+                    progress_link(self.console_settings(), w["project_id"], entry_id),
+                    row(button("返回开发与合并", token, "development")),
+                ])
+                return response("合并操作已排队", content)
         else:
             self.cards.send(settings, message_id, payload)
         return response("开发操作已排队，处理后会发送结果。")
@@ -355,7 +464,7 @@ class DevelopmentControls:
             if not guard():
                 stop_queued(self.store, progress_id, "开发操作已过期或授权已变化。")
                 return
-            result = manager.development_action(
+            manager.development_action(
                 context["workspace_id"],
                 context["operation"],
                 context["operation_id"],
@@ -367,28 +476,29 @@ class DevelopmentControls:
                 expected_target_sha=context.get("expected_target_sha"),
                 feishu_origin={key: context[key] for key in ("app_id", "user_id", "chat_id")},
             )
-            notice = ""
-            if result.get("status"):
-                notice = "合并状态：" + LABELS[result["status"]]
-            content = self.panel(
-                settings, context["user_id"], context["chat_id"], context["terminal_id"], notice
-            )
+            content = None
         except (Conflict, NotFound, OSError, ValueError) as exc:
             stop_queued(self.store, progress_id, str(exc))
             content = card("开发操作未完成", [text_block(str(exc))])
-        if self._authorized(settings, context):
-            if progress_id:
-                workspace = self.development.workspace(context["workspace_id"])
-                operation = self.store._rows(
-                    "SELECT request_id FROM development_operations WHERE operation_id=?",
-                    (progress_id,),
-                )[0]
-                content["body"]["elements"].insert(
-                    1, progress_link(
-                        manager.settings, workspace["project_id"],
-                        operation["request_id"] or progress_id,
-                    ),
-                )
-            notifier.send_card(
-                context["chat_id"], content, uuid="development:" + context["operation_id"]
-            )
+        if not self._authorized(settings, context):
+            return
+
+        args = (settings, context["user_id"], context["chat_id"], context["terminal_id"])
+        if progress_id:
+            from .feishu_cards import button, row
+
+            w = self.development.workspace(context["workspace_id"])
+            entry = project_merges(self.store, w["project_id"], progress_id)
+            if entry:
+                elements = self._request_elements(*args, w, entry)
+                token = self._token(*args, w)
+                elements.extend([
+                    progress_link(manager.settings, w["project_id"], entry["id"]),
+                    row(button("返回开发与合并", token, "development")),
+                ])
+                content = card("合并进度", elements)
+        if content is None:
+            content = self.tools(*args)
+        notifier.send_card(
+            context["chat_id"], content, uuid="development:" + context["operation_id"]
+        )

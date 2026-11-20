@@ -28,6 +28,7 @@ def managed(cards_context, development):
     manager = Manager(
         Settings(completion_stable_samples=2, completion_quiet_seconds=0), store, FakeWindows()
     )
+    cards.development.console_settings = lambda: manager.settings
     manager.backend.windows = [raw_window(store.get_terminal(terminal_id))]
     w = manager.development.create(project, "managed", "codex")
     store.reserve_launch(
@@ -50,6 +51,12 @@ def managed(cards_context, development):
 def development_panel(context):
     _, terminal_id, settings, cards, _ = context
     return cards.development.panel(settings, "ou_owner", "oc_private", terminal_id)
+
+
+def session_tools(context):
+    store, terminal_id, settings, cards, _ = context
+    terminal = cards._workspace(settings, "ou_owner", "oc_private", store.get_terminal(terminal_id))
+    return click(cards, settings, terminal, "需求与会话")["card"]["data"]
 
 
 def title_input(panel):
@@ -88,11 +95,9 @@ def test_feishu_prefills_and_submits_requirement_title(cards_context, managed, f
 def test_feishu_next_requirement_does_not_inherit_prefilled_title(cards_context, managed):
     manager, w, _ = managed
     _, _, settings, cards, outgoing = cards_context
-    panel = development_panel(cards_context)
-    click(
-        cards, settings, panel, "开始新需求",
-        fields={"development_title": title_input(panel)["default_value"]},
-    )
+    panel = session_tools(cards_context)
+    assert title_input(panel)["default_value"] == ""
+    click(cards, settings, panel, "开始新需求")
     notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert manager.development.workspace(w["workspace_id"])["title"] == ""
@@ -116,7 +121,7 @@ def test_feishu_commit_prepare_confirm_and_replay(cards_context, managed):
     elements = sent[-1]["body"]["elements"]
     request_details = next(
         element for element in elements
-        if element.get("header", {}).get("title", {}).get("content") == "feature · 待确认"
+        if element.get("header", {}).get("title", {}).get("content") == "合并详情"
     )
     assert request_details["expanded"] is False
     assert "git diff --check" in json.dumps(request_details["elements"], ensure_ascii=False)
@@ -145,11 +150,18 @@ def test_project_merge_timeline_tracks_feishu_submission_and_confirmation(cards_
     notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append(content))
 
     with TestClient(app) as client:
-        click(cards, settings, development_panel(cards_context), "提交并申请合并")
+        queued_card = click(cards, settings, development_panel(cards_context), "提交并申请合并")
         assert client.get(endpoint).status_code == 401
         pending = client.get(endpoint, headers=auth).json()[0]
         assert pending["status"] == "queued" and pending["request_id"] is None
         assert pending["branch"] == w["branch"]
+        queued_link = next(
+            b for b in buttons(queued_card["card"]["data"])
+            if b["text"]["content"] == "查看合并进度"
+        )
+        assert queued_link["behaviors"][0]["default_url"].endswith(
+            f"?mergeProject={w['project_id']}&merge={pending['id']}#terminals"
+        )
         payload = outgoing[-1][2]
         for _ in range(2):
             cards.development.deliver(settings, payload, notifier, manager)
@@ -210,10 +222,36 @@ def test_failed_check_output_survives_successful_recheck(cards_context, managed)
     ]
 
 
+def test_confirm_after_target_moves_shows_reprepare_on_both_surfaces(cards_context, managed):
+    manager, w, root = managed
+    store, _, settings, cards, outgoing = cards_context
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append(content))
+    click(cards, settings, development_panel(cards_context), "提交并申请合并")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    assert not any(e["tag"] == "form" for e in sent[-1]["body"]["elements"])
+
+    git(root, "commit", "--allow-empty", "-m", "advance target")
+    click(cards, settings, sent[-1], "确认合入")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    actions = {b["text"]["content"] for b in buttons(sent[-1]) if b.get("type") == "primary"}
+    assert actions == {"重新准备合并"}
+    assert "主分支已变化" in json.dumps(sent[-1], ensure_ascii=False)
+
+    request_id = manager.development.requests(w["workspace_id"])[0]["request_id"]
+    progress = project_merges(store, w["project_id"], request_id)
+    assert progress["attention"]["next_action"] == "prepare"
+    assert "主分支已变化" in progress["attention"]["message"]
+    click(cards, settings, sent[-1], "重新准备合并")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    assert not project_merges(store, w["project_id"], request_id)["attention"]
+
+
 def test_next_requirement_reuses_terminal_queues_reset_and_snapshots_tasks(cards_context, managed):
     manager, w, root = managed
     store, terminal_id, settings, cards, outgoing = cards_context
-    form = development_panel(cards_context)
+    form = session_tools(cards_context)
     click(cards, settings, form, "开始新需求", fields={"development_title": "next"})
     payload = outgoing[-1][2]
     notifier = SimpleNamespace(send_card=lambda *a, **kw: None)
@@ -282,7 +320,7 @@ def test_interrupted_new_requirement_exposes_reset_and_blocks_old_context(cards_
     current = manager.development.next_requirement(w["workspace_id"], "interrupted")
     with pytest.raises(Conflict, match="重建新会话"):
         store.create_task(TaskRequest(terminal_id=terminal_id, agent="codex", instruction="work"))
-    form = development_panel(cards_context)
+    form = session_tools(cards_context)
     click(cards, settings, form, "重建新会话")
     cards.development.deliver(
         settings, outgoing[-1][2], SimpleNamespace(send_card=lambda *a, **kw: None), manager
@@ -300,7 +338,7 @@ def test_new_requirement_notifies_feishu_when_new_session_is_ready(cards_context
         send_card=lambda chat, content, **kw: sent.append((chat, content)),
         upload_image=lambda png: "img_test",
     )
-    click(cards, settings, development_panel(cards_context), "开始新需求")
+    click(cards, settings, session_tools(cards_context), "开始新需求")
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert len(sent) == 1 and "可以发送新需求" not in json.dumps(sent[0], ensure_ascii=False)
     assert "重建新会话" not in {b["text"]["content"] for b in buttons(sent[0][1])}
@@ -328,7 +366,7 @@ def test_new_requirement_notifies_feishu_when_new_session_is_ready(cards_context
 def test_failed_reset_can_be_retried_without_allowing_an_old_context(cards_context, managed):
     manager, w, _ = managed
     store, terminal_id, settings, cards, outgoing = cards_context
-    click(cards, settings, development_panel(cards_context), "开始新需求")
+    click(cards, settings, session_tools(cards_context), "开始新需求")
     notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     task_id = store.list_tasks()[0]["task_id"]
@@ -337,7 +375,7 @@ def test_failed_reset_can_be_retried_without_allowing_an_old_context(cards_conte
     with pytest.raises(Conflict, match="重建新会话"):
         store.create_task(TaskRequest(terminal_id=terminal_id, agent="codex", instruction="work"))
     branch = manager.development.workspace(w["workspace_id"])["branch"]
-    click(cards, settings, development_panel(cards_context), "重建新会话")
+    click(cards, settings, session_tools(cards_context), "重建新会话")
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     retry = next(t for t in store.list_tasks() if t["status"] == Status.RECEIVED)
     assert retry["instruction"] == "/clear"
@@ -402,11 +440,11 @@ def test_running_workspace_operation_rejects_another(cards_context, managed):
     assert manager.development.workspace(w["workspace_id"])["branch"] == w["branch"]
 
 
-def test_old_pending_requests_are_accessible_with_paging(cards_context, managed, monkeypatch):
+def test_old_pending_requests_are_accessible_with_paging(cards_context, managed):
     import json
 
     _, w, _ = managed
-    _, terminal_id, settings, cards, _ = cards_context
+    store, terminal_id, settings, cards, _ = cards_context
     requests = [
         dict(
             request_id=str(i),
@@ -421,11 +459,20 @@ def test_old_pending_requests_are_accessible_with_paging(cards_context, managed,
         )
         for i in range(12)
     ]
-    monkeypatch.setattr(cards.development.development, "requests", lambda _: requests.copy())
+    store.db.executemany(
+        "INSERT INTO development_merges "
+        "(request_id,workspace_id,root,target,branch,source_sha,title,status) "
+        "VALUES (? ,?, ?, ?, ?, ?, ?, ?)",
+        [
+            (r["request_id"], w["workspace_id"], w["root"], w["target"], r["branch"],
+             r["source_sha"], r["title"], r["status"])
+            for r in requests
+        ],
+    )
     first = development_panel(cards_context)
-    assert "requirement-6" in json.dumps(first, ensure_ascii=False)
+    assert "requirement-11" in json.dumps(first, ensure_ascii=False)
     response = click(cards, settings, first, "下一页")
-    assert "requirement-11" in json.dumps(response, ensure_ascii=False)
+    assert "requirement-6" in json.dumps(response, ensure_ascii=False)
     assert "上一页" in json.dumps(response, ensure_ascii=False)
     assert (
         cards.development.development.for_terminal(terminal_id)["workspace_id"] == w["workspace_id"]
