@@ -244,13 +244,13 @@ def screenshot_error(exc, *, uploading):
 
 
 class FeishuCards:
-    def __init__(self, chat, send, *, clock=time.time):
+    def __init__(self, chat, send, *, clock=time.time, console_settings=None):
         self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
         self.terminal_controls = TerminalControls(self)
         self.resume = ResumeControls(self)
         from .feishu_development import DevelopmentControls
 
-        self.development = DevelopmentControls(self)
+        self.development = DevelopmentControls(self, console_settings)
         self.projects = FeishuProjectControls(self)
         self.project_suggestions = FeishuProjectSuggestions(self)
 
@@ -320,6 +320,8 @@ class FeishuCards:
                 button("分配项目", token, "open_assign_project"),
             )
         )
+        if development_tools := self.development.tools_entry(target["terminal_id"], token):
+            controls.append(development_tools)
         protected_controls = []
         # Closing protection and recovery must remain visible outside the collapsed area.
         if not self.store.closing_terminal(target["terminal_id"]):

@@ -28,18 +28,46 @@ def stop_queued(store, operation_id, message, *, status="failed"):
             record(store, operation_id, status, message)
 
 
-def project_merges(store, project_id, entry_id=None):
+def _progress(row):
+    error = row.pop("operation_error")
+    row["attention"] = None
+    if row["stash_state"] == "conflict":
+        row["attention"] = {
+            "message": "主目录改动恢复失败，备份已保留。请在主目录处理。",
+            "next_action": None,
+        }
+    elif error and row["status"] != "merged":
+        action = row["last_action"]
+        if "主分支已变化" in error:
+            next_action, message = "prepare", "主分支已变化，请重新准备合并。"
+        elif "主分支所在终端仍在执行任务或被占用" in error:
+            next_action, message = "confirm", "主分支所在终端仍被占用，请等待空闲后再确认合入。"
+        elif "集成提交已变化" in error:
+            next_action, message = "recheck", "集成提交已变化，请重新检查。"
+        else:
+            next_action = action if row["request_id"] or action == "submit" else None
+            if row["request_id"] and next_action == "submit":
+                next_action = "prepare"
+            message = error.splitlines()[0].strip() if error.strip() else "操作未完成。"
+            if len(message) > 180:
+                message = "操作未完成，请查看操作记录。"
+        row["attention"] = {"message": message, "next_action": next_action}
+    return row
+
+
+def project_merges(store, project_id, entry_id=None, *, workspace_id=None):
     # An operation is shown on its own until a Git submission gives it a request ID.
     sql = """
         WITH entries AS (
             SELECT m.request_id AS id, m.request_id, m.workspace_id, m.title, m.branch,
-                   m.target, m.source_sha, m.result_sha, m.integration_path, m.attempt, m.detail,
-                   m.status, m.rowid AS position
+                   m.target, m.source_sha, m.target_sha, m.result_sha, m.integration_path,
+                   m.attempt, m.detail,
+                   m.status, m.stash_state, m.rowid AS position
             FROM development_merges m JOIN development_workspaces w USING (workspace_id)
             WHERE w.project_id=?
             UNION ALL
             SELECT o.operation_id, NULL, o.workspace_id, o.title, o.branch, w.target,
-                   NULL, NULL, NULL, 0, o.detail, o.status, o.rowid
+                   NULL, NULL, NULL, NULL, 0, o.detail, o.status, NULL, o.rowid
             FROM development_operations o JOIN development_workspaces w USING (workspace_id)
             WHERE w.project_id=? AND o.branch IS NOT NULL AND o.request_id IS NULL
         ), latest AS (
@@ -49,22 +77,27 @@ def project_merges(store, project_id, entry_id=None):
             WHERE w.project_id=?
             GROUP BY COALESCE(o.request_id, o.operation_id)
         )
-        SELECT en.id,en.request_id,en.title,en.branch,en.target,en.source_sha,en.result_sha,
+        SELECT en.id,en.request_id,en.title,en.branch,en.target,en.source_sha,en.target_sha,
+               en.result_sha,
                en.integration_path,en.attempt,CASE WHEN ? THEN en.detail ELSE '' END AS detail,
                CASE WHEN o.status IN ('queued','running') OR en.request_id IS NULL
                     THEN COALESCE(e.stage,en.status)
                     WHEN en.status='preparing' AND e.stage IN ('failed','interrupted')
                     THEN e.stage ELSE en.status END AS status,
-               e.at AS updated_at
+               e.at AS updated_at, en.stash_state, o.action AS last_action,
+               CASE WHEN o.status IN ('failed','interrupted') THEN e.detail ELSE '' END
+                   AS operation_error
         FROM entries en LEFT JOIN latest l ON l.id=en.id
         LEFT JOIN development_merge_events e ON e.id=l.event_id
         LEFT JOIN development_operations o ON o.operation_id=e.operation_id
     """
     params = (project_id, project_id, project_id, entry_id is not None)
     if entry_id is None:
-        return store._rows(
-            sql + " ORDER BY l.event_id DESC, en.position DESC", params
-        )
+        if workspace_id is not None:
+            sql += " WHERE en.workspace_id=?"
+            params += (workspace_id,)
+        rows = store._rows(sql + " ORDER BY l.event_id DESC, en.position DESC", params)
+        return [_progress(row) for row in rows]
     with store.transaction():
         rows = store._rows(sql + " WHERE en.id=?", (*params, entry_id))
         if not rows:
@@ -83,4 +116,4 @@ def project_merges(store, project_id, entry_id=None):
             "WHERE COALESCE(o.request_id,o.operation_id)=? ORDER BY e.id",
             (entry["id"],),
         )
-        return entry
+        return _progress(entry)

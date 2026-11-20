@@ -414,9 +414,7 @@ async function login(page: Page) {
   await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
 }
 
-test('Feishu merge link opens the selected project timeline and refreshes its progress', async ({
-  page,
-}) => {
+test('Feishu merge link follows a queued request and keeps logs collapsed', async ({ page }) => {
   const state = await backend(page)
   state.projects.push(
     { project_id: 'other', name: '其他项目', directory: 'C:/other' },
@@ -438,11 +436,16 @@ test('Feishu merge link opens the selected project timeline and refreshes its pr
     status: 'checking',
     updated_at: at,
   }
-  await page.route(endpoint, (route) => route.fulfill({ json: [entry] }))
-  await page.route(`${endpoint}/request-1`, (route) =>
+  let queued = true
+  const queuedEntry = { ...entry, id: 'op-1', request_id: null, status: 'queued' }
+  const mergedEntry = { ...entry, id: 'old-request', title: '过去的申请', status: 'merged' }
+  await page.route(endpoint, (route) =>
+    route.fulfill({ json: [queued ? queuedEntry : entry, mergedEntry] }),
+  )
+  await page.route(`${endpoint}/op-1`, (route) =>
     route.fulfill({
       json: {
-        ...entry,
+        ...(queued ? queuedEntry : entry),
         events: [
           { id: 1, operation_id: 'op-1', action: 'submit', at, stage: 'queued', detail: '' },
           {
@@ -457,16 +460,32 @@ test('Feishu merge link opens the selected project timeline and refreshes its pr
       },
     }),
   )
-  await page.goto('/?mergeProject=merge-project&merge=request-1#terminals')
+  await page.goto('/?mergeProject=merge-project&merge=op-1#terminals')
   await page.getByLabel('访问令牌').fill('browser-test-token')
   await page.getByRole('button', { name: '进入控制台' }).click()
   await expect(page.getByRole('heading', { name: '合并项目' })).toBeVisible()
   const detail = page.getByRole('article', { name: '合并详情' })
   await expect(detail.getByRole('heading', { name: '改进登录流程' })).toBeVisible()
+  const current = detail.getByLabel('当前状态')
+  await expect(current.getByText('已排队', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: /过去的申请/ })).toBeHidden()
+  queued = false
+  await expect(current.getByText('正在运行检查', { exact: true })).toBeVisible()
+  await expect(detail.getByText('npm test', { exact: true })).toBeHidden()
+  await detail.getByText('操作记录', { exact: true }).click()
   await expect(detail.getByText('npm test', { exact: true })).toBeVisible()
   entry.status = 'ready'
   await expect(detail.getByText('npm test: exit 0', { exact: true })).toBeVisible()
-  await expect(detail.getByText('检查已通过，在飞书卡片点击「确认合入」。')).toBeVisible()
+  await expect(detail.getByText('在飞书卡片点击「确认合入」。')).toBeVisible()
+  Object.assign(entry, {
+    attention: { message: '主分支已变化，请重新准备合并。', next_action: 'prepare' },
+  })
+  await expect(current.getByText('主分支已变化，请重新准备合并。')).toBeVisible()
+  await expect(detail.getByText('试合并并检查', { exact: true })).toHaveAttribute(
+    'aria-current',
+    'step',
+  )
+  await expect(detail.getByText('在飞书卡片点击「确认合入」。')).toBeHidden()
 })
 
 test('verified terminal draft allows replacement through the task dialog', async ({ page }) => {

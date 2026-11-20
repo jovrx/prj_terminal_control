@@ -40,7 +40,9 @@ class FeishuRuntime:
         self.chat = FeishuChat(
             store, self.enqueue_reply, lambda: manager.settings.minimum_confidence
         )
-        self.cards = FeishuCards(self.chat, self.enqueue_reply)
+        self.cards = FeishuCards(
+            self.chat, self.enqueue_reply, console_settings=lambda: manager.settings
+        )
         self.chat.cards = self.cards
         self.images = FeishuImages(self.chat, lock, manager.settings.database_path)
         self.ingress = FeishuIngress(settings, store, chat=self.chat, images=self.images)
