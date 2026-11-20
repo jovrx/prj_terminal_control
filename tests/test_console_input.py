@@ -257,17 +257,35 @@ def test_draft_is_cleared_and_verified_empty_before_new_text_is_written():
     assert api.events[-2].vk == 13
 
 
-def test_placeholder_text_at_start_is_cleared_before_new_text():
+@pytest.mark.parametrize("effort", ["default", "high"])
+@pytest.mark.parametrize("newline,padding", [("\n", ""), ("\r\n", " " * 30)])
+def test_placeholder_text_at_start_is_cleared_before_new_text(effort, newline, padding):
     api, backend = Console(), Backend()
-    text = "› Ask Codex to do anything\nGPT-6.1-Sol high · D:\\work"
-    original = Screen(text=text, cursor_offset=2)
-    empty = Screen(text=text, cursor_offset=2)
-    typed = Screen(text="› new\nGPT-6.1-Sol high · D:\\work", cursor_offset=5)
-    backend.screens = [original, empty, typed]
+
+    def screen(value, cursor):
+        text = newline.join(
+            line + padding
+            for line in [
+                "  >_ OpenAI Codex (v0.170.0)",
+                "",
+                "› " + value,
+                "",
+                f"  gpt-6.1-sol {effort} · D:\\work",
+                "  ← for agents · ? for shortcuts    ⚠ 3 warnings · f2 to view",
+            ]
+        )
+        return Screen(text=text, cursor_offset=text.index("› ") + 2 + cursor)
+
+    original = screen("Ask Codex to do anything", 0)
+    backend.screens = [original, original, screen("new", 3)]
     probe.inject(
         WINDOW, "new", probe.screen_digest(original), 0, backend, api, sleep=lambda _: None
     )
-    assert api.events[0].vk == 8
+    first_text = next(i for i, event in enumerate(api.events) if event.char == ord("n"))
+    assert first_text > 0
+    assert all(event.vk in {8, 0x2E} for event in api.events[:first_text])
+    assert [event.char for event in api.events[first_text:-2]] == [110, 101, 119]
+    assert [(event.vk, event.down) for event in api.events[-2:]] == [(13, True), (13, False)]
 
 
 def test_custom_identity_rules_are_used_to_clear_draft_before_new_input():
