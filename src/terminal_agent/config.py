@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
+from .command_catalog import CATEGORIES, SOURCE_CATEGORIES
 from .detector import DEFAULT_RULES
 
 
@@ -17,6 +18,7 @@ class QuickTask(BaseModel):
 
 class Shortcut(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     label: str = Field(min_length=1, max_length=40)
     instruction: str = Field(min_length=1, max_length=1000)
 
@@ -26,6 +28,36 @@ class ShortcutGroups(BaseModel):
     native: list[Shortcut] = Field(max_length=12)
     tasks: list[Shortcut] = Field(max_length=12)
     git: list[Shortcut] = Field(max_length=12)
+    category_order: list[Literal["favorites", "native", "tasks", "git"]] = Field(
+        default_factory=lambda: list(CATEGORIES), min_length=4, max_length=4
+    )
+    favorites: list[str] | None = Field(default=None, max_length=12)
+
+    @model_validator(mode="after")
+    def validate_favorites(self):
+        if set(self.category_order) != set(CATEGORIES):
+            raise ValueError("命令分类必须各出现一次")
+        ids = set()
+        for category in SOURCE_CATEGORIES:
+            for index, item in enumerate(getattr(self, category)):
+                if item.id is None:
+                    item.id = f"{category}-{index}"
+                if item.id in ids:
+                    raise ValueError("快捷命令 ID 不能重复")
+                ids.add(item.id)
+        if self.favorites is None:
+            self.favorites = [
+                item.id
+                for items, label in (
+                    (self.native, "/status 会话状态"),
+                    (self.tasks, "运行测试"),
+                    (self.git, "git status 查看状态"),
+                )
+                if (item := next((entry for entry in items if entry.label == label), None))
+            ]
+        if len(set(self.favorites)) != len(self.favorites) or not set(self.favorites) <= ids:
+            raise ValueError("常用命令必须引用不重复的现有快捷项")
+        return self
 
 
 class ShortcutCatalogs(BaseModel):

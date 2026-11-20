@@ -1,6 +1,7 @@
 """Small agent-specific shortcut lists and native command classification."""
 
-CATEGORIES = {"native": "原生命令", "tasks": "常用任务", "git": "Git"}
+CATEGORIES = {"favorites": "常用命令", "native": "原生命令", "tasks": "常用任务", "git": "Git"}
+SOURCE_CATEGORIES = ("native", "tasks", "git")
 DEVELOPMENT_RESET_COMMAND = "/clear"
 NATIVE = {
     "codex": [
@@ -40,39 +41,54 @@ def resets_context(instruction):
 
 
 def editable_catalogs(settings):
-    configured = settings.shortcut_catalogs
-    if configured is not None:
-        return configured.model_dump() if hasattr(configured, "model_dump") else configured
+    if settings.shortcut_catalogs is not None:
+        return settings.shortcut_catalogs.model_dump()
+    quick_tasks = [task.model_dump() for task in settings.quick_tasks]
     return {
-        agent: {
-            category: [
-                {"label": item["label"], "instruction": item["instruction"]} for item in items
-            ]
-            for category, items in shortcut_catalog(
-                agent, [task.model_dump() for task in settings.quick_tasks]
-            ).items()
-        }
+        agent: _editable_group(_builtin_catalog(agent, quick_tasks))
         for agent in NATIVE
     }
+
+
+def _editable_group(source):
+    from .config import ShortcutGroups
+
+    return ShortcutGroups.model_validate({
+        category: [
+            {"label": item["label"], "instruction": item["instruction"]} for item in items
+        ]
+        for category, items in source.items()
+    }).model_dump()
+
+
+def _card_shortcuts(items):
+    shortcuts = []
+    for index, item in enumerate(items):
+        reset = resets_context(item["instruction"])
+        shortcuts.append({**item, "reset": reset, "more": index >= 4 and not reset})
+    return shortcuts
 
 
 def shortcut_catalog(agent, quick_tasks, configured=None):
     if agent not in NATIVE:
         return {category: [] for category in CATEGORIES}
-    if configured is not None:
-        configured = configured.model_dump() if hasattr(configured, "model_dump") else configured
-        return {
-            category: [
-                {
-                    "label": item["label"],
-                    "instruction": item["instruction"],
-                    "reset": resets_context(item["instruction"]),
-                    "more": index >= 4 and not resets_context(item["instruction"]),
-                }
-                for index, item in enumerate(items)
-            ]
-            for category, items in configured[agent].items()
+    if configured is None:
+        source = _builtin_catalog(agent, quick_tasks)
+        group = _editable_group(source)
+    else:
+        group = getattr(configured, agent).model_dump()
+        source = {
+            category: _card_shortcuts(group[category])
+            for category in SOURCE_CATEGORIES
         }
+    by_id = {
+        item["id"]: item for category in SOURCE_CATEGORIES for item in group[category]
+    }
+    source["favorites"] = _card_shortcuts(by_id[item_id] for item_id in group["favorites"])
+    return {category: source[category] for category in group["category_order"]}
+
+
+def _builtin_catalog(agent, quick_tasks):
     native = [
         {
             "label": f"{command} {label}",

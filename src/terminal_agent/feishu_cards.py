@@ -690,7 +690,7 @@ class FeishuCards:
         *,
         default="",
         task_id="",
-        category="native",
+        category="favorites",
         submission_token="",
         catalog=None,
         pool_id=None,
@@ -701,6 +701,8 @@ class FeishuCards:
             if catalog is not None
             else shortcut_catalog(target["agent"], quick_tasks, settings.shortcut_catalogs)
         )
+        if category not in catalog:
+            category = next(iter(catalog))
         shortcuts = catalog[category]
         pool_items = self.store.list_task_pool(terminal_id=target["terminal_id"])
         if pool_id and pool_id not in {item["pool_id"] for item in pool_items}:
@@ -758,17 +760,17 @@ class FeishuCards:
             )
         controls = [
             text_block("点击快捷项立即发送；清空会话命令需确认。", muted=True),
-            row(
-                *[
+            *actions(
+                *(
                     form_button(
-                        label,
+                        CATEGORIES[key],
                         token,
                         "category",
                         f"_{index}",
                         type="primary" if key == category else "default",
                     )
-                    for index, (key, label) in enumerate(CATEGORIES.items())
-                ]
+                    for index, key in enumerate(catalog)
+                )
             ),
         ]
         quick = [
@@ -776,6 +778,12 @@ class FeishuCards:
             for index, item in enumerate(shortcuts)
             if not item.get("more") and not item.get("reset")
         ]
+        if not shortcuts:
+            controls.append(text_block(
+                "在后台共用快捷命令中勾选常用命令。"
+                if category == "favorites" else "此分类暂无快捷项。",
+                muted=True,
+            ))
         controls.extend(actions(*quick))
         more = [
             (str(index), item["label"]) for index, item in enumerate(shortcuts) if item.get("more")
@@ -784,7 +792,7 @@ class FeishuCards:
             controls.append(
                 row(
                     select(
-                        "more_command", "更多命令" if category == "native" else "更多任务", more
+                        "more_command", "更多命令" if category != "tasks" else "更多任务", more
                     ),
                     form_button("发送所选内容", token, "more", disabled=not available),
                 )
@@ -1347,17 +1355,18 @@ class FeishuCards:
                 fields = action.get("form_value") or {}
                 category = context["shortcut_category"]
                 if operation == "category":
+                    categories = list(context["shortcut_catalog"])
                     default = fields.get("instruction", context.get("draft", ""))
                     if not isinstance(default, str) or len(default) > 1000:
                         raise ValueError("invalid draft")
                     if form_action and form_action[3] is not None:
                         index = int(form_action[3])
-                        if not 0 <= index < len(CATEGORIES):
+                        if not 0 <= index < len(categories):
                             raise ValueError("category outside card")
-                        category = list(CATEGORIES)[index]
+                        category = categories[index]
                     else:
                         category = fields.get("shortcut_category")
-                    if not isinstance(category, str) or category not in CATEGORIES:
+                    if not isinstance(category, str) or category not in categories:
                         raise ValueError("invalid category")
                 else:
                     shortcuts = context["shortcut_catalog"][category]

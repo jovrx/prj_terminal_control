@@ -69,14 +69,22 @@ const preferences = {
     quick_tasks: [{ label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
     shortcut_catalogs: {
       codex: {
-        native: [{ label: '/compact 压缩上下文', instruction: '/compact' }],
-        tasks: [{ label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
-        git: [{ label: 'git status 查看状态', instruction: '请检查当前项目 Git 状态。' }],
+        category_order: ['favorites', 'native', 'tasks', 'git'],
+        favorites: ['tasks-0'],
+        native: [{ id: 'native-0', label: '/compact 压缩上下文', instruction: '/compact' }],
+        tasks: [{ id: 'tasks-0', label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
+        git: [
+          { id: 'git-0', label: 'git status 查看状态', instruction: '请检查当前项目 Git 状态。' },
+        ],
       },
       claude: {
-        native: [{ label: '/help 使用帮助', instruction: '/help' }],
-        tasks: [{ label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
-        git: [{ label: 'git diff 查看差异', instruction: '请检查当前项目 Git 差异。' }],
+        category_order: ['favorites', 'native', 'tasks', 'git'],
+        favorites: ['tasks-0'],
+        native: [{ id: 'native-0', label: '/help 使用帮助', instruction: '/help' }],
+        tasks: [{ id: 'tasks-0', label: '运行测试', instruction: '运行当前项目测试并汇报结果。' }],
+        git: [
+          { id: 'git-0', label: 'git diff 查看差异', instruction: '请检查当前项目 Git 差异。' },
+        ],
       },
     },
   },
@@ -1242,6 +1250,7 @@ test('channels retain active task and offline write restrictions', async ({ page
   await page.getByRole('button', { name: '渠道', exact: true }).click()
   await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeDisabled()
   await page.getByText('共用快捷命令', { exact: true }).click()
+  await selectShortcutCategory(page)
   await page.getByLabel('快捷项 1 名称', { exact: true }).fill('任务中编辑')
   await page.getByRole('button', { name: '保存共用快捷命令', exact: true }).click()
   await expect(page.getByText('共用快捷命令已保存', { exact: false })).toBeVisible()
@@ -1251,6 +1260,7 @@ test('channels retain active task and offline write restrictions', async ({ page
   expect(api.tasks[0].status).toBe('RUNNING')
   api.tasks.splice(0)
   await page.waitForResponse((response) => response.url().endsWith('/api/settings'))
+  await page.getByRole('button', { name: '机器人管理', exact: true }).click()
   await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeEnabled({
     timeout: 12000,
   })
@@ -1258,6 +1268,7 @@ test('channels retain active task and offline write restrictions', async ({ page
   await expect(page.getByRole('button', { name: '保存飞书配置', exact: true })).toBeDisabled({
     timeout: 12000,
   })
+  await page.getByRole('button', { name: '共用快捷命令', exact: true }).click()
   await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toBeDisabled()
   await expect(page.getByRole('button', { name: '保存共用快捷命令', exact: true })).toBeDisabled()
   expect(api.changes).toHaveLength(1)
@@ -1364,6 +1375,48 @@ test('select long connection and save without webhook credentials', async ({ pag
   await expect(page.getByRole('button', { name: '已复制绑定命令' })).toBeVisible()
 })
 
+async function selectShortcutCategory(page: Page, category = '原生命令') {
+  await page
+    .locator('.el-select')
+    .filter({ has: page.getByRole('combobox', { name: '快捷项分类' }) })
+    .click()
+  await page.getByRole('option', { name: category, exact: true }).click()
+}
+
+test('Feishu favorites reference existing commands and category order survives reload', async ({
+  page,
+}) => {
+  const api = await backend(page)
+  await login(page)
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await page.getByRole('button', { name: '共用快捷命令', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '飞书任务配置' })).toBeHidden()
+  await expect(page.getByRole('checkbox', { name: '运行测试' })).toBeChecked()
+  await expect(page.getByRole('button', { name: '添加快捷项' })).toBeHidden()
+  await page.getByRole('checkbox', { name: 'git status 查看状态' }).check()
+  await page.getByRole('button', { name: '下移分类' }).click()
+  await page.getByRole('button', { name: '保存共用快捷命令' }).click()
+  await expect(page.getByText('共用快捷命令已保存')).toBeVisible()
+  expect(api.changes[0]).toMatchObject({
+    shortcut_catalogs: {
+      codex: {
+        category_order: ['native', 'favorites', 'tasks', 'git'],
+        favorites: ['tasks-0', 'git-0'],
+      },
+      claude: { category_order: ['favorites', 'native', 'tasks', 'git'], favorites: ['tasks-0'] },
+    },
+  })
+  await page.reload()
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await page.getByRole('button', { name: '共用快捷命令', exact: true }).click()
+  await expect(page.getByRole('checkbox', { name: 'git status 查看状态' })).toBeChecked()
+  await selectShortcutCategory(page, 'Git')
+  await page.getByRole('button', { name: '删除此快捷项' }).click()
+  await page.getByRole('button', { name: '保存共用快捷命令' }).click()
+  await expect(page.getByText('共用快捷命令已保存')).toBeVisible()
+  expect(api.changes[1]).toMatchObject({ shortcut_catalogs: { codex: { favorites: ['tasks-0'] } } })
+})
+
 test('edit every Feishu shortcut category for both agents and persist drafts', async ({ page }) => {
   const api = await backend(page)
   await login(page)
@@ -1399,7 +1452,7 @@ test('edit every Feishu shortcut category for both agents and persist drafts', a
       ['git', 'Git'],
     ]) {
       const name = agent === 'codex' ? 'Codex' : 'Claude'
-      expect(saved[agent][key]).toEqual([
+      expect(saved[agent][key]).toMatchObject([
         { label: `${name}${label}`, instruction: `${name} 已修改的${label}内容` },
       ])
     }
@@ -1407,6 +1460,7 @@ test('edit every Feishu shortcut category for both agents and persist drafts', a
   await page.reload()
   await page.getByRole('button', { name: '渠道', exact: true }).click()
   await page.getByText('共用快捷命令', { exact: true }).click()
+  await selectShortcutCategory(page)
   await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveValue('Codex原生命令')
 })
 
@@ -1417,6 +1471,7 @@ test('empty shortcut group stays empty after save and allows adding a new comman
   await login(page)
   await page.getByRole('button', { name: '渠道', exact: true }).click()
   await page.getByText('共用快捷命令', { exact: true }).click()
+  await selectShortcutCategory(page)
   await page.getByRole('button', { name: '删除此快捷项', exact: true }).click()
   await expect(page.getByLabel('快捷项 1 名称', { exact: true })).toHaveCount(0)
   await page.getByRole('button', { name: '保存共用快捷命令' }).click()
@@ -1437,6 +1492,7 @@ test('failed shortcut save preserves the edited draft', async ({ page }) => {
   await login(page)
   await page.getByRole('button', { name: '渠道', exact: true }).click()
   await page.getByText('共用快捷命令', { exact: true }).click()
+  await selectShortcutCategory(page)
   await page.getByLabel('快捷项 1 名称', { exact: true }).fill('待保存的名称')
   await page.getByLabel('快捷项 1 内容', { exact: true }).fill('/compact 保留错误')
   await page.route('**/api/settings/feishu/shared', (route) =>
@@ -1514,11 +1570,14 @@ test('multiple Feishu bots preserve independent drafts and manage a second bot',
   await expect(page.getByRole('button', { name: '启用 自动化机器人', exact: true })).toBeVisible()
   await page.getByRole('button', { name: '启用 自动化机器人', exact: true }).click()
   await page.getByText('共用快捷命令', { exact: true }).click()
+  await selectShortcutCategory(page)
   await page.getByLabel('快捷项 1 名称', { exact: true }).fill('共同命令')
   await page.getByRole('button', { name: '保存共用快捷命令', exact: true }).click()
+  await expect(page.getByText('共用快捷命令已保存')).toBeVisible()
   expect(writes.find((write) => write.path.endsWith('/shared'))?.body).toMatchObject({
     shortcut_catalogs: { codex: { native: [{ label: '共同命令', instruction: '/compact' }] } },
   })
+  await page.getByRole('button', { name: '机器人管理', exact: true }).click()
   await page.getByRole('button', { name: '删除 自动化机器人', exact: true }).click()
   await page.getByRole('button', { name: '确定', exact: true }).click()
   await expect(page.getByRole('button', { name: '配置 自动化机器人', exact: true })).toHaveCount(0)
@@ -1568,6 +1627,15 @@ test('TermLooper branding defaults to cyan, follows system on request, and saves
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.goto('/')
   const picker = page.getByRole('combobox', { name: '界面配色' })
+  await expect(picker.locator('option')).toHaveText([
+    '深空青',
+    '跟随系统',
+    '钛白',
+    '终端绿',
+    '电路蓝',
+    '霓虹紫',
+    '琥珀屏',
+  ])
   await expect(picker).toHaveValue('termlooper')
   await expect(page).toHaveTitle('TermLooper · 本地控制台')
   await expect(page.getByRole('img', { name: 'TermLooper Logo' })).toBeVisible()

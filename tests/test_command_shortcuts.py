@@ -18,9 +18,41 @@ def workspace(context):
     return click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"]["data"]
 
 
+def native_workspace(context):
+    _, _, settings, cards, _ = context
+    return click(cards, settings, workspace(context), "原生命令")["card"]["data"]
+
+
+def test_workspace_opens_favorites_and_routes_categories_in_saved_order(cards_context):
+    from terminal_agent.command_catalog import editable_catalogs
+    from terminal_agent.config import ShortcutCatalogs
+
+    store, _, settings, cards, _ = cards_context
+    catalogs = editable_catalogs(settings)
+    git_status = catalogs["codex"]["git"][0]
+    catalogs["codex"]["favorites"] = [git_status["id"]]
+    catalogs["codex"]["category_order"] = ["git", "tasks", "favorites", "native"]
+    git_status.update(label="检查分支状态", instruction="只读查看分支状态并汇报")
+    settings.shortcut_catalogs = ShortcutCatalogs.model_validate(catalogs)
+
+    content = workspace(cards_context)
+    labels = [b["text"]["content"] for b in buttons(content)]
+    assert [label for label in labels if label in {"Git", "常用任务", "常用命令", "原生命令"}] == [
+        "Git", "常用任务", "常用命令", "原生命令",
+    ]
+    assert "检查分支状态" in labels
+    assert "/compact 压缩上下文" not in labels
+    native = click(cards, settings, content, "原生命令", form="草稿")["card"]["data"]
+    assert input_value(native) == "草稿"
+    assert "/compact 压缩上下文" in [b["text"]["content"] for b in buttons(native)]
+    result = click(cards, settings, content, "检查分支状态")
+    assert result["toast"]["type"] == "success"
+    assert store.list_tasks()[0]["instruction"] == "只读查看分支状态并汇报"
+
+
 def test_native_shortcut_submits_exact_command_and_deduplicates(cards_context):
     store, _, settings, cards, _ = cards_context
-    content = workspace(cards_context)
+    content = native_workspace(cards_context)
     assert "/review 审查代码" in [b["text"]["content"] for b in buttons(content)]
     result = click(
         cards, settings, content, "/compact 压缩上下文", form="草稿", event_id="native-submit"
@@ -37,7 +69,7 @@ def test_exit_shortcut_submits_native_command_once(cards_context, agent):
 
     store, target, settings, cards, _ = cards_context
     store.observation(target, Observation(agent, ScreenState.READY, 0.99, "ready"))
-    content = workspace(cards_context)
+    content = native_workspace(cards_context)
     result = click(cards, settings, content, "/exit 退出会话", form="未发送的草稿")
     assert result["toast"]["type"] == "success"
     click(cards, settings, content, "/exit 退出会话", event_id="exit-retry")
@@ -58,7 +90,7 @@ def test_shortcuts_are_collapsed_on_open_category_switch_and_refresh(cards_conte
 
     assert not expanded(content)
     labels = [b["text"]["content"] for b in buttons(content)]
-    assert "Git" in labels and "/clear 清空并新建会话" in labels
+    assert "Git" in labels and "常用命令" in labels and "运行测试" in labels
     filled = click(cards, settings, content, "常用任务", form="草稿")["card"]["data"]
     assert not expanded(filled)
     refreshed = click(cards, settings, filled, "查看状态", form="/compact")["card"]["data"]
@@ -107,7 +139,7 @@ def test_status_refresh_is_at_bottom_and_keeps_saved_draft(cards_context):
 @pytest.mark.parametrize("invalid", ["busy", "revoked", "wrong_owner"])
 def test_direct_shortcuts_revalidate_terminal_and_authorization(cards_context, more, invalid):
     store, target, settings, cards, _ = cards_context
-    content = workspace(cards_context)
+    content = native_workspace(cards_context)
     if invalid == "busy":
         store.observation(target, Observation(Agent.CODEX, ScreenState.BUSY, 0.99, "busy"))
     elif invalid == "revoked":
@@ -125,7 +157,7 @@ def test_direct_shortcuts_revalidate_terminal_and_authorization(cards_context, m
 def test_claude_catalog_and_more_command_are_bound_to_current_agent(cards_context):
     store, target, settings, cards, _ = cards_context
     store.observation(target, Observation(Agent.CLAUDE, ScreenState.READY, 0.99, "ready"))
-    content = workspace(cards_context)
+    content = native_workspace(cards_context)
     labels = [b["text"]["content"] for b in buttons(content)]
     assert "/help 使用帮助" in labels and "/review 审查代码" not in labels
     denied = click(
@@ -155,7 +187,7 @@ def test_git_shortcut_asks_agent_to_execute_read_only_command(cards_context):
 
 def test_clear_requires_pinned_confirmation_and_deduplicates(cards_context):
     store, _, settings, cards, _ = cards_context
-    content = workspace(cards_context)
+    content = native_workspace(cards_context)
     confirmation = click(
         cards, settings, content, "/clear 清空并新建会话", form="草稿"
     )["card"]["data"]

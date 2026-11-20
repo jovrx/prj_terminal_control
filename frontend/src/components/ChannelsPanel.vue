@@ -31,6 +31,8 @@ function selectTab(index: number) {
         @click="selected = channel.id"
         @keydown.right.prevent="selectTab(index + 1)"
         @keydown.left.prevent="selectTab(index - 1)"
+        @keydown.down.prevent="selectTab(index + 1)"
+        @keydown.up.prevent="selectTab(index - 1)"
         @keydown.home.prevent="selectTab(0)"
         @keydown.end.prevent="selectTab(channelDefinitions.length - 1)"
       >
@@ -40,10 +42,14 @@ function selectTab(index: number) {
     <div
       v-if="activeChannel"
       :id="`channel-panel-${activeChannel.id}`"
+      class="channel-workspace"
       role="tabpanel"
       :aria-labelledby="`channel-tab-${activeChannel.id}`"
     >
-      <p class="channel-description">{{ activeChannel.description }}</p>
+      <header class="channel-header">
+        <h2>{{ activeChannel.name }}</h2>
+        <p class="channel-description">{{ activeChannel.description }}</p>
+      </header>
       <KeepAlive>
         <component
           :is="activeChannel.component"

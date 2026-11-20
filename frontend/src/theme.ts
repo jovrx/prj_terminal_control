@@ -41,32 +41,23 @@ function apply() {
   root.classList.toggle('dark', dark)
   root.style.colorScheme = dark ? 'dark' : 'light'
   root.style.setProperty('--action-primary', preset.primary)
-  root.style.setProperty('--action-hover', `hsl(${hue} 65% 30%)`)
-  root.style.setProperty('--action-active', `hsl(${hue} 65% 25%)`)
+  root.style.setProperty('--action-hover', `color-mix(in srgb, ${preset.primary} 90%, black)`)
+  root.style.setProperty('--action-active', `color-mix(in srgb, ${preset.primary} 80%, black)`)
   root.style.setProperty('--semantic-success', dark ? '#8dce9d' : '#356d37')
   root.style.setProperty('--semantic-success-bg', dark ? '#173322' : '#edf6ef')
   root.style.setProperty('--semantic-online', '#66b083')
   root.style.setProperty('--brand-accent', preset.accent)
   for (const hex of sourcePalette) {
-    root.style.setProperty(`--tone-${hex}`, resolved === 'light' ? `#${hex}` : tint(hex, hue, dark))
+    root.style.setProperty(`--tone-${hex}`, tint(hex, hue, dark))
   }
-  if (resolved === 'termlooper') {
-    root.style.setProperty('--tone-f5f7f6', '#0c1422')
-    root.style.setProperty('--tone-fff', preset.background)
-    root.style.setProperty('--tone-ffffff', preset.background)
-    root.style.setProperty('--tone-24362e', preset.text)
-    root.style.setProperty('--tone-287b57', preset.accent)
-  }
+  root.style.setProperty('--tone-f5f7f6', preset.canvas)
+  root.style.setProperty('--tone-fff', preset.background)
+  root.style.setProperty('--tone-24362e', preset.text)
+  root.style.setProperty('--tone-58675f', preset.muted)
+  root.style.setProperty('--tone-287b57', preset.accent)
   for (const panel of document.querySelectorAll<HTMLElement>('.sidebar, .login-story')) {
     for (const hex of sourcePalette) {
-      panel.style.setProperty(
-        `--tone-${hex}`,
-        resolved === 'light' ? `#${hex}` : tint(hex, hue, false),
-      )
-    }
-    if (resolved === 'termlooper') {
-      panel.style.setProperty('--tone-132b24', '#101c2e')
-      panel.style.setProperty('--tone-132722', '#101c2e')
+      panel.style.setProperty(`--tone-${hex}`, tint(hex, hue, false))
     }
   }
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', preset.background)
