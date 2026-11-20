@@ -5,7 +5,7 @@ import io
 import sys
 
 from .models import RawWindow
-from .windows import InputError, WindowsBackend
+from .windows import ScreenshotFailure, ScreenshotProbeError, WindowsBackend
 
 
 def capture_window(window):
@@ -15,13 +15,13 @@ def capture_window(window):
 
     backend = WindowsBackend()
     if not backend.validate(window):
-        raise InputError("screenshot target identity changed")
+        raise ScreenshotProbeError(ScreenshotFailure.TARGET_CHANGED)
     if win32gui.IsIconic(window.hwnd) or not win32gui.IsWindowVisible(window.hwnd):
-        raise InputError("screenshot target is minimized or hidden")
+        raise ScreenshotProbeError(ScreenshotFailure.WINDOW_NOT_VISIBLE)
     left, top, right, bottom = win32gui.GetWindowRect(window.hwnd)
     width, height = right - left, bottom - top
     if width < 32 or height < 64 or width * height > 20_000_000:
-        raise InputError("screenshot window size unsupported")
+        raise ScreenshotProbeError(ScreenshotFailure.UNSUPPORTED_SIZE)
     hdc = win32gui.GetWindowDC(window.hwnd)
     source = memory = bitmap = previous = None
     try:
@@ -34,15 +34,15 @@ def capture_window(window):
         render.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint)
         render.restype = ctypes.c_bool
         if not render(window.hwnd, memory.GetSafeHdc(), 2):  # PW_RENDERFULLCONTENT
-            raise InputError("window renderer rejected screenshot")
+            raise ScreenshotProbeError(ScreenshotFailure.RENDER_FAILED)
         if not backend.validate(window):
-            raise InputError("screenshot target identity changed during capture")
+            raise ScreenshotProbeError(ScreenshotFailure.TARGET_CHANGED)
         image = Image.frombuffer(
             "RGB", (width, height), bitmap.GetBitmapBits(True), "raw", "BGRX", 0, 1
         )
         interior = image.crop((8, min(48, height // 4), width - 8, height - 8))
         if all(high - low < 3 for low, high in interior.getextrema()):
-            raise InputError("window renderer returned a blank image")
+            raise ScreenshotProbeError(ScreenshotFailure.RENDER_FAILED)
         output = io.BytesIO()
         image.save(output, format="PNG")
         return output.getvalue()
@@ -71,6 +71,8 @@ def main():
             window_token=int(sys.argv[4]),
         )
         sys.stdout.buffer.write(capture_window(window))
+    except ScreenshotProbeError as exc:
+        raise SystemExit(exc.failure) from None
     except Exception as exc:
         print(f"Window screenshot failed ({type(exc).__name__})", file=sys.stderr)
         raise SystemExit(1) from None

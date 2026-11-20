@@ -11,6 +11,7 @@ import threading
 import time
 from ctypes import wintypes
 from dataclasses import asdict
+from enum import IntEnum
 
 from .models import RawWindow, Screen
 
@@ -44,6 +45,27 @@ def ensure_window_token(hwnd):
 
 class InputError(Exception):
     pass
+
+
+class ScreenshotFailure(IntEnum):
+    TARGET_CHANGED = 2
+    WINDOW_NOT_VISIBLE = 3
+    UNSUPPORTED_SIZE = 4
+    RENDER_FAILED = 5
+
+
+SCREENSHOT_FAILURE_MESSAGES = {
+    ScreenshotFailure.TARGET_CHANGED: "目标窗口已变化，请重新选择终端后截图。",
+    ScreenshotFailure.WINDOW_NOT_VISIBLE: "目标窗口已最小化或隐藏，请恢复窗口后重新截图。",
+    ScreenshotFailure.UNSUPPORTED_SIZE: "窗口大小超出截图支持范围，请调整窗口大小后重试。",
+    ScreenshotFailure.RENDER_FAILED: "Windows 未能渲染目标窗口，请将终端调到前台后重试。",
+}
+
+
+class ScreenshotProbeError(InputError):
+    def __init__(self, failure: ScreenshotFailure):
+        super().__init__(SCREENSHOT_FAILURE_MESSAGES[failure])
+        self.failure = failure
 
 
 class CloseUncertain(InputError):
@@ -277,7 +299,7 @@ class WindowsBackend:
 
     def screenshot(self, window) -> bytes:
         if not self.validate(window):
-            raise InputError("screenshot target identity changed")
+            raise ScreenshotProbeError(ScreenshotFailure.TARGET_CHANGED)
         try:
             result = subprocess.run(
                 [
@@ -295,10 +317,18 @@ class WindowsBackend:
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 check=True,
             )
-        except subprocess.SubprocessError as exc:
-            raise InputError(f"window screenshot failed ({type(exc).__name__})") from exc
+        except subprocess.CalledProcessError as exc:
+            log.warning(
+                "Window screenshot probe failed hwnd=%s exit_code=%s", window.hwnd, exc.returncode
+            )
+            message = SCREENSHOT_FAILURE_MESSAGES.get(
+                exc.returncode, "截图进程执行失败，请重新打开终端控制台后重试。"
+            )
+            raise InputError(message) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise InputError("窗口截图超时，请稍后重试。") from exc
         if not self.validate(window):
-            raise InputError("screenshot target identity changed during capture")
+            raise ScreenshotProbeError(ScreenshotFailure.TARGET_CHANGED)
         if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n") or len(result.stdout) > 20_000_000:
             raise InputError("window screenshot is invalid or oversized")
         return result.stdout
