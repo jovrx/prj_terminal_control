@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,24 @@ def repository(tmp_path):
         check=True,
         capture_output=True,
     )
+    (root / ".gitignore").write_text(".worktrees/\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", ".gitignore"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-m",
+            "ignore worktrees",
+        ],
+        check=True,
+        capture_output=True,
+    )
     return root
 
 
@@ -51,7 +70,9 @@ def bootstrap(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("agent", ["codex", "claude"])
-def test_parallel_launch_bootstraps_in_project_and_never_replays(repository, bootstrap, agent):
+def test_parallel_launch_bootstraps_in_managed_worktree_and_never_replays(
+    repository, bootstrap, agent
+):
     store = Store(repository.parent / "parallel.db")
     config = Settings(codex_command="custom-codex --profile work", claude_command="custom-claude")
     backend, starts = FakeWindows(), []
@@ -64,7 +85,8 @@ def test_parallel_launch_bootstraps_in_project_and_never_replays(repository, boo
         result = manager.create_terminal(
             project["project_id"], "parallel", agent=agent, parallel=True
         )
-        assert len(starts) == 1 and starts[0][0] == str(repository)
+        assert len(starts) == 1
+        assert Path(starts[0][0]).parent == repository / ".worktrees"
         assert result["display_name"] == "并行终端 1"
         assert starts[0][2].startswith("并行 ")
         assert starts[0][2] == result["marker"]
@@ -79,13 +101,12 @@ def test_parallel_launch_bootstraps_in_project_and_never_replays(repository, boo
         result = associated
         command = starts[0][1]
         assert command.startswith("custom-" + agent)
-        invocation = (
-            "$using-git-worktrees" if agent == "codex" else "/superpowers:using-git-worktrees"
-        )
-        base = "custom-codex --profile work" if agent == "codex" else "custom-claude"
-        assert command == f"{base} '{invocation}'"
-        assert not (repository / ".worktrees").exists()
-        assert not (repository / ".gitignore").exists()
+        from terminal_agent.parallel_development import SESSION_MARKER
+
+        assert SESSION_MARKER in command
+        assert "当前目录" in command
+        assert (repository / ".worktrees").exists()
+        assert store._rows("SELECT * FROM development_workspaces")[0]["path"] == starts[0][0]
         assert (
             manager.create_terminal(project["project_id"], "parallel", agent=agent, parallel=True)
             == result
@@ -223,10 +244,11 @@ def test_parallel_callback_only_queues_and_worker_starts_once(
     )
     for _ in range(2):
         cards.terminal_controls.deliver(settings, outgoing[-1][2], notifier, manager)
-    assert len(starts) == 1 and starts[0][0] == str(repository)
-    assert "using-git-worktrees" in starts[0][1]
+    assert len(starts) == 1
+    assert Path(starts[0][0]).parent == repository / ".worktrees"
+    assert "TermLooper Worktree" in starts[0][1]
     assert store.list_launches()[0]["agent"] == (agent or "codex")
-    assert "等待" in json.dumps(sent, ensure_ascii=False)
+    assert "工作区" in json.dumps(sent, ensure_ascii=False)
     assert not store.list_tasks()
 
 
@@ -331,7 +353,8 @@ def test_parallel_bootstrap_is_one_literal_argument(repository, bootstrap):
     )
     value = json.loads(output.read_text(encoding="utf-8-sig"))
     assert value["count"] == 1
-    assert value["prompt"] == "$using-git-worktrees"
+    assert "TermLooper Worktree" in value["prompt"]
+    assert "当前分支" in value["prompt"]
 
 
 def test_parallel_rejects_project_change_during_environment_check(

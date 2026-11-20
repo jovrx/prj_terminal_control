@@ -1,10 +1,13 @@
 import json
 import logging
+import os
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
+
+import psutil
 
 from .agent_discovery import launch_command
 from .config import Settings
@@ -75,6 +78,9 @@ class Manager:
         self.last_tick_at = None
         self.passive_cursor = 0
         self.hooks = HookStore(store)
+        from .development import Development
+
+        self.development = Development(store, settings)
         from .recovery import AutomaticRecovery
 
         self.recovery = AutomaticRecovery(self, wall_clock)
@@ -167,6 +173,20 @@ class Manager:
                     )
                     if current != directory:
                         raise Conflict("项目目录已变化，请重新打开并行开发表单。")
+            if parallel and not existing:
+                workspace = self.development.create(
+                    self.store.get_project(project_id), request_id, agent
+                )
+                directory = workspace["path"]
+            with self.lock:
+                if guard is not None and not guard():
+                    raise Conflict("终端操作已过期或授权已撤销。")
+                if parallel and not existing:
+                    current, _ = normalize_directory(
+                        self.store.get_project(project_id)["directory"]
+                    )
+                    if current != expected_directory and expected_directory is not None:
+                        raise Conflict("项目目录已变化，请重新打开并行开发表单。")
                 launch, new = self.store.reserve_launch(
                     project_id,
                     request_id,
@@ -195,6 +215,132 @@ class Manager:
                 except (OSError, subprocess.SubprocessError):
                     self.store.fail_launch(request_id)
             return self.store.get_launch(request_id)
+
+    def development_action(
+        self, workspace_id, action, operation_id, *, expected_branch, title="", guard=None,
+        request_id=None, expected_result_sha=None, expected_target_sha=None,
+    ):
+        """Keep Git off the sampling lock; reserve input while switching or committing."""
+        from .models import TaskRequest
+
+        workspace = self.development.workspace(workspace_id)
+        with self.store.transaction():
+            if guard is not None and not guard():
+                raise Conflict("开发操作已过期或授权已变化。")
+            previous = self.store._rows(
+                "SELECT * FROM development_operations WHERE operation_id=?", (operation_id,)
+            )
+            if previous:
+                op = previous[0]
+                if op["workspace_id"] != workspace_id or op["action"] != action:
+                    raise Conflict("操作标识已被占用。")
+                if op["status"] == "done":
+                    return json.loads(op["result"])
+                raise Conflict(op["detail"] or "此操作已开始，结果尚未确认；请刷新状态后核对。")
+            if self.store._rows(
+                "SELECT 1 FROM development_operations WHERE workspace_id=? AND status='running'",
+                (workspace_id,),
+            ):
+                raise Conflict("此工作区正在处理其他开发操作，请稍后刷新重试。")
+            self.store.db.execute(
+                "INSERT INTO development_operations(operation_id,workspace_id,action,status,"
+                "owner_pid,owner_created) VALUES(?,?,?,'running',?,?)",
+                (operation_id, workspace_id, action, os.getpid(), psutil.Process().create_time()),
+            )
+        terminal_id = None
+        reserved = False
+        try:
+            if action in {"submit", "next", "reset"}:
+                rows = self.store._rows(
+                    "SELECT terminal_id FROM terminal_launches WHERE request_id=?",
+                    (workspace["launch_id"],),
+                )
+                terminal_id = rows[0]["terminal_id"] if rows else None
+                if not terminal_id:
+                    raise Conflict("工作区尚未关联终端，请刷新终端列表。")
+                self.rescan(terminal_id)
+                with self.lock, self.store.lock:
+                    terminal = next(
+                        (t for t in self.store.list_terminals() if t["terminal_id"] == terminal_id),
+                        None,
+                    )
+                    if terminal is None:
+                        raise Conflict("终端已关闭或身份已变化，请重新选择。")
+                    if (
+                        terminal_id in self.store.developing_windows
+                        or terminal_id in self.store.capturing_windows
+                        or terminal.get("current_task_id")
+                        or self.store.closing_terminal(terminal_id)
+                        or terminal["agent"] != workspace["agent"]
+                        or terminal["screen_state"] != "ready"
+                        or terminal["confidence"] < self.settings.minimum_confidence
+                        or not terminal["visible"]
+                    ):
+                        raise Conflict("请等待当前终端任务完成，并确认 Agent 输入区空闲后重试。")
+                    if self.development.workspace(workspace_id)["branch"] != expected_branch:
+                        raise Conflict("需求分支已变化，请刷新开发卡片。")
+                    if guard is not None and not guard():
+                        raise Conflict("开发操作已过期或授权已变化。")
+                    self.store.developing_windows.add(terminal_id)
+                    reserved = True
+            if guard is not None and not guard():
+                raise Conflict("开发操作已过期或授权已变化。")
+            if action == "submit":
+                result = self.development.submit(
+                    workspace_id, title, expected_branch=expected_branch, guard=guard
+                )
+                result = self.development.prepare(result["request_id"])
+            elif action in {"next", "reset"}:
+                if action == "next":
+                    result = self.development.next_requirement(
+                        workspace_id, title, expected_branch=expected_branch, guard=guard
+                    )
+                else:
+                    result = self.development.workspace(workspace_id)
+                # Queue a fresh conversation before other tasks can take this terminal.
+                with self.store.transaction():
+                    self.store.developing_windows.discard(terminal_id)
+                    reset, _ = self.store.create_task(TaskRequest(
+                        terminal_id=terminal_id, agent=workspace["agent"],
+                        instruction="/new" if workspace["agent"] == "codex" else "/clear",
+                        task_id=operation_id,
+                    ), development_operation_id=operation_id)
+                    result["reset_task_id"] = reset["task_id"]
+                    self.store.db.execute(
+                        "UPDATE development_workspaces SET reset_required=0 WHERE workspace_id=?",
+                        (workspace_id,),
+                    )
+                    result["reset_required"] = 0
+            elif action in {"prepare", "confirm", "recheck"}:
+                if self.development.request(request_id)["workspace_id"] != workspace_id:
+                    raise Conflict("合并申请不属于此工作区。")
+                if action == "confirm":
+                    result = self.development.confirm(
+                        request_id, expected_result_sha=expected_result_sha,
+                        expected_target_sha=expected_target_sha, guard=guard,
+                    )
+                else:
+                    result = getattr(self.development, action)(request_id)
+            else:
+                raise ValueError("不支持的开发操作")
+            with self.store.transaction():
+                self.store.db.execute(
+                    "UPDATE development_operations SET status='done',result=? WHERE operation_id=?",
+                    (json.dumps(result, ensure_ascii=False), operation_id),
+                )
+            return result
+        except Exception as exc:
+            with self.store.transaction():
+                self.store.db.execute(
+                    "UPDATE development_operations SET status='failed',detail=? "
+                    "WHERE operation_id=?",
+                    (str(exc)[:2000], operation_id),
+                )
+            raise
+        finally:
+            if reserved:
+                with self.store.lock:
+                    self.store.developing_windows.discard(terminal_id)
 
     def close_terminal(self, terminal_id, request_id, identity, *, guard=None):
         with self.lock:

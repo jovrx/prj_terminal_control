@@ -104,6 +104,9 @@ class Settings(BaseModel):
     paste_settle_seconds: float = Field(default=0.5, ge=0.2, le=5)
     codex_command: str = "codex --no-alt-screen"
     claude_command: str = "claude"
+    development_target_branch: str = ""
+    development_check_commands: list[list[str]] = Field(default_factory=list)
+    development_check_timeout: int = Field(default=300, ge=1, le=3600)
     detector_rules: dict[str, str] = Field(default_factory=dict)
     feishu: FeishuSettings = Field(default_factory=FeishuSettings)
     feishu_bots: list[FeishuBotSettings] = Field(default_factory=list, max_length=50)
@@ -120,6 +123,13 @@ class Settings(BaseModel):
         bot_ids = [bot.bot_id for bot in self.feishu_bots]
         if "default" in bot_ids or len(bot_ids) != len(set(bot_ids)):
             raise ValueError("飞书机器人 ID 重复或保留")
+        if self.development_target_branch.startswith("-") or any(
+            c.isspace() or ord(c) < 32 for c in self.development_target_branch
+        ):
+            raise ValueError("development_target_branch 必须是本地分支名")
+        for argv in self.development_check_commands:
+            if not argv or any(not part or "\0" in part for part in argv):
+                raise ValueError("development_check_commands 必须是非空命令参数数组")
         for command in (self.codex_command, self.claude_command):
             if not command.strip() or any(ord(c) < 32 for c in command):
                 raise ValueError("CLI command must be a single nonempty line")

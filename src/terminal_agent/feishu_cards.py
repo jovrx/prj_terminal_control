@@ -218,6 +218,9 @@ class FeishuCards:
     def __init__(self, chat, send, *, clock=time.time):
         self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
         self.terminal_controls = TerminalControls(self)
+        from .feishu_development import DevelopmentControls
+
+        self.development = DevelopmentControls(self)
         self.projects = FeishuProjectControls(self)
         self.project_suggestions = FeishuProjectSuggestions(self)
 
@@ -815,6 +818,8 @@ class FeishuCards:
             button("查看截图", token, "screenshot"),
             button("查看文字", token, "terminal_text"),
         ))
+        if development_entry := self.development.entry(target["terminal_id"], token):
+            elements.append(development_entry)
         elements.append(self._terminal_keys(token))
         if self.store.closing_terminal(target["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(target, token))
@@ -957,7 +962,7 @@ class FeishuCards:
             form_action = re.fullmatch(
                 r"(submit|category|more|shortcut|pool_task|status|screenshot|create_terminal|assign_project|"
                 r"project_open|project_up|project_jump|project_page|project_drive|project_create|"
-                r"project_sort_save)"
+                r"project_sort_save|development_submit|development_next)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name") or "",
             )
@@ -980,6 +985,10 @@ class FeishuCards:
                 return response(
                     "卡片已过期或失效，请点击菜单「终端」或发送「终端」重新打开。", error=True,
                 )
+            if handled := self.development.handle(
+                settings, header, event, context, token, operation
+            ):
+                return handled
             if handled := self.project_suggestions.handle(
                 settings, header, event, context, token, operation
             ):

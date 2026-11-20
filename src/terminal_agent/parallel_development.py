@@ -116,6 +116,10 @@ def repository_root(directory):
 def parallel_command(command, directory, agent):
     repository_root(directory)
     superpowers_skill(agent, directory)
-    prompt = "$using-git-worktrees" if agent == "codex" else "/superpowers:using-git-worktrees"
+    prompt = (
+        f"{SESSION_MARKER}。系统已创建当前 Git worktree 和需求分支。"
+        "请在当前目录、当前分支开发，先等待用户输入需求。"
+        "通过飞书卡片提交并申请合并、开始新需求；不要自行合入主分支或创建嵌套 worktree。"
+    )
     # One literal PowerShell argument; the Codex skill's $ must not expand.
     return command + " '" + prompt.replace("'", "''") + "'"

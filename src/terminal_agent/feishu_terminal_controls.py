@@ -143,9 +143,9 @@ class TerminalControls:
         ]
         elements = [
             text_block(
-                "在所选项目目录新开独立终端，检查 Git 和 Superpowers 后启动 Agent。"
-                "初始化完成后等待你输入需求，再在主仓库的 .worktrees/ 下隔离开发；"
-                "此时不会创建空 worktree。"
+                "从最新本地主分支创建 .worktrees/ 工作区和需求分支，打开独立终端启动 Agent。"
+                "开发完成后点击「提交并申请合并」，检查通过后「确认合入」。"
+                "后续点击「开始新需求」复用目录并新建分支。"
                 if parallel
                 else f"按项目目录新开 PowerShell 并启动所选 Agent。\n未分组目录：{directory}"
             ),
@@ -462,9 +462,8 @@ class TerminalControls:
                 if context.get("parallel"):
                     title = "Worktree 并行开发启动状态"
                     text += (
-                        "\n已附带 Superpowers 初始化指令：确认就绪后等待你输入需求。"
-                        "\n开发工作区：Git 主仓库的 .worktrees/<任务名>/。"
-                        "\n请刷新并选择新终端发送需求，是否启用成功以 Agent 回复为准。"
+                        "\n系统已创建工作区及需求分支，Agent 就绪后可输入需求。"
+                        "\n请刷新并选择新终端，使用卡片管理提交合并和下一需求。"
                     )
             elif context["kind"] == "close_terminal_confirmation":
                 if not 0 <= self.cards.clock() - context["issued_at"] <= 120:

@@ -24,6 +24,11 @@ paste_settle_seconds = 0.5
 codex_command = "codex --no-alt-screen"
 claude_command = "claude"
 
+# Parallel development uses local master/main; no automatic fetch or push.
+development_target_branch = "" # Empty: choose master, then main.
+development_check_commands = [] # Example: [["python", "-m", "pytest", "-q"]]
+development_check_timeout = 300 # Seconds per command; Git whitespace check always runs.
+
 [feishu]
 event_transport = "webhook" # Set "websocket" to receive using App ID + FEISHU_APP_SECRET.
 # Also configurable in Settings → 飞书任务配置; UI saves override startup settings.

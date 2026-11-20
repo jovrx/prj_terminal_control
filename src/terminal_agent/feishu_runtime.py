@@ -163,6 +163,8 @@ class FeishuRuntime:
             self.cards.projects.deliver(config, content, self.notifier)
         elif isinstance(content, dict) and "force_release" in content:
             self.cards.deliver_force_release(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "development_control" in content:
+            self.cards.development.deliver(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "terminal_control" in content:
             self.cards.terminal_controls.deliver(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "history_screenshot" in content:

@@ -26,6 +26,7 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.capturing_windows = set()
+        self.developing_windows = set()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -247,6 +248,13 @@ class Store:
         from .recovery import initialize_recovery
 
         initialize_recovery(self)
+        from .development import initialize
+
+        initialize(self)
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
+        for name in ("development_workspace", "development_branch"):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
 
     @contextmanager
     def transaction(self):
@@ -612,7 +620,15 @@ class Store:
                 if existing[0]["agent"] != agent:
                     raise Conflict("该创建请求已用于其他 Agent，请重新打开新建表单。")
                 return existing[0], False
-            directory = self.get_project(project_id)["directory"] if project_id else directory
+            if parallel:
+                managed = self._rows(
+                    "SELECT path FROM development_workspaces WHERE launch_id=? AND project_id=?",
+                    (request_id, project_id),
+                )
+                if not managed or directory != managed[0]["path"]:
+                    raise Conflict("并行终端必须使用系统创建的开发工作区")
+            else:
+                directory = self.get_project(project_id)["directory"] if project_id else directory
             if not directory:
                 raise ValueError("未分组终端需要工作目录")
             sequence = (
@@ -645,6 +661,10 @@ class Store:
 
     def claim_close(self, terminal_id, request_id, identity):
         with self.transaction():
+            if terminal_id in self.developing_windows or self._rows(
+                "SELECT 1 FROM development_terminal_locks WHERE terminal_id=?", (terminal_id,)
+            ):
+                raise Conflict("终端正在提交代码或切换需求，请稍后关闭。")
             rows = self._rows(
                 "SELECT * FROM terminal_close_requests WHERE request_id=?", (request_id,)
             )
@@ -743,6 +763,7 @@ class Store:
         message_id=None,
         feishu_origin=None,
         event_namespace=None,
+        development_operation_id=None,
     ):
         if event_namespace and event_id is not None:
             event_id = json.dumps([event_namespace, event_id], separators=(",", ":"))
@@ -776,6 +797,31 @@ class Store:
                         raise Conflict("task_id 已用于其他任务")
                     return previous, False
             terminal = self.get_terminal(request.terminal_id)
+            if self._rows(
+                "SELECT 1 FROM development_terminal_locks WHERE terminal_id=?",
+                (request.terminal_id,),
+            ):
+                raise Conflict("主分支正在合入代码，请稍后再发送任务。")
+            development_busy = self._rows(
+                "SELECT o.operation_id FROM development_operations o "
+                "JOIN development_workspaces w ON o.workspace_id=w.workspace_id "
+                "JOIN terminal_launches l ON l.request_id=w.launch_id "
+                "WHERE l.terminal_id=? AND o.status='running' "
+                "AND o.action IN ('submit','next','reset')",
+                (request.terminal_id,),
+            )
+            if any(op["operation_id"] != development_operation_id for op in development_busy):
+                raise Conflict("终端正在提交代码或切换需求，请稍后再发送任务。")
+            reset_pending = self._rows(
+                "SELECT w.reset_required FROM development_workspaces w JOIN terminal_launches l "
+                "ON w.launch_id=l.request_id WHERE l.terminal_id=?", (request.terminal_id,),
+            )
+            if reset_pending and reset_pending[0]["reset_required"]:
+                expected_reset = "/new" if request.agent == "codex" else "/clear"
+                if request.instruction.strip() != expected_reset:
+                    raise Conflict("分支已切换，请先在开发卡片重建新会话后发送任务。")
+            if request.terminal_id in self.developing_windows:
+                raise Conflict("终端正在提交代码或切换需求，请稍后再发送任务。")
             if request.terminal_id in self.capturing_windows:
                 raise Conflict("终端正在截取多屏截图，请稍后再发送任务。")
             if self.closing_terminal(request.terminal_id):
@@ -818,6 +864,21 @@ class Store:
                 )
             except sqlite3.IntegrityError as exc:
                 raise Conflict("terminal is reserved or task_id already exists") from exc
+            workspace = self._rows(
+                "SELECT w.workspace_id,w.branch FROM development_workspaces w "
+                "JOIN terminal_launches l ON w.launch_id=l.request_id WHERE l.terminal_id=?",
+                (request.terminal_id,),
+            )
+            if workspace:
+                if reset_pending and reset_pending[0]["reset_required"]:
+                    self.db.execute(
+                        "UPDATE development_workspaces SET reset_required=0 WHERE workspace_id=?",
+                        (workspace[0]["workspace_id"],),
+                    )
+                self.db.execute(
+                    "UPDATE tasks SET development_workspace=?,development_branch=? WHERE task_id=?",
+                    (workspace[0]["workspace_id"], workspace[0]["branch"], task_id),
+                )
             if event_id is not None:
                 self.db.execute(
                     "INSERT INTO events VALUES(?,?,?,?)", (event_id, message_id, task_id, timestamp)
