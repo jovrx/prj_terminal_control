@@ -58,6 +58,19 @@ def test_feishu_commit_prepare_confirm_and_replay(cards_context, managed):
         cards.development.deliver(settings, payload, notifier, manager)
     requests = manager.development.requests(w["workspace_id"])
     assert len(requests) == 1 and requests[0]["status"] == "ready"
+    elements = sent[-1]["body"]["elements"]
+    request_details = next(
+        element for element in elements
+        if element.get("header", {}).get("title", {}).get("content") == "feature · 待确认"
+    )
+    assert request_details["expanded"] is False
+    assert "git diff --check" in json.dumps(request_details["elements"], ensure_ascii=False)
+    visible_actions = [
+        action["text"]["content"] for element in elements if element["tag"] != "collapsible_panel"
+        for action in buttons(element)
+    ]
+    assert "确认合入" in visible_actions
+    assert "重新准备合并" not in visible_actions
     click(cards, settings, sent[-1], "确认合入")
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert (root / "feature.txt").exists()
