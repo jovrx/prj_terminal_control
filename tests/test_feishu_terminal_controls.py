@@ -156,16 +156,21 @@ def store_window(store, target):
     return raw_window(store.get_terminal(target))
 
 
-def test_long_multiline_title_stays_short_above_form_and_full_in_details(cards_context):
+@pytest.mark.parametrize("use_display_name", [False, True])
+def test_terminal_cards_show_full_name(cards_context, use_display_name):
     store, target, settings, cards, outgoing = cards_context
-    title = "这是一个很长很长的终端窗口标题，后面还有很多文字\n第二行也很长" * 4
-    store.db.execute("UPDATE terminals SET title=? WHERE terminal_id=?", (title, target))
+    title = "这是一个很长很长的终端窗口标题，后面还有很多文字"
+    display_name = "保留完整名称  包括连续空格的终端名称" if use_display_name else None
+    name = display_name or title
+    store.db.execute(
+        "UPDATE terminals SET title=?,display_name=? WHERE terminal_id=?",
+        (title, display_name, target),
+    )
     listing = panel(cards, settings, outgoing)
+    assert f"1. {name}" in json.dumps(listing, ensure_ascii=False)
     selected = click(cards, settings, listing, "选择此终端")["card"]["data"]
     summary = selected["body"]["elements"][0]["text"]["content"]
-    assert len(summary.splitlines()[0]) <= 28
-    assert "…" in summary
-    assert title not in summary
+    assert summary.splitlines()[0] == f"未分组 · {name}"
     details = next(
         e
         for e in selected["body"]["elements"]

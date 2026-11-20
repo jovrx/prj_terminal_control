@@ -64,6 +64,8 @@ class DevelopmentControls:
         w = self.development.for_terminal(terminal_id)
         if not w:
             raise Conflict("此终端没有系统管理的开发工作区。")
+        name = self.cards._terminal_name(self.store.get_terminal(terminal_id))
+        default_title = self._default_title(w, name, settings.app_id, user, chat)
         token = self.cards._context(
             settings,
             user,
@@ -72,6 +74,7 @@ class DevelopmentControls:
             terminal_id=terminal_id,
             workspace_id=w["workspace_id"],
             branch=w["branch"],
+            default_title=default_title,
             fixed_terminal=self.store.feishu_terminal(settings.app_id),
         )
         if not self._authorized(settings, self.store.feishu_card(token, self.cards.clock())):
@@ -79,6 +82,7 @@ class DevelopmentControls:
         elements = [text_block(notice)] if notice else []
         elements.extend(
             [
+                text_block(f"终端：{name}"),
                 text_block(f"合入目标 · {w['target']}", muted=True),
                 {
                     "tag": "form",
@@ -90,7 +94,7 @@ class DevelopmentControls:
                             "max_length": 200,
                             "required": False,
                             "label": plain("需求名称（选填）"),
-                            "placeholder": plain("例如：增加导出功能"),
+                            "default_value": default_title,
                         },
                         row(
                             form_button("提交并申请合并", token, "development_submit"),
@@ -146,6 +150,26 @@ class DevelopmentControls:
             row(button("刷新", token, "development"), button("返回终端列表", token, "list"))
         )
         return card("开发与合并", elements)
+
+    def _default_title(self, workspace, terminal_name, app_id, user_id, chat_id):
+        if workspace["title"]:
+            return workspace["title"]
+        tasks = self.store._rows(
+            "SELECT t.pool_title,t.instruction FROM tasks t "
+            "JOIN feishu_task_routes r ON r.task_id=t.task_id "
+            "WHERE t.development_workspace=? AND t.development_branch=? AND t.input_kind='task' "
+            "AND r.app_id=? AND r.user_id=? AND r.chat_id=? "
+            "ORDER BY t.created_at,t.rowid LIMIT 1",
+            (workspace["workspace_id"], workspace["branch"], app_id, user_id, chat_id),
+        )
+        if tasks:
+            task = tasks[0]
+            first_line = (task["pool_title"] or task["instruction"]).strip().partition("\n")[0]
+            title = "".join(c if ord(c) >= 32 else " " for c in first_line).strip()
+            if title:
+                return title if len(title) <= 60 else title[:59] + "…"
+        name = "".join(c if ord(c) >= 32 else " " for c in terminal_name).strip()
+        return f"{name[:100]} · 需求 {workspace['generation']}"
 
     def _merge_request(self, settings, user, chat, terminal_id, w, request):
         from .feishu_cards import button, collapsed, row, text_block
@@ -244,6 +268,11 @@ class DevelopmentControls:
         title = fields.get("development_title", "").strip()
         if len(title) > 200 or any(ord(c) < 32 for c in title):
             raise ValueError("需求名称最多 200 字，不能含控制字符")
+        default_title = context.get("default_title", "")
+        if action == "submit" and not title:
+            title = default_title
+        elif action == "next" and title == default_title:
+            title = ""
         operation_id = hashlib.sha256(f"{token}:{action}".encode()).hexdigest()[:32]
         queued = self.cards._context(
             settings,
