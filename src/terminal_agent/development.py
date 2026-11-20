@@ -370,6 +370,17 @@ class Development:
                 return sha
         return None
 
+    def _apply_stash(self, path, sha):
+        for attempt in range(20):
+            result = git(path, "stash", "apply", "--index", sha, check=False)
+            error = (result.stderr or result.stdout) if result.returncode else ""
+            if not error:
+                return ""
+            if "index.lock" not in error.lower() or attempt == 19:
+                return error
+            time.sleep(0.5)
+        return error
+
     def _save_target_changes(self, r, path):
         self._no_operation(path)
         if git(path, "diff", "--name-only", "--diff-filter=U"):
@@ -451,8 +462,7 @@ class Development:
                 stash_state="restoring",
             )
             try:
-                result = git(path, "stash", "apply", "--index", sha, check=False)
-                error = (result.stderr or result.stdout) if result.returncode else ""
+                error = self._apply_stash(path, sha)
             except Conflict as exc:
                 error = str(exc)
             if error:

@@ -298,6 +298,36 @@ def test_confirm_restores_index_worktree_untracked_and_keeps_runtime(development
     assert (root / "base.txt").read_text() == "unstaged\n"
 
 
+def test_confirm_retries_target_restore_after_transient_index_lock(development, monkeypatch):
+    import terminal_agent.development as module
+
+    service, project, root = development
+    w = service.create(project, "retry-index-lock", "codex")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (root / "base.txt").write_text("local work")
+    original = module.git
+    attempts = 0
+
+    def transient_lock(path, *args, **kwargs):
+        nonlocal attempts
+        if Path(path) == root and args[:3] == ("stash", "apply", "--index") and attempts == 0:
+            attempts += 1
+            return subprocess.CompletedProcess(
+                ["git"], 1, "", "fatal: Unable to create '.git/index.lock': File exists."
+            )
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "git", transient_lock)
+    result = service.confirm(r["request_id"])
+
+    assert attempts == 1
+    assert result["status"] == "merged"
+    assert result["stash_state"] == "restored"
+    assert (root / "base.txt").read_text() == "local work"
+    assert (root / "feature.txt").read_text() == "feature"
+
+
 def test_confirm_keeps_backup_when_local_changes_conflict_with_merge(development):
     service, project, root = development
     w = service.create(project, "conflicting-local", "codex")
