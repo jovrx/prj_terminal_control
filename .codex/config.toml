@@ -1,0 +1,37 @@
+
+
+[features]
+hooks = true
+
+# BEGIN terminal-agent project hooks
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"D:/work/prj_terminal_control/.terminal-agent/hooks/agent-event.ps1\" -Agent codex"
+timeout = 5
+[[hooks.PermissionRequest]]
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"D:/work/prj_terminal_control/.terminal-agent/hooks/agent-event.ps1\" -Agent codex"
+timeout = 5
+[[hooks.PostToolUse]]
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"D:/work/prj_terminal_control/.terminal-agent/hooks/agent-event.ps1\" -Agent codex"
+timeout = 5
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"D:/work/prj_terminal_control/.terminal-agent/hooks/agent-event.ps1\" -Agent codex"
+timeout = 5
+[[hooks.SessionEnd]]
+[[hooks.SessionEnd.hooks]]
+type = "command"
+command = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"D:/work/prj_terminal_control/.terminal-agent/hooks/agent-event.ps1\" -Agent codex"
+timeout = 5
+[[hooks.Interrupt]]
+[[hooks.Interrupt.hooks]]
+type = "command"
+command = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"D:/work/prj_terminal_control/.terminal-agent/hooks/agent-event.ps1\" -Agent codex"
+timeout = 5
+# END terminal-agent project hooks
