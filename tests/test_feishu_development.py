@@ -1,16 +1,17 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from terminal_agent.config import Settings
-from terminal_agent.models import TaskRequest
-from terminal_agent.service import Manager
+from terminal_agent.models import Screen, Status, TaskRequest
+from terminal_agent.service import Manager, raw_window
 from terminal_agent.storage import Conflict
 
 from .helpers import FakeWindows
+from .test_feishu_cards import buttons, click
 from .test_feishu_cards import cards_context as cards_context
-from .test_feishu_cards import click
 from .test_worktree_flow import development as development
 from .test_worktree_flow import git
 
@@ -20,7 +21,10 @@ def managed(cards_context, development):
     store, terminal_id, settings, cards, outgoing = cards_context
     _, _, root = development
     project = store.create_project("Project", str(root), str(root))
-    manager = Manager(Settings(), store, FakeWindows())
+    manager = Manager(
+        Settings(completion_stable_samples=2, completion_quiet_seconds=0), store, FakeWindows()
+    )
+    manager.backend.windows = [raw_window(store.get_terminal(terminal_id))]
     w = manager.development.create(project, "managed", "codex")
     store.reserve_launch(
         project["project_id"], "managed", directory=w["path"], agent="codex", parallel=True
@@ -72,7 +76,7 @@ def test_next_requirement_reuses_terminal_queues_reset_and_snapshots_tasks(cards
     current = manager.development.workspace(w["workspace_id"])
     assert current["path"] == w["path"] and current["branch"] != w["branch"]
     tasks = store.list_tasks()
-    assert len(tasks) == 1 and tasks[0]["instruction"] == "/new"
+    assert len(tasks) == 1 and tasks[0]["instruction"] == "/clear"
     assert tasks[0]["development_branch"] == current["branch"]
     assert tasks[0]["development_workspace"] == w["workspace_id"]
 
@@ -136,9 +140,61 @@ def test_interrupted_new_requirement_exposes_reset_and_blocks_old_context(cards_
     cards.development.deliver(
         settings, outgoing[-1][2], SimpleNamespace(send_card=lambda *a, **kw: None), manager
     )
-    assert store.list_tasks()[0]["instruction"] == "/new"
+    assert store.list_tasks()[0]["instruction"] == "/clear"
     assert manager.development.workspace(w["workspace_id"])["branch"] == current["branch"]
+    assert manager.development.workspace(w["workspace_id"])["reset_required"]
+
+
+def test_new_requirement_notifies_feishu_when_new_session_is_ready(cards_context, managed):
+    manager, w, _ = managed
+    store, _, settings, cards, outgoing = cards_context
+    sent = []
+    notifier = SimpleNamespace(
+        send_card=lambda chat, content, **kw: sent.append((chat, content)),
+        upload_image=lambda png: "img_test",
+    )
+    click(cards, settings, development_panel(cards_context), "开始新需求")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    assert len(sent) == 1 and "可以发送新需求" not in json.dumps(sent[0], ensure_ascii=False)
+    assert "重建新会话" not in {b["text"]["content"] for b in buttons(sent[0][1])}
+
+    manager.backend.screen = Screen(text="OpenAI Codex\nPrevious conversation\n›")
+    manager.tick()
+    manager.tick()
+    assert store.list_tasks()[0]["status"] == Status.SENDING
+    assert cards.flush_results(settings, notifier) is None
+
+    manager.backend.screen = Screen(text="OpenAI Codex\n›")
+    manager.tick()
+    assert cards.flush_results(settings, notifier) is None
+    manager.tick()
+    assert cards.flush_results(settings, notifier) is True
+    assert sent[-1][0] == "oc_private"
+    assert "可以发送新需求" in json.dumps(sent[-1][1], ensure_ascii=False)
     assert not manager.development.workspace(w["workspace_id"])["reset_required"]
+    workspace = click(cards, settings, sent[-1][1], "发送新需求")["card"]["data"]
+    click(cards, settings, workspace, "发送任务", event_id="new-task", form="work")
+    task = next(t for t in store.list_tasks() if t["instruction"] == "work")
+    assert task["development_branch"] == manager.development.workspace(w["workspace_id"])["branch"]
+
+
+def test_failed_reset_can_be_retried_without_allowing_an_old_context(cards_context, managed):
+    manager, w, _ = managed
+    store, terminal_id, settings, cards, outgoing = cards_context
+    click(cards, settings, development_panel(cards_context), "开始新需求")
+    notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    task_id = store.list_tasks()[0]["task_id"]
+    store.transition(task_id, Status.FAILED, "test failure")
+    store.release(task_id, "test release")
+    with pytest.raises(Conflict, match="重建新会话"):
+        store.create_task(TaskRequest(terminal_id=terminal_id, agent="codex", instruction="work"))
+    branch = manager.development.workspace(w["workspace_id"])["branch"]
+    click(cards, settings, development_panel(cards_context), "重建新会话")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    retry = next(t for t in store.list_tasks() if t["status"] == Status.RECEIVED)
+    assert retry["instruction"] == "/clear"
+    assert manager.development.workspace(w["workspace_id"])["branch"] == branch
 
 
 def test_confirm_reserves_main_terminal_across_connections(cards_context, managed, monkeypatch):

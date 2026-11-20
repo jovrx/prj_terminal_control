@@ -1,6 +1,7 @@
 """Small agent-specific shortcut lists and native command classification."""
 
 CATEGORIES = {"native": "原生命令", "tasks": "常用任务", "git": "Git"}
+DEVELOPMENT_RESET_COMMAND = "/clear"
 NATIVE = {
     "codex": [
         ("/compact", "压缩上下文", False),

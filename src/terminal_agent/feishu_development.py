@@ -2,7 +2,9 @@
 
 import hashlib
 
+from .command_catalog import DEVELOPMENT_RESET_COMMAND
 from .development import Development
+from .models import STOPPED
 from .storage import Conflict, NotFound
 
 LABELS = {
@@ -105,8 +107,16 @@ class DevelopmentControls:
             ]
         )
         if w["reset_required"]:
-            elements.append(row(button("重建新会话", token, "development_reset")))
-            elements.append(text_block("上次切换后新会话尚未建立，请先点击「重建新会话」。"))
+            reset_tasks = self.store._rows(
+                "SELECT status FROM tasks WHERE terminal_id=? AND reserved=1 "
+                "AND trim(instruction)=?",
+                (terminal_id, DEVELOPMENT_RESET_COMMAND),
+            )
+            if reset_tasks and reset_tasks[0]["status"] not in STOPPED:
+                elements.append(text_block("正在重建新会话，请稍候。"))
+            else:
+                elements.append(row(button("重建新会话", token, "development_reset")))
+                elements.append(text_block("当前分支的新会话尚未建立，请点击「重建新会话」。"))
         requests = self.development.requests(w["workspace_id"])
         requests.sort(key=lambda r: r["status"] == "merged")
         pages = max(1, (len(requests) + 4) // 5)
@@ -266,11 +276,10 @@ class DevelopmentControls:
                 request_id=context.get("request_id"),
                 expected_result_sha=context.get("expected_result_sha"),
                 expected_target_sha=context.get("expected_target_sha"),
+                feishu_origin={key: context[key] for key in ("app_id", "user_id", "chat_id")},
             )
-            notice = "开发操作完成。"
-            if context["operation"] in {"next", "reset"}:
-                notice = "新会话命令已排队；请等待命令完成后，在当前需求分支输入需求。"
-            elif result.get("status"):
+            notice = ""
+            if result.get("status"):
                 notice = "合并状态：" + LABELS[result["status"]]
             content = self.panel(
                 settings, context["user_id"], context["chat_id"], context["terminal_id"], notice
