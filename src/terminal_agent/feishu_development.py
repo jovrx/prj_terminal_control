@@ -152,7 +152,8 @@ class DevelopmentControls:
         elements.append(
             text_block(
                 "冲突时在集成目录解决冲突、git add 并提交，再点「修复后重新检查」。"
-                "主分支变化时点「重新准备合并」。默认检查为 Git 差异空白检查；"
+                "主分支变化时点「重新准备合并」。主目录未提交改动会自动备份，合入后恢复；"
+                "恢复冲突时保留备份并在详情提示。默认检查为 Git 差异空白检查；"
                 "业务测试通过后台 development_check_commands 配置。",
                 muted=True,
             )

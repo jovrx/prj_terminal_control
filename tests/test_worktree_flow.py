@@ -72,10 +72,9 @@ def test_confirmation_revalidates_target_and_dirty_master_is_preserved(developme
         service.confirm(request["request_id"])
     service.prepare(request["request_id"])
     (root / "base.txt").write_text("uncommitted")
-    with pytest.raises(Conflict, match="未提交"):
-        service.confirm(request["request_id"])
+    assert service.confirm(request["request_id"])["status"] == "merged"
     assert (root / "base.txt").read_text() == "uncommitted"
-    assert not (root / "feature.txt").exists()
+    assert (root / "feature.txt").read_text() == "feature"
 
 
 def test_conflict_keeps_integration_and_other_workspace_can_merge(development):
@@ -271,3 +270,226 @@ def test_restart_recovers_switch_intent_and_requires_new_conversation(developmen
     assert recovered["branch"] != w["branch"] and recovered["generation"] == 2
     assert recovered["reset_required"] == 1 and recovered["next_branch"] is None
     assert git(recovered["path"], "branch", "--show-current") == recovered["branch"]
+
+
+def test_confirm_restores_index_worktree_untracked_and_keeps_runtime(development):
+    service, project, root = development
+    w = service.create(project, "autostash", "codex")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (root / "base.txt").write_text("staged\n")
+    git(root, "add", "base.txt")
+    (root / "base.txt").write_text("unstaged\n")
+    (root / "new 中文.txt").write_bytes(b"untracked\r\n")
+    runtime = root / ".terminal-agent"
+    runtime.mkdir()
+    (runtime / "registration.token").write_text("keep running")
+    result = service.confirm(r["request_id"])
+    assert result["status"] == "merged"
+    assert (root / "feature.txt").read_text() == "feature"
+    assert (root / "base.txt").read_text() == "unstaged\n"
+    assert git(root, "show", ":base.txt") == "staged"
+    assert (root / "new 中文.txt").read_bytes() == b"untracked\r\n"
+    assert (runtime / "registration.token").read_text() == "keep running"
+    assert git(root, "check-ignore", ".terminal-agent/registration.token")
+    assert result["stash_state"] == "restored"
+    assert git(root, "rev-parse", result["stash_ref"]) == result["stash_sha"]
+    assert service.confirm(r["request_id"])["status"] == "merged"
+    assert (root / "base.txt").read_text() == "unstaged\n"
+
+
+def test_confirm_keeps_backup_when_local_changes_conflict_with_merge(development):
+    service, project, root = development
+    w = service.create(project, "conflicting-local", "codex")
+    (Path(w["path"]) / "base.txt").write_text("feature\n")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (root / "base.txt").write_text("local work\n")
+    result = service.confirm(r["request_id"])
+    assert result["status"] == "merged"
+    assert git(root, "show", "HEAD:base.txt") == "feature"
+    assert result["stash_state"] == "conflict"
+    assert "local work" in (root / "base.txt").read_text()
+    assert git(root, "show", result["stash_ref"] + ":base.txt") == "local work"
+    assert result["stash_ref"] in result["detail"]
+    before = (root / "base.txt").read_bytes()
+    service.confirm(r["request_id"])
+    assert (root / "base.txt").read_bytes() == before
+
+
+def test_confirm_restores_saved_changes_if_merge_fails(development, monkeypatch):
+    import terminal_agent.development as module
+
+    service, project, root = development
+    w = service.create(project, "failed-merge", "codex")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (root / "base.txt").write_text("local work")
+    before = git(root, "rev-parse", "HEAD")
+    original = module.git
+
+    def fail_merge(path, *args, **kwargs):
+        if Path(path) == root and args[:2] == ("merge", "--ff-only"):
+            raise Conflict("simulated merge failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "git", fail_merge)
+    with pytest.raises(Conflict, match="simulated merge failure"):
+        service.confirm(r["request_id"])
+    assert git(root, "rev-parse", "HEAD") == before
+    assert (root / "base.txt").read_text() == "local work"
+    assert not (root / "feature.txt").exists()
+    assert service.request(r["request_id"])["stash_state"] == "restored"
+
+
+def test_confirm_refuses_unresolved_index_without_stashing(development):
+    service, project, root = development
+    w = service.create(project, "unresolved", "codex")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    git(root, "checkout", "-b", "other")
+    (root / "base.txt").write_text("other\n")
+    git(root, "commit", "-am", "other")
+    git(root, "checkout", "master")
+    (root / "base.txt").write_text("local\n")
+    git(root, "add", "base.txt")
+    git(root, "stash", "push", "-m", "user backup")
+    # Build Git's three conflict stages without a MERGE_HEAD marker.
+    stages = [
+        git(root, "rev-parse", revision + ":base.txt")
+        for revision in ("HEAD", "other", "stash@{0}")
+    ]
+    index = "0 " + "0" * 40 + "\tbase.txt\n"
+    index += "".join(f"100644 {sha} {stage}\tbase.txt\n" for stage, sha in enumerate(stages, 1))
+    result = subprocess.run(
+        ["git", "-C", str(root), "update-index", "--index-info"],
+        input=index.encode("utf-8"),
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert git(root, "diff", "--name-only", "--diff-filter=U") == "base.txt"
+    before = git(root, "status", "--porcelain")
+    with pytest.raises(Conflict):
+        service.confirm(r["request_id"])
+    assert git(root, "status", "--porcelain") == before
+    assert not (root / "feature.txt").exists()
+
+
+@pytest.mark.parametrize("interrupt_at", ["saving", "saved", "restoring"])
+def test_confirm_recovers_after_process_stops_during_autostash(development, interrupt_at):
+    service, project, root = development
+    w = service.create(project, "interrupted-stash", "codex")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (root / "base.txt").write_text("local work")
+    ref = "refs/termlooper/autostash/interrupted"
+    git(root, "stash", "push", "--include-untracked", "--message", ref)
+    sha = git(root, "rev-parse", "refs/stash")
+    git(root, "merge", "--ff-only", r["result_sha"])
+    if interrupt_at == "restoring":
+        git(root, "stash", "apply", "--index", sha)
+    service._update(
+        "development_merges",
+        "request_id",
+        r["request_id"],
+        stash_path=str(root),
+        stash_ref=ref,
+        stash_sha=None if interrupt_at == "saving" else sha,
+        stash_state=interrupt_at,
+    )
+    restarted = Development(service.store)
+    result = restarted.confirm(r["request_id"])
+    assert result["status"] == "merged"
+    assert (root / "base.txt").read_text() == "local work"
+    assert (root / "feature.txt").read_text() == "feature"
+    assert git(root, "rev-parse", ref) == sha
+    assert result["stash_state"] == ("conflict" if interrupt_at == "restoring" else "restored")
+    assert ref in result["detail"]
+
+
+def test_confirm_does_not_stash_if_integration_was_modified(development):
+    service, project, root = development
+    w = service.create(project, "dirty-integration", "codex")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (Path(r["integration_path"]) / "pending.txt").write_text("not reviewed")
+    (root / "base.txt").write_text("local work")
+    with pytest.raises(Conflict, match="未提交"):
+        service.confirm(r["request_id"])
+    assert (root / "base.txt").read_text() == "local work"
+    assert git(root, "stash", "list") == ""
+    assert service.request(r["request_id"])["stash_state"] is None
+
+
+def test_stashing_dirty_gitignore_keeps_previously_ignored_files_private(development, monkeypatch):
+    import terminal_agent.development as module
+
+    service, project, root = development
+    w = service.create(project, "dirty-ignore", "codex")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (root / ".gitignore").write_text(".worktrees/\n/private cache/\n")
+    cache = root / "private cache"
+    cache.mkdir()
+    (cache / "secret.txt").write_text("keep private")
+    original = module.git
+
+    def inspect_during_merge(path, *args, **kwargs):
+        if Path(path) == root and args[:2] == ("merge", "--ff-only"):
+            assert (cache / "secret.txt").read_text() == "keep private"
+            assert git(root, "status", "--porcelain") == ""
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "git", inspect_during_merge)
+    result = service.confirm(r["request_id"])
+    assert result["status"] == "merged"
+    assert (root / ".gitignore").read_text() == ".worktrees/\n/private cache/\n"
+    assert (cache / "secret.txt").read_text() == "keep private"
+    assert "private cache" not in git(root, "ls-tree", "-r", result["stash_sha"] + "^3")
+    exclude = Path(git(root, "rev-parse", "--git-path", "info/exclude"))
+    if not exclude.is_absolute():
+        exclude = root / exclude
+    assert result["stash_ref"] not in exclude.read_text()
+
+
+def test_confirm_does_not_overwrite_ignored_local_files(development):
+    service, project, root = development
+    w = service.create(project, "ignored-collision", "codex")
+    (Path(w["path"]) / "private.txt").write_text("incoming")
+    r = service.prepare(service.submit(w["workspace_id"], "feature")["request_id"])
+    (root / ".gitignore").write_text(".worktrees/\n/private.txt\n")
+    (root / "private.txt").write_text("local private data")
+    before = git(root, "rev-parse", "HEAD")
+    with pytest.raises(Conflict):
+        service.confirm(r["request_id"])
+    assert git(root, "rev-parse", "HEAD") == before
+    assert (root / "private.txt").read_text() == "local private data"
+    assert (root / ".gitignore").read_text() == ".worktrees/\n/private.txt\n"
+
+
+def test_other_request_cannot_merge_while_target_backup_is_pending(development):
+    service, project, root = development
+    a = service.create(project, "pending-backup", "codex")
+    (Path(a["path"]) / "first.txt").write_text("first")
+    first = service.prepare(service.submit(a["workspace_id"], "first")["request_id"])
+    b = service.create(project, "other-request", "codex")
+    (Path(b["path"]) / "second.txt").write_text("second")
+    second = service.prepare(service.submit(b["workspace_id"], "second")["request_id"])
+    (root / "base.txt").write_text("local work")
+    ref = "refs/termlooper/autostash/pending"
+    git(root, "stash", "push", "--message", ref)
+    sha = git(root, "rev-parse", "refs/stash")
+    service._update(
+        "development_merges",
+        "request_id",
+        first["request_id"],
+        stash_path=str(root),
+        stash_ref=ref,
+        stash_sha=sha,
+        stash_state="saved",
+    )
+    before = git(root, "rev-parse", "HEAD")
+    with pytest.raises(Conflict, match="待恢复"):
+        service.confirm(second["request_id"])
+    assert git(root, "rev-parse", "HEAD") == before
+    assert git(root, "show", sha + ":base.txt") == "local work"
+    assert not (root / "second.txt").exists()

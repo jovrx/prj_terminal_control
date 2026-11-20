@@ -52,6 +52,13 @@ def initialize(store):
             "reset_required": "INTEGER NOT NULL DEFAULT 0",
         },
         "development_operations": {"owner_pid": "INTEGER", "owner_created": "REAL"},
+        "development_merges": {
+            "stash_path": "TEXT",
+            "stash_ref": "TEXT",
+            "stash_sha": "TEXT",
+            "stash_state": "TEXT",
+            "stash_excludes": "TEXT",
+        },
     }
     for table, fields in additions.items():
         columns = {row[1] for row in store.db.execute(f"PRAGMA table_info({table})")}
@@ -331,6 +338,143 @@ class Development:
             raise Conflict("目录存在未提交修改，请先提交或处理后重试。")
         self._no_operation(path)
 
+    def _exclude_runtime(self, path):
+        """Keep generated Hook registrations available while saving user files."""
+        if not (Path(path) / ".terminal-agent").is_dir():
+            return
+        exclude = Path(
+            git(path, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+        )
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        content = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        if "/.terminal-agent/" not in content.splitlines():
+            with exclude.open("a", encoding="utf-8") as stream:
+                stream.write("\n/.terminal-agent/\n")
+
+    def _exclude_file(self, path):
+        return Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+
+    def _clear_stash_excludes(self, r):
+        if r["stash_excludes"]:
+            exclude = self._exclude_file(r["stash_path"])
+            content = exclude.read_text(encoding="utf-8")
+            exclude.write_text(content.replace(r["stash_excludes"], "", 1), encoding="utf-8")
+
+    def _saved_stash(self, r):
+        if r["stash_sha"]:
+            return r["stash_sha"]
+        # A process may stop after Git saved the files but before SQLite recorded the SHA.
+        for line in git(r["stash_path"], "stash", "list", "--format=%H %gs").splitlines():
+            sha, _, subject = line.partition(" ")
+            if subject.endswith(": " + r["stash_ref"]):
+                return sha
+        return None
+
+    def _save_target_changes(self, r, path):
+        self._no_operation(path)
+        if git(path, "diff", "--name-only", "--diff-filter=U"):
+            raise Conflict("主目录存在未解决的冲突，请先处理后再合并。")
+        self._exclude_runtime(path)
+        for pending in self.store._rows(
+            "SELECT * FROM development_merges WHERE stash_state IN "
+            "('saving','saved','restoring') AND request_id<>?",
+            (r["request_id"],),
+        ):
+            if Path(pending["stash_path"]).resolve() == Path(path).resolve():
+                raise Conflict(f"主目录仍有待恢复的备份 {pending['stash_ref']}，请先处理。")
+        if not git(path, "status", "--porcelain"):
+            return
+        ref = f"refs/termlooper/autostash/{uuid.uuid4().hex}"
+        # Removing a dirty .gitignore must not expose caches, secrets or virtualenvs.
+        ignored = git(
+            path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"
+        )
+        patterns = []
+        for name in ignored.split("\0"):
+            if name:
+                escaped = "".join("\\" + char if char in "\\*?[]!# " else char for char in name)
+                patterns.append("/" + escaped)
+        block = "\n# " + ref + "\n" + "\n".join(patterns) + "\n# end " + ref + "\n"
+        self._update(
+            "development_merges",
+            "request_id",
+            r["request_id"],
+            stash_path=str(path),
+            stash_ref=ref,
+            stash_sha=None,
+            stash_state="saving",
+            stash_excludes=block,
+        )
+        exclude = self._exclude_file(path)
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as stream:
+            stream.write(block)
+        git(path, "stash", "push", "--include-untracked", "--message", ref)
+        saved = self.request(r["request_id"])
+        sha = self._saved_stash(saved)
+        if not sha:
+            raise Conflict("未能确认主目录改动的备份，请检查 Git stash 后重试。")
+        git(path, "update-ref", ref, sha)
+        self._update(
+            "development_merges",
+            "request_id",
+            r["request_id"],
+            stash_sha=sha,
+            stash_state="saved",
+        )
+
+    def _restore_target_changes(self, r):
+        if r["stash_state"] not in {"saving", "saved", "restoring"}:
+            return
+        path, ref = r["stash_path"], r["stash_ref"]
+        sha = self._saved_stash(r)
+        if not sha:
+            self._clear_stash_excludes(r)
+            self._update(
+                "development_merges",
+                "request_id",
+                r["request_id"],
+                stash_state="restored",
+            )
+            return
+        # A stable ref survives later stash pushes/drops; never pop or delete the backup.
+        git(path, "update-ref", ref, sha)
+        if r["stash_state"] == "restoring":
+            state = "conflict"
+            message = f"恢复本地改动时服务中断，请检查主目录；备份保留在 {ref}，请勿重复应用。"
+        else:
+            self._update(
+                "development_merges",
+                "request_id",
+                r["request_id"],
+                stash_sha=sha,
+                stash_state="restoring",
+            )
+            try:
+                result = git(path, "stash", "apply", "--index", sha, check=False)
+                error = (result.stderr or result.stdout) if result.returncode else ""
+            except Conflict as exc:
+                error = str(exc)
+            if error:
+                state = "conflict"
+                message = (
+                    "本地改动自动恢复未完成，请在主目录处理冲突。"
+                    f"完整备份保留在 {ref}；核对目录后可用 git stash apply --index {ref} 恢复。\n"
+                    + error[-1600:]
+                )
+            else:
+                self._clear_stash_excludes(r)
+                state = "restored"
+                message = f"主目录未提交改动已自动保存并恢复（含暂存区）；备份：{ref}。"
+        self._update(
+            "development_merges",
+            "request_id",
+            r["request_id"],
+            stash_sha=sha,
+            stash_state=state,
+            detail=r["detail"] + "\n" + message,
+        )
+
     def submit(self, workspace_id, title, *, expected_branch=None, guard=None):
         w = self.workspace(workspace_id)
         with repository_lock(w["root"]):
@@ -566,7 +710,10 @@ class Development:
         with repository_lock(r["root"]):
             r = self.request(request_id)
             if r["status"] == "merged":
-                return r
+                if r["stash_state"] in {"saving", "saved", "restoring"}:
+                    with self._target_idle(r["stash_path"]):
+                        self._restore_target_changes(r)
+                return self.request(request_id)
             if r["status"] != "ready":
                 raise Conflict("合并尚未通过检查，请先准备合并或修复后重新检查。")
             if (
@@ -582,6 +729,9 @@ class Development:
             # Recover a crash after the ref was advanced but before the DB was updated.
             if current == r["result_sha"]:
                 self._update("development_merges", "request_id", request_id, status="merged")
+                if r["stash_state"] in {"saving", "saved", "restoring"}:
+                    with self._target_idle(r["stash_path"]):
+                        self._restore_target_changes(r)
                 return self.request(request_id)
             if current != r["target_sha"]:
                 raise Conflict("主分支已变化，请重新准备合并并检查后再确认。")
@@ -595,8 +745,26 @@ class Development:
                     target_path = next(v[9:] for v in values if v.startswith("worktree "))
             if target_path:
                 with self._target_idle(target_path):
-                    self._clean(target_path)
-                    git(target_path, "merge", "--ff-only", r["result_sha"])
+                    if r["stash_state"] in {"saving", "saved", "restoring"}:
+                        self._restore_target_changes(r)
+                        r = self.request(request_id)
+                    if r["stash_state"] == "conflict":
+                        raise Conflict(f"主目录改动尚未恢复，请先核对备份 {r['stash_ref']}。")
+                    try:
+                        self._save_target_changes(r, target_path)
+                        self._clean(target_path)
+                        git(
+                            target_path,
+                            "merge",
+                            "--ff-only",
+                            "--no-overwrite-ignore",
+                            r["result_sha"],
+                        )
+                        self._update(
+                            "development_merges", "request_id", request_id, status="merged"
+                        )
+                    finally:
+                        self._restore_target_changes(self.request(request_id))
             else:
                 git(
                     r["root"],
