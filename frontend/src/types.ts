@@ -204,10 +204,16 @@ export interface EditableSettings {
   detector_rules: Record<string, string>
 }
 export type ShortcutAgent = 'codex' | 'claude'
-export type ShortcutCategory = 'native' | 'tasks' | 'git'
+export type ShortcutSource = 'native' | 'tasks' | 'git'
+export type ShortcutCategory = 'favorites' | ShortcutSource
+export interface Shortcut {
+  id: string
+  label: string
+  instruction: string
+}
 export type ShortcutCatalogs = Record<
   ShortcutAgent,
-  Record<ShortcutCategory, { label: string; instruction: string }[]>
+  Record<ShortcutSource, Shortcut[]> & { favorites: string[]; category_order: ShortcutCategory[] }
 >
 
 export interface Preferences {

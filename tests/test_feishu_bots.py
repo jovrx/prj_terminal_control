@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from terminal_agent.api import create_app
 from terminal_agent.config import Settings
 from terminal_agent.feishu import EventError
-from terminal_agent.feishu_settings import decrypt_settings, encrypt_settings
+from terminal_agent.feishu_settings import decrypt_settings, encrypt_settings, restore_feishu
 from terminal_agent.models import Status, TaskRequest
 from terminal_agent.service import Manager
 from terminal_agent.storage import Store
@@ -150,6 +150,8 @@ def test_shortcuts_save_during_active_task_without_resetting_runtime(fleet, path
         runtime.enqueue_reply(runtime.settings, "queued-reply", "pending")
     catalogs = client.get("/api/settings", headers=AUTH).json()["feishu"]["shortcut_catalogs"]
     catalogs["codex"]["native"][0]["label"] = "运行中修改"
+    catalogs["codex"]["category_order"] = ["git", "favorites", "native", "tasks"]
+    catalogs["codex"]["favorites"] = [catalogs["codex"]["native"][0]["id"]]
     response = client.patch(path, headers=AUTH, json={"shortcut_catalogs": catalogs})
     assert response.status_code == 200, response.text
     assert store.get_task(task["task_id"]) == task
@@ -159,6 +161,23 @@ def test_shortcuts_save_during_active_task_without_resetting_runtime(fleet, path
         assert "existing-event" in runtime.chat.seen
         assert runtime.replies.qsize() == 1
     assert settings.feishu.shortcut_catalogs.model_dump() == catalogs
+    restored = Settings()
+    restore_feishu(restored, store)
+    assert restored.feishu.shortcut_catalogs.model_dump() == catalogs
+
+
+def test_shared_shortcuts_reject_unknown_favorites_or_duplicate_categories(fleet):
+    client, _, _, _ = fleet
+    catalogs = client.get("/api/settings", headers=AUTH).json()["feishu"]["shortcut_catalogs"]
+    for change in (
+        {"favorites": ["missing"]},
+        {"category_order": ["favorites", "native", "native", "git"]},
+    ):
+        changes = {**catalogs, "codex": catalogs["codex"] | change}
+        result = client.patch(BASE + "/shared", headers=AUTH, json={"shortcut_catalogs": changes})
+        assert result.status_code == 422
+    saved = client.get("/api/settings", headers=AUTH).json()["feishu"]["shortcut_catalogs"]
+    assert saved == catalogs
 
 
 def test_pairing_and_reply_delivery_stay_with_origin_and_revoke_is_local(fleet, monkeypatch):

@@ -24,6 +24,7 @@ const bots = computed<FeishuBot[]>(
     ],
 )
 const selectedId = ref('default')
+const section = ref<'bots' | 'shortcuts'>('bots')
 const selected = computed(
   () => bots.value.find((bot) => bot.bot_id === selectedId.value) || bots.value[0]!,
 )
@@ -121,72 +122,93 @@ async function remove(bot: FeishuBot) {
 </script>
 <template>
   <div class="channel-detail">
-    <section class="panel feishu-roster">
-      <div class="panel-heading">
-        <div>
-          <h3>飞书机器人</h3>
-          <p>各机器人独立连接与授权，共用卡片、项目、终端和快捷命令。</p>
+    <div class="feishu-sections" role="group" aria-label="飞书设置">
+      <button
+        type="button"
+        :aria-pressed="section === 'bots'"
+        aria-controls="feishu-bots-panel"
+        @click="section = 'bots'"
+      >
+        机器人管理
+      </button>
+      <button
+        type="button"
+        :aria-pressed="section === 'shortcuts'"
+        aria-controls="feishu-shortcuts-panel"
+        @click="section = 'shortcuts'"
+      >
+        共用快捷命令
+      </button>
+    </div>
+    <div v-show="section === 'bots'" id="feishu-bots-panel" class="feishu-bot-workspace">
+      <section class="panel feishu-roster">
+        <div class="panel-heading">
+          <div>
+            <h3>飞书机器人</h3>
+          </div>
+          <ElButton :disabled="locked" @click="adding = true">添加机器人</ElButton>
         </div>
-        <ElButton :disabled="locked" @click="adding = true">添加机器人</ElButton>
-      </div>
-      <ul class="feishu-bot-list" aria-label="飞书机器人列表">
-        <li
-          v-for="bot in bots"
-          :key="bot.bot_id"
-          :class="{ selected: selected.bot_id === bot.bot_id }"
-        >
-          <div class="feishu-bot-name">
-            <strong>{{ bot.name }}</strong
-            ><span v-if="bot.bot_id === 'default'" class="muted">默认</span>
-          </div>
-          <StatusBadge
-            :label="state(bot)"
-            :tone="!bot.enabled ? 'neutral' : state(bot) === '已连接' ? 'green' : 'neutral'"
-          />
-          <div class="feishu-bot-actions">
-            <ElButton
-              :aria-label="`配置 ${bot.name}`"
-              :aria-pressed="selected.bot_id === bot.bot_id"
-              @click="selectedId = bot.bot_id"
-              >配置</ElButton
-            ><ElButton
-              :disabled="locked"
-              :aria-label="`${bot.enabled ? '停用' : '启用'} ${bot.name}`"
-              @click="toggle(bot)"
-              >{{ bot.enabled ? '停用' : '启用' }}</ElButton
-            ><ElButton
-              v-if="bot.bot_id !== 'default'"
-              :disabled="locked"
-              :aria-label="`删除 ${bot.name}`"
-              text
-              type="danger"
-              @click="remove(bot)"
-              >删除</ElButton
-            >
-          </div>
-        </li>
-      </ul>
-      <p v-if="hasActiveTasks" class="inline-notice">
-        存在活动任务，机器人连接配置暂不可修改；共用快捷命令仍可编辑和保存。
-      </p>
-      <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-    </section>
-    <KeepAlive
-      ><FeishuSettings
-        :key="selected.bot_id"
-        :data="selected"
-        :bot-id="selected.bot_id"
-        :bot-name="selected.name"
-        :enabled="selected.enabled"
-        :online="online"
-        :has-active-tasks="hasActiveTasks"
-        :request="request"
-        :terminals="terminals"
-        :port="data.service.port"
-        :connection="connection"
-        @saved="saved"
-    /></KeepAlive>
+        <ul class="feishu-bot-list" aria-label="飞书机器人列表">
+          <li
+            v-for="bot in bots"
+            :key="bot.bot_id"
+            :class="{ selected: selected.bot_id === bot.bot_id }"
+          >
+            <div class="feishu-bot-name">
+              <strong>{{ bot.name }}</strong
+              ><span v-if="bot.bot_id === 'default'" class="muted">默认</span>
+            </div>
+            <StatusBadge
+              :label="state(bot)"
+              :tone="!bot.enabled ? 'neutral' : state(bot) === '已连接' ? 'green' : 'neutral'"
+            />
+            <div class="feishu-bot-actions">
+              <ElButton
+                :aria-label="`配置 ${bot.name}`"
+                :aria-pressed="selected.bot_id === bot.bot_id"
+                @click="selectedId = bot.bot_id"
+                >配置</ElButton
+              ><ElButton
+                :disabled="locked"
+                :aria-label="`${bot.enabled ? '停用' : '启用'} ${bot.name}`"
+                @click="toggle(bot)"
+                >{{ bot.enabled ? '停用' : '启用' }}</ElButton
+              ><ElButton
+                v-if="bot.bot_id !== 'default'"
+                :disabled="locked"
+                :aria-label="`删除 ${bot.name}`"
+                text
+                type="danger"
+                @click="remove(bot)"
+                >删除</ElButton
+              >
+            </div>
+          </li>
+        </ul>
+        <p v-if="hasActiveTasks" class="inline-notice">
+          存在活动任务，机器人连接配置暂不可修改；共用快捷命令仍可编辑和保存。
+        </p>
+        <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+      </section>
+      <KeepAlive
+        ><FeishuSettings
+          :key="selected.bot_id"
+          :data="selected"
+          :bot-id="selected.bot_id"
+          :bot-name="selected.name"
+          :enabled="selected.enabled"
+          :online="online"
+          :has-active-tasks="hasActiveTasks"
+          :request="request"
+          :terminals="terminals"
+          :port="data.service.port"
+          :connection="connection"
+          @saved="saved"
+      /></KeepAlive>
+    </div>
     <FeishuSharedSettings
+      v-show="section === 'shortcuts'"
+      id="feishu-shortcuts-panel"
       :data="current.feishu"
       :online="online"
       :request="request"
