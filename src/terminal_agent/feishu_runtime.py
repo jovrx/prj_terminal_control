@@ -171,6 +171,10 @@ class FeishuRuntime:
             self.cards.deliver_history_screenshot(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "terminal_key" in content:
             self.cards.deliver_terminal_key(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "terminal_menu" in content:
+            self.cards.deliver_terminal_menu(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "resume" in content:
+            self.cards.resume.deliver(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "topmost" in content:
             self.cards.deliver_topmost(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "rescan" in content:

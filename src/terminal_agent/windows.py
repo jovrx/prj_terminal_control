@@ -621,7 +621,7 @@ class WindowsBackend:
             if not self.validate(window):
                 raise InputError("后台输入已尝试提交，但窗口身份已变化；不会自动重试。")
 
-    def send_key(self, window, key, *, expected_agent=None):
+    def send_key(self, window, key, *, expected_agent=None, expected_digest=None):
         from .console_input_probe import safe_screen, screen_digest
 
         if key not in {"up", "down", "esc", "enter", "ctrl_c"}:
@@ -631,7 +631,10 @@ class WindowsBackend:
         screen = self.capture(window)
         if not safe_screen(screen):
             raise InputError("终端当前不可接收快捷键。")
-        if key == "enter":
+        current_digest = screen_digest(screen)
+        if expected_digest and current_digest != expected_digest:
+            raise InputError("终端画面已变化，请刷新菜单后重试。")
+        if key == "enter" and not expected_digest:
             from .detector import Detector
 
             observation = Detector().detect(screen)
@@ -644,7 +647,7 @@ class WindowsBackend:
         request = {
             "window": asdict(window),
             "key": key,
-            "expected_digest": screen_digest(screen),
+            "expected_digest": current_digest,
             "uia_timeout": self.uia_timeout,
             "settle": self.paste_settle,
         }

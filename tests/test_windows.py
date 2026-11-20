@@ -263,6 +263,24 @@ def test_send_key_rejects_unsupported_key_before_starting_helper(monkeypatch):
         backend.send_key(WINDOW_FOR_INPUT, "delete")
 
 
+def test_menu_enter_rejects_a_changed_highlight_before_starting_helper(monkeypatch):
+    import subprocess
+
+    from terminal_agent.console_input_probe import screen_digest
+    from terminal_agent.models import Screen
+    from terminal_agent.windows import WindowsBackend
+
+    earlier = Screen(text="Select a session\n› First\n  Second")
+    backend = WindowsBackend()
+    backend.validate = lambda _: True
+    backend.capture = lambda _: Screen(text="Select a session\n  First\n› Second")
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("stale menu must not send Enter")
+    )
+    with pytest.raises(InputError, match="画面已变化"):
+        backend.send_key(WINDOW_FOR_INPUT, "enter", expected_digest=screen_digest(earlier))
+
+
 @pytest.mark.parametrize(
     "text,agent",
     [

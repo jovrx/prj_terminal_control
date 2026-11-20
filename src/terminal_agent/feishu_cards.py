@@ -15,6 +15,7 @@ from .feishu import FeishuAPIError, FeishuBusy
 from .feishu_chat import AGENTS, Conversation
 from .feishu_project_suggestions import FeishuProjectSuggestions
 from .feishu_projects import FeishuProjectControls
+from .feishu_resume import ResumeControls
 from .feishu_terminal_controls import TerminalControls
 from .models import TaskRequest
 from .scrollshot import HistoryChanged, RestoreError
@@ -32,7 +33,9 @@ CONFIRMATION_CARD_KINDS = {
 }
 QUEUED_CARD_KINDS = {
     "create_terminal_request", "development_request", "project_request", "project_suggestion_scan",
+    "resume_form", "terminal_menu",
 }
+MENU_KEYS = {"up": "↑ 上移", "down": "↓ 下移", "enter": "确认", "esc": "取消"}
 STATES = {
     "ready": "空闲",
     "running": "执行中",
@@ -67,7 +70,7 @@ TASK_HINTS = {
     "READY": "即将发送任务，请稍候。",
     "SENDING": "正在向终端发送，请勿重复提交。",
     "RUNNING": "终端正在执行，可刷新状态或查看截图。",
-    "WAITING_APPROVAL": "请在电脑上完成确认或登录，再刷新状态。",
+    "WAITING_APPROVAL": "请使用「终端按键」中的「操作终端菜单」，或在电脑上完成确认后刷新状态。",
     "WAITING_RECOVERY": "正在等待自动恢复，请稍候。",
     "RECOVERING": "正在验证恢复结果，请稍候。",
     "COMPLETED": "任务已完成，可继续填写下一项任务。",
@@ -238,6 +241,7 @@ class FeishuCards:
     def __init__(self, chat, send, *, clock=time.time):
         self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
         self.terminal_controls = TerminalControls(self)
+        self.resume = ResumeControls(self)
         from .feishu_development import DevelopmentControls
 
         self.development = DevelopmentControls(self)
@@ -329,10 +333,14 @@ class FeishuCards:
         return collapsed("终端管理", controls)
 
     @staticmethod
-    def _terminal_keys(token):
+    def _terminal_keys(token, agent):
+        menu = [button("操作终端菜单", token, "menu_open")]
+        if agent == "codex":
+            menu.append(button("恢复 Codex 会话", token, "resume_open"))
         return collapsed(
             "终端按键",
             [
+                row(*menu),
                 text_block("直接操作终端，点击后立即执行。", muted=True),
                 *actions(
                     button("回车", token, "key", key="enter"),
@@ -845,7 +853,7 @@ class FeishuCards:
         ))
         if development_entry := self.development.entry(target["terminal_id"], token):
             elements.append(development_entry)
-        elements.append(self._terminal_keys(token))
+        elements.append(self._terminal_keys(token, target["agent"]))
         if self.store.closing_terminal(target["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(target, token))
         elements.append(
@@ -987,7 +995,7 @@ class FeishuCards:
             form_action = re.fullmatch(
                 r"(submit|category|more|shortcut|pool_task|status|screenshot|create_terminal|assign_project|"
                 r"project_open|project_up|project_jump|project_page|project_drive|project_create|"
-                r"project_sort_save|development_submit|development_next)"
+                r"project_sort_save|development_submit|development_next|resume_submit)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name") or "",
             )
@@ -1018,6 +1026,25 @@ class FeishuCards:
                 settings, header, event, context, token, operation
             ):
                 return handled
+            if handled := self.resume.handle(settings, header, event, context, token, operation):
+                return handled
+            if operation in {"menu_open", "menu_key", "menu_refresh"}:
+                kinds = {"workspace", "result"} if operation == "menu_open" else {"terminal_menu"}
+                if context["kind"] not in kinds:
+                    raise ValueError("wrong menu context")
+                if not self._matches_fixed(settings, context):
+                    raise Conflict("机器人的终端或项目绑定已变化，请重新打开控制台。")
+                key = value.get("key") if operation == "menu_key" else None
+                if operation == "menu_key" and key not in MENU_KEYS:
+                    raise ValueError("invalid menu key")
+                request_id = header["event_id"]
+                if not isinstance(request_id, str) or not 1 <= len(request_id) <= 200:
+                    raise ValueError("invalid event id")
+                self.send(settings, event["context"]["open_message_id"], {
+                    "terminal_menu": token, "key": key, "request_id": request_id,
+                    "queued_at": self.clock(),
+                })
+                return response("正在获取终端画面。" if key is None else "已请求操作终端菜单。")
             if operation == "console":
                 return response("控制台已刷新", self._console(settings, user_id, chat_id))
             if operation in {"change_project", "project_bind_list"}:
@@ -1673,7 +1700,7 @@ class FeishuCards:
         elements.extend(actions(*secondary))
         if screenshot:
             elements.append(collapsed("结果截图 · 点击展开", screenshot))
-        elements.append(self._terminal_keys(token))
+        elements.append(self._terminal_keys(token, task["agent"]))
         if self.store.closing_terminal(terminal["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(terminal, token))
         elements.append(
@@ -1846,6 +1873,106 @@ class FeishuCards:
                 notifier.send_text(
                     context["chat_id"], str(exc), uuid="terminal-key-error:" + payload["request_id"]
                 )
+
+    def deliver_terminal_menu(self, settings, payload, notifier, manager):
+        now = self.clock()
+        token, event_id = payload["terminal_menu"], payload["request_id"]
+        context = self.store.feishu_card(token, now)
+
+        def authorized():
+            return (
+                context
+                and context["app_id"] == settings.app_id
+                and 0 <= self.clock() - payload["queued_at"] <= 120
+                and self.store.feishu_card(token, self.clock())
+                and self._bound(settings, context["user_id"], context["chat_id"])
+                and self._matches_fixed(settings, context)
+            )
+
+        if not authorized():
+            return
+        terminal_id, agent = context["terminal_id"], context["agent"]
+        user, chat = context["user_id"], context["chat_id"]
+        key = payload["key"]
+        if not self.store.claim_capture_request(f"menu-event:{settings.app_id}:{event_id}", now):
+            return
+        key_sent = uploading = False
+        try:
+            with manager.lock:
+                if not authorized():
+                    return
+                target = self.store.get_terminal(terminal_id)
+                if (
+                    not target["present"] or not target["visible"]
+                    or target["agent"] not in {agent, "unknown"}
+                ):
+                    raise Conflict("终端已关闭或身份已变化，请重新选择终端。")
+                if context["kind"] == "terminal_menu":
+                    current_view = self.store.claim_capture_request(f"menu-view:{token}", now)
+                    if key and not current_view:
+                        raise Conflict("此画面已更新，请使用最新的终端菜单卡片。")
+                if key:
+                    digest = context.get("menu_digest")
+                    if not digest:
+                        raise Conflict("当前画面无法核验，请刷新终端菜单。")
+                    manager.send_key(
+                        terminal_id, agent, key, guard=authorized, expected_digest=digest,
+                    )
+                    key_sent = True
+                with self.store.lock:
+                    if terminal_id in self.store.capturing_windows:
+                        raise Conflict("目标终端正在截图，请稍后刷新画面。")
+                    self.store.capturing_windows.add(terminal_id)
+                try:
+                    from .console_input_probe import safe_screen, screen_digest
+
+                    window = raw_window(target)
+                    before = manager.backend.capture(window)
+                    png = manager.backend.screenshot(window)
+                    after = manager.backend.capture(window)
+                    digest = None
+                    if safe_screen(before) and before.text.strip() and safe_screen(after):
+                        before_digest = screen_digest(before)
+                        if before_digest == screen_digest(after):
+                            digest = before_digest
+                finally:
+                    with self.store.lock:
+                        self.store.capturing_windows.discard(terminal_id)
+            if not authorized():
+                return
+            uploading = True
+            image_key = notifier.upload_image(png)
+            uploading = False
+            if not authorized():
+                return
+            next_token = self._context(
+                settings, user, chat, kind="terminal_menu", terminal_id=terminal_id, agent=agent,
+                menu_digest=digest,
+            )
+            controls = (
+                actions(*(
+                    button(label, next_token, "menu_key", key=value)
+                    for value, label in MENU_KEYS.items()
+                ))
+                if digest else [text_block("暂时无法核验终端画面。请刷新后再操作。")]
+            )
+            content = card("终端菜单", [
+                text_block(self._summary(target)),
+                {
+                    "tag": "img", "img_key": image_key, "alt": plain("当前终端画面"),
+                    "preview": True, "scale_type": "fit_horizontal",
+                },
+                *controls,
+                row(button("刷新画面", next_token, "menu_refresh")),
+            ])
+            notifier.send_card(chat, content, uuid=f"menu:{event_id}")
+        except (Conflict, NotFound, InputError, httpx.HTTPError, FeishuAPIError) as exc:
+            if not authorized():
+                return
+            message = screenshot_error(exc, uploading=uploading)
+            if key_sent:
+                message = f"已发送「{MENU_KEYS[key]}」。{message}"
+            notifier.send_text(chat, message, uuid=f"menu-error:{event_id}")
 
     def deliver_topmost(self, settings, payload, notifier, manager):
         now = self.clock()
