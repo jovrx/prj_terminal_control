@@ -2,6 +2,7 @@
 database_path = "data/terminal-agent.db"
 host = "127.0.0.1"
 port = 8765
+# console_url = "https://termlooper.example.com/" # Optional console address for Feishu links.
 poll_seconds = 2
 # Before sending: deadline. After sending: one reminder, then keep tracking until completion.
 timeout_seconds = 1800

@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from .config import Settings
+from .development_history import stop_queued
 from .feishu import FeishuBusy, FeishuIngress, Notifier
 from .feishu_cards import FeishuCards
 from .feishu_chat import FeishuChat
@@ -51,7 +52,7 @@ class FeishuRuntime:
 
     def enqueue_reply(self, settings, message_id, content):
         if settings is not self.settings or not settings.enabled:
-            return
+            return False
         key = self._read_key(content)
         with self.queue_lock:
             if key and key in self.pending_reads:
@@ -69,6 +70,7 @@ class FeishuRuntime:
                 raise FeishuBusy("请求较多，队列已满，本次操作未受理，请稍后重试。") from None
             if key:
                 self.pending_reads.add(key)
+        return True
 
     @staticmethod
     def _read_key(content):
@@ -84,14 +86,19 @@ class FeishuRuntime:
         return None
 
     def clear_replies(self):
+        abandoned = []
         with self.queue_lock:
             while True:
                 try:
-                    self.replies.get_nowait()
+                    _, _, content = self.replies.get_nowait()
                 except Empty:
                     break
+                if isinstance(content, dict) and content.get("merge_operation_id"):
+                    abandoned.append(content["merge_operation_id"])
             self.pending_reads.clear()
             self.notifier.pending_messages.clear()
+        for operation_id in abandoned:
+            stop_queued(self.store, operation_id, "飞书配置已变化，请刷新卡片后重试。")
 
     def replace(self, settings):
         self.clear_replies()

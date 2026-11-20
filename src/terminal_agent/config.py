@@ -4,7 +4,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
 from .detector import DEFAULT_RULES
 
@@ -87,6 +87,7 @@ class Settings(BaseModel):
     database_path: str = "data/terminal-agent.db"
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1, le=65535)
+    console_url: HttpUrl | None = None
     api_token: str = Field(default="", repr=False)
     poll_seconds: float = Field(default=2, ge=0.1, le=60)
     timeout_seconds: int = Field(default=1800, ge=1, le=86400)

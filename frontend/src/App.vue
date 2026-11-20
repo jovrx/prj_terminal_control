@@ -103,7 +103,8 @@ const subtitles = {
 watch(
   view,
   (value) => {
-    window.history.replaceState(null, '', `/#${value}`)
+    const search = value === 'terminals' ? window.location.search : ''
+    window.history.replaceState(null, '', `${window.location.pathname}${search}#${value}`)
   },
   { immediate: true },
 )

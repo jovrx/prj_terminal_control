@@ -17,6 +17,7 @@ from .channel_api import channel_router
 from .channel_runtime import ChannelService
 from .config import Settings
 from .console import SettingsPatch, apply_overrides, public_settings, update_settings
+from .development_history import project_merges
 from .feishu import EventError
 from .feishu_runtime import FeishuFleet
 from .feishu_settings import FeishuBotPatch, FeishuPatch, FeishuSharedPatch, restore_feishu
@@ -245,6 +246,18 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.get("/api/projects", dependencies=protected)
     def projects():
         return store.list_projects()
+
+    @app.get("/api/projects/{project_id}/development/merges", dependencies=protected)
+    def development_merges(project_id: str):
+        store.get_project(project_id)
+        return project_merges(store, project_id)
+
+    @app.get("/api/projects/{project_id}/development/merges/{entry_id}", dependencies=protected)
+    def development_merge(project_id: str, entry_id: str):
+        entry = project_merges(store, project_id, entry_id)
+        if entry is None:
+            raise NotFound("合并申请或操作不存在")
+        return entry
 
     @app.post("/api/terminals/project-suggestions", dependencies=protected)
     def detect_project_suggestions():

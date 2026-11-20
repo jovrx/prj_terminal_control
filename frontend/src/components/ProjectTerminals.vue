@@ -24,6 +24,7 @@ import type {
   TerminalLaunch,
 } from '../types'
 import ProjectDialog from './ProjectDialog.vue'
+import ProjectMergeHistory from './ProjectMergeHistory.vue'
 import TerminalCard from './TerminalCard.vue'
 
 const props = defineProps<{
@@ -41,6 +42,11 @@ const props = defineProps<{
 const emit = defineEmits<{ refresh: []; create: [terminal: Terminal]; inspect: [id: string] }>()
 const selectedProject = ref(''),
   selectedTerminal = ref('')
+const mergeLink = new URLSearchParams(window.location.search)
+const linkedProject = mergeLink.get('mergeProject')
+const linkedMerge = mergeLink.get('merge') || ''
+const mergeHistoryOpen = ref(!!linkedProject && !!linkedMerge)
+let followMergeLink = mergeHistoryOpen.value
 const collapsed = ref(new Set<string>())
 const dialogOpen = ref(false),
   editing = ref<Project | null>(null)
@@ -235,6 +241,14 @@ const starting = computed(
 watch(
   [() => props.projects, () => props.terminals],
   () => {
+    if (
+      followMergeLink &&
+      linkedProject &&
+      props.projects.some((p) => p.project_id === linkedProject)
+    ) {
+      selectProject(linkedProject)
+      followMergeLink = false
+    }
     if (
       !selectedProject.value ||
       (selectedProject.value !== 'ungrouped' &&
@@ -468,6 +482,12 @@ async function remove() {
           <p v-else-if="project">尚未启用项目 Hook，使用终端状态检测</p>
         </div>
         <div v-if="project" class="project-actions">
+          <ElButton
+            :aria-expanded="mergeHistoryOpen"
+            aria-controls="project-merge-history"
+            @click="mergeHistoryOpen = !mergeHistoryOpen"
+            >开发与合并</ElButton
+          >
           <ElButton :disabled="!online || busy" :loading="hookBusy" @click="enableHooks">{{
             agentStatus?.hook.enabled ? '更新项目 Hook' : '启用项目 Hook'
           }}</ElButton>
@@ -498,6 +518,13 @@ async function remove() {
           /></ElButton>
         </div>
       </div>
+      <ProjectMergeHistory
+        v-if="project && mergeHistoryOpen"
+        :key="project.project_id"
+        :project-id="project.project_id"
+        :initial-entry="project.project_id === linkedProject ? linkedMerge : ''"
+        :request="request"
+      />
       <p v-if="busy" class="project-launch-status" role="status">正在打开新窗口…</p>
       <template v-for="start in starts" :key="start.request_id"
         ><p v-if="start.status === 'pending' && !busy" class="project-launch-status" role="status">

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import psutil
 
+from .development_history import record
 from .parallel_development import repository_root
 from .storage import Conflict, NotFound
 
@@ -42,6 +43,12 @@ def initialize(store):
             action TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
             detail TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS development_merge_events (
+            id INTEGER PRIMARY KEY, operation_id TEXT NOT NULL, at TEXT NOT NULL,
+            stage TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS development_merge_event_operation
+            ON development_merge_events(operation_id, id);
     """)
 
     additions = {
@@ -51,7 +58,10 @@ def initialize(store):
             "next_title": "TEXT",
             "reset_required": "INTEGER NOT NULL DEFAULT 0",
         },
-        "development_operations": {"owner_pid": "INTEGER", "owner_created": "REAL"},
+        "development_operations": {
+            "owner_pid": "INTEGER", "owner_created": "REAL",
+            "request_id": "TEXT", "branch": "TEXT", "title": "TEXT",
+        },
         "development_merges": {
             "stash_path": "TEXT",
             "stash_ref": "TEXT",
@@ -148,19 +158,23 @@ class Development:
                         "AND owner_pid=? AND owner_created=?",
                         (lease["terminal_id"], lease["owner_pid"], lease["owner_created"]),
                     )
-        for op in self.store._rows("SELECT * FROM development_operations WHERE status='running'"):
+        for op in self.store._rows(
+            "SELECT * FROM development_operations WHERE status IN ('queued','running')"
+        ):
             try:
                 alive = abs(psutil.Process(op["owner_pid"]).create_time() - op["owner_created"]) < 1
             except (psutil.Error, TypeError):
                 alive = False
             if not alive:
-                self._update(
-                    "development_operations",
-                    "operation_id",
-                    op["operation_id"],
-                    status="interrupted",
-                    detail="上次服务中断，请核对工作区和合并状态后刷新重试。",
-                )
+                detail = "上次服务中断，请核对工作区和合并状态后刷新重试。"
+                with self.store.transaction():
+                    changed = self.store.db.execute(
+                        "UPDATE development_operations SET status='interrupted',detail=? "
+                        "WHERE operation_id=? AND status=?",
+                        (detail, op["operation_id"], op["status"]),
+                    ).rowcount
+                    if changed and op["branch"] is not None:
+                        record(self.store, op["operation_id"], "interrupted", detail)
         for w in self.store._rows(
             "SELECT * FROM development_workspaces WHERE next_branch IS NOT NULL"
         ):
@@ -485,7 +499,7 @@ class Development:
             detail=r["detail"] + "\n" + message,
         )
 
-    def submit(self, workspace_id, title, *, expected_branch=None, guard=None):
+    def submit(self, workspace_id, title, *, expected_branch=None, guard=None, operation_id=None):
         w = self.workspace(workspace_id)
         with repository_lock(w["root"]):
             w = self.workspace(workspace_id)
@@ -498,12 +512,14 @@ class Development:
                 git(w["path"], "add", "--all")
                 git(w["path"], "commit", "-m", title or "完成并行开发需求")
             sha = git(w["path"], "rev-parse", "HEAD")
+            record(self.store, operation_id, "committed", sha)
             rows = self.store._rows(
                 "SELECT * FROM development_merges WHERE workspace_id=? "
                 "AND branch=? AND source_sha=?",
                 (workspace_id, w["branch"], sha),
             )
             if rows:
+                self._link_operation(operation_id, rows[0]["request_id"])
                 return rows[0]
             if (
                 git(
@@ -534,13 +550,22 @@ class Development:
                         "pending",
                     ),
                 )
+                self._link_operation(operation_id, request_id)
             return self.request(request_id)
 
-    def _checks(self, path):
+    def _link_operation(self, operation_id, request_id):
+        if operation_id is not None:
+            self._update(
+                "development_operations", "operation_id", operation_id, request_id=request_id
+            )
+
+    def _checks(self, path, operation_id=None):
         commands = [["git", "diff", "--check", "HEAD^", "HEAD"]]
         commands += getattr(self.settings, "development_check_commands", [])
         logs = []
         for argv in commands:
+            command = " ".join(argv)
+            record(self.store, operation_id, "checking", command)
             try:
                 run = subprocess.run(
                     argv,
@@ -554,7 +579,7 @@ class Development:
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 return False, "\n".join(logs + [f"{argv}: {exc}"])[-6000:]
-            logs.append(f"{' '.join(argv)}: exit {run.returncode}\n{run.stdout}\n{run.stderr}")
+            logs.append(f"{command}: exit {run.returncode}\n{run.stdout}\n{run.stderr}")
             if run.returncode:
                 return False, "\n".join(logs)[-6000:]
         try:
@@ -563,7 +588,7 @@ class Development:
             return False, "\n".join(logs + [str(exc)])[-6000:]
         return True, "\n".join(logs)[-6000:]
 
-    def prepare(self, request_id):
+    def prepare(self, request_id, *, operation_id=None):
         r = self.request(request_id)
         with repository_lock(r["root"]):
             r = self.request(request_id)
@@ -576,17 +601,19 @@ class Development:
             attempt = r["attempt"] + 1
             path = self._path(r["root"], f"integration-{request_id[:16]}-{attempt}")
             branch = f"parallel/integration-{request_id}-{attempt}"
-            self._update(
-                "development_merges",
-                "request_id",
-                request_id,
-                status="preparing",
-                attempt=attempt,
-                target_sha=target_sha,
-                integration_path=str(path),
-                result_sha=None,
-                detail="",
-            )
+            with self.store.transaction():
+                self._update(
+                    "development_merges",
+                    "request_id",
+                    request_id,
+                    status="preparing",
+                    attempt=attempt,
+                    target_sha=target_sha,
+                    integration_path=str(path),
+                    result_sha=None,
+                    detail="",
+                )
+                record(self.store, operation_id, "preparing", str(path))
             try:
                 git(r["root"], "worktree", "add", "-b", branch, str(path), target_sha)
                 merge = git(
@@ -607,7 +634,8 @@ class Development:
                         "development_merges", "request_id", request_id, status=status, detail=detail
                     )
                 else:
-                    ok, detail = self._checks(str(path))
+                    record(self.store, operation_id, "integrated", str(path))
+                    ok, detail = self._checks(str(path), operation_id)
                     self._update(
                         "development_merges",
                         "request_id",
@@ -622,7 +650,7 @@ class Development:
                 )
             return self.request(request_id)
 
-    def recheck(self, request_id):
+    def recheck(self, request_id, *, operation_id=None):
         """Validate manual conflict repairs without discarding their integration worktree."""
         r = self.request(request_id)
         with repository_lock(r["root"]):
@@ -637,7 +665,7 @@ class Development:
                 raise Conflict("主分支已变化，请重新准备合并。")
             for sha in (r["target_sha"], r["source_sha"]):
                 git(path, "merge-base", "--is-ancestor", sha, "HEAD")
-            ok, detail = self._checks(str(path))
+            ok, detail = self._checks(str(path), operation_id)
             self._update(
                 "development_merges",
                 "request_id",
