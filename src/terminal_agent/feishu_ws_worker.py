@@ -10,6 +10,10 @@ import threading
 import time
 
 MAX_EVENT = 262144
+# Feishu allows three seconds for a card response. Leave time to send the frame.
+CARD_RESPONSE_TIMEOUT = 2.0
+CARD_NOT_ACCEPTED = "服务繁忙，本次操作未受理，请稍后重试。"
+CARD_IN_PROGRESS = "操作响应较慢，请先查看结果，再决定是否重试。"
 
 
 def emit(value):
@@ -53,20 +57,50 @@ async def handle_data_frame(sdk, client, frame, pipe_lock):
         if payload is None:
             return
     started = time.monotonic()
+    is_card = get(sdk.HEADER_TYPE) == sdk.MessageType.CARD.value
+    dispatched = False
+
+    async def dispatch():
+        nonlocal dispatched
+        # Each request must consume its own acknowledgement before the next write.
+        async with pipe_lock:
+            if is_card and time.monotonic() - started >= CARD_RESPONSE_TIMEOUT:
+                return {"toast": {"type": "warning", "content": CARD_NOT_ACCEPTED}}
+            dispatched = True
+            return await asyncio.to_thread(client._event_handler._do_without_validation, payload)
+
+    handler = None
     reply = sdk.Response(code=200)
     try:
-        # Requests and responses share one pipe. Keep them ordered without blocking
-        # the SDK's event loop while the parent processes a message.
-        async with pipe_lock:
-            result = await asyncio.to_thread(client._event_handler._do_without_validation, payload)
-        if result is not None:
-            reply.data = base64.b64encode(sdk.JSON.marshal(result).encode("utf-8"))
-    except Exception:
-        reply = sdk.Response(code=500)
-    duration = frame.headers.add()
-    duration.key, duration.value = sdk.HEADER_BIZ_RT, str(int((time.monotonic() - started) * 1000))
-    frame.payload = sdk.JSON.marshal(reply).encode("utf-8")
-    await client._write_message(frame.SerializeToString())
+        try:
+            if is_card:
+                handler = asyncio.create_task(dispatch())
+                remaining = max(0, CARD_RESPONSE_TIMEOUT - (time.monotonic() - started))
+                done, _ = await asyncio.wait({handler}, timeout=remaining)
+                if done:
+                    result = handler.result()
+                elif dispatched:
+                    result = {"toast": {"type": "warning", "content": CARD_IN_PROGRESS}}
+                else:
+                    handler.cancel()
+                    result = {"toast": {"type": "warning", "content": CARD_NOT_ACCEPTED}}
+            else:
+                result = await dispatch()
+            if result is not None:
+                reply.data = base64.b64encode(sdk.JSON.marshal(result).encode("utf-8"))
+        except Exception:
+            reply = sdk.Response(code=500)
+        duration = frame.headers.add()
+        duration.key = sdk.HEADER_BIZ_RT
+        duration.value = str(int((time.monotonic() - started) * 1000))
+        frame.payload = sdk.JSON.marshal(reply).encode("utf-8")
+        await client._write_message(frame.SerializeToString())
+    finally:
+        if handler is not None:
+            # An in-flight request still owns the pipe until its reply has been read.
+            if not dispatched:
+                handler.cancel()
+            await asyncio.gather(handler, return_exceptions=True)
 
 
 def watch_parent(pid):
