@@ -1,5 +1,6 @@
 """Isolate the SDK's event loop and keep credentials and events off the command line."""
 
+import asyncio
 import base64
 import json
 import logging
@@ -38,8 +39,8 @@ class PipeDispatcher:
             raise RuntimeError("event could not be persisted")
 
 
-async def handle_card_frame(sdk, client, frame):
-    """SDK 1.7.5 skips CARD frames; apply its EVENT acknowledgement protocol here."""
+async def handle_data_frame(sdk, client, frame, pipe_lock):
+    """Use the SDK's acknowledgement protocol for both event and card frames."""
 
     def get(key):
         return sdk._get_by_key(frame.headers, key)
@@ -54,7 +55,10 @@ async def handle_card_frame(sdk, client, frame):
     started = time.monotonic()
     reply = sdk.Response(code=200)
     try:
-        result = client._event_handler._do_without_validation(payload)
+        # Requests and responses share one pipe. Keep them ordered without blocking
+        # the SDK's event loop while the parent processes a message.
+        async with pipe_lock:
+            result = await asyncio.to_thread(client._event_handler._do_without_validation, payload)
         if result is not None:
             reply.data = base64.b64encode(sdk.JSON.marshal(result).encode("utf-8"))
     except Exception:
@@ -84,11 +88,14 @@ def main():
 
         # SDK logs can include signed connection URLs and message bodies.
         logging.getLogger("Lark").disabled = True
+        pipe_lock = asyncio.Lock()
 
         class Client(sdk.Client):
             async def _handle_data_frame(self, frame):
-                if sdk._get_by_key(frame.headers, sdk.HEADER_TYPE) == sdk.MessageType.CARD.value:
-                    await handle_card_frame(sdk, self, frame)
+                if sdk._get_by_key(frame.headers, sdk.HEADER_TYPE) in {
+                    sdk.MessageType.CARD.value, sdk.MessageType.EVENT.value,
+                }:
+                    await handle_data_frame(sdk, self, frame, pipe_lock)
                 else:
                     await super()._handle_data_frame(frame)
 

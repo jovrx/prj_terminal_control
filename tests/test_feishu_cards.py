@@ -1226,6 +1226,49 @@ def test_running_task_screenshot_captures_exact_current_target(cards_context):
     assert "img_live" in json.dumps(sent[0][1])
 
 
+@pytest.mark.parametrize("failure,expected", [
+    ("capture", "未能截取目标窗口"),
+    ("network", "连接飞书失败"),
+    ("permission", "缺少上传图片权限"),
+])
+def test_screenshot_reports_which_step_failed(cards_context, failure, expected):
+    from types import SimpleNamespace
+
+    from terminal_agent.feishu import FeishuAPIError
+    from terminal_agent.windows import InputError
+
+    _, _, settings, cards, outgoing = cards_context
+    selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+    click(cards, settings, selected, "查看截图")
+    sent = []
+
+    def capture(_):
+        if failure == "capture":
+            raise InputError("window identity changed")
+        return b"screenshot"
+
+    def api(request):
+        if request.url.path.endswith("/internal"):
+            return httpx.Response(
+                200, json={"code": 0, "tenant_access_token": "test", "expire": 3600}
+            )
+        if failure == "network":
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(403, json={"code": 99991672})
+
+    with httpx.Client(transport=httpx.MockTransport(api)) as client:
+        notifier = Notifier(settings, cards.store, client=client)
+        notifier.wait = lambda _: False
+        notifier.send_text = lambda chat, message, **kw: sent.append(message)
+        with pytest.raises((InputError, httpx.ConnectError, FeishuAPIError)):
+            cards.deliver_screenshot(
+                settings, outgoing[-1][2], notifier, SimpleNamespace(screenshot=capture)
+            )
+    assert expected in sent[0]
+
+
 def test_history_button_queues_then_captures_current_terminal_once(cards_context):
     from types import SimpleNamespace
 
@@ -1426,7 +1469,7 @@ def test_continuation_rechecks_actor_expiration_and_binding(cards_context, inval
     )
     if invalid == "expired":
         now = cards.clock()
-        cards.clock = lambda: now + 601
+        cards.clock = lambda: now + 24 * 3600 + 1
     before = len(outgoing)
     response = click(
         cards,
@@ -1603,6 +1646,7 @@ def test_single_screenshot_is_only_entry_and_offers_three_older_pages(cards_cont
     from .test_scrollshot import Viewport
 
     _, target, settings, cards, outgoing = cards_context
+    cards.clock = lambda: 100
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
     ]
@@ -1623,11 +1667,13 @@ def test_single_screenshot_is_only_entry_and_offers_three_older_pages(cards_cont
         SimpleNamespace(history_screenshot=lambda window, **kw: capture_history(viewport, **kw)),
     )
     assert [b["text"]["content"] for b in buttons(sent[-1])] == ["再往上查3页截图"]
+    cards.clock = lambda: 100 + 3600
     manager = SimpleNamespace(
         history_screenshot=lambda tid, agent, **kw: capture_history(viewport, **kw)
     )
     for total in (4, 7, 9):
-        click(cards, settings, sent[-1], "再往上查3页截图", event_id=f"older-{total}")
+        response = click(cards, settings, sent[-1], "再往上查3页截图", event_id=f"older-{total}")
+        assert response["toast"]["type"] == "success"
         cards.deliver_history_screenshot(settings, outgoing[-1][2], notifier, manager)
         assert f"累计已查看 {total} 页" in json.dumps(sent[-1], ensure_ascii=False)
     assert len(uploaded) == 4 and not buttons(sent[-1])

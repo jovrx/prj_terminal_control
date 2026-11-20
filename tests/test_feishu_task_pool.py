@@ -78,7 +78,8 @@ def test_feishu_rejects_stale_or_unauthorized_pool_selections(cards_context, inv
     elif invalid == "project_changed":
         store.assign_project(target, None)
     elif invalid == "expired":
-        cards.clock = lambda: 10**12
+        # Modern workspace cards persist. Reproduce an expired legacy context.
+        store.db.execute("UPDATE feishu_card_contexts SET expires=1")
     result = click(
         cards,
         settings,

@@ -111,7 +111,7 @@ def test_sdk_card_frame_is_acknowledged_with_response():
     import base64
     from types import SimpleNamespace
 
-    from terminal_agent.feishu_ws_worker import handle_card_frame
+    from terminal_agent.feishu_ws_worker import handle_data_frame
 
     class Headers(list):
         def add(self):
@@ -140,11 +140,26 @@ def test_sdk_card_frame_is_acknowledged_with_response():
         Response=lambda **kw: SimpleNamespace(**kw),
         JSON=SimpleNamespace(marshal=marshal),
     )
+    ready = threading.Event()
+    loop_stayed_responsive = []
+
+    def handle_event(_):
+        loop_stayed_responsive.append(ready.wait(timeout=1))
+        return callback
+
     client = SimpleNamespace(
-        _event_handler=SimpleNamespace(_do_without_validation=lambda _: callback),
+        _event_handler=SimpleNamespace(_do_without_validation=handle_event),
         _write_message=write,
     )
-    asyncio.run(handle_card_frame(sdk, client, frame))
+
+    async def dispatch():
+        task = asyncio.create_task(handle_data_frame(sdk, client, frame, asyncio.Lock()))
+        await asyncio.sleep(0)
+        ready.set()
+        await task
+
+    asyncio.run(dispatch())
+    assert loop_stayed_responsive == [True]
     assert written[0]["code"] == 200
     assert json.loads(base64.b64decode(written[0]["data"])) == callback
 

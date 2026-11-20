@@ -7,10 +7,11 @@ import secrets
 import time
 from urllib.parse import urlsplit
 
+import httpx
 from pydantic import ValidationError
 
 from .command_catalog import CATEGORIES, input_kind, resets_context, shortcut_catalog
-from .feishu import FeishuBusy
+from .feishu import FeishuAPIError, FeishuBusy
 from .feishu_chat import AGENTS, Conversation
 from .feishu_project_suggestions import FeishuProjectSuggestions
 from .feishu_projects import FeishuProjectControls
@@ -28,6 +29,9 @@ PERSISTENT_CARD_KINDS = {"list", "workspace", "result", "fixed_terminal", "proje
 CONFIRMATION_CARD_KINDS = {
     "release", "clear_confirmation", "unbind_confirmation",
     "close_terminal_confirmation", "recover_close_confirmation",
+}
+QUEUED_CARD_KINDS = {
+    "create_terminal_request", "development_request", "project_request", "project_suggestion_scan",
 }
 STATES = {
     "ready": "空闲",
@@ -214,6 +218,22 @@ def response(message, content=None, *, error=False):
     return result
 
 
+def screenshot_error(exc, *, uploading):
+    if isinstance(exc, (Conflict, RestoreError)):
+        return str(exc)
+    if isinstance(exc, NotFound):
+        return "目标终端或任务已不可用，请重新打开终端控制台。"
+    if isinstance(exc, InputError):
+        return f"未能截取目标窗口。{exc}"
+    if isinstance(exc, httpx.RequestError):
+        return "连接飞书失败，截图未能发送。请稍后重试。"
+    if isinstance(exc, FeishuAPIError):
+        if uploading and exc.code == 99991672:
+            return "飞书应用缺少上传图片权限，请检查应用配置。"
+        return "飞书未能处理截图请求，请稍后重试。"
+    return "截图暂不可用，请稍后重试。"
+
+
 class FeishuCards:
     def __init__(self, chat, send, *, clock=time.time):
         self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
@@ -231,10 +251,15 @@ class FeishuCards:
         if context["bound_project"]:
             context.setdefault("suggested_project", context["bound_project"]["project_id"])
         now = self.clock()
-        expires = (
-            FEISHU_CARD_NO_EXPIRY if context.get("kind") in PERSISTENT_CARD_KINDS
-            else now + (120 if context.get("kind") in CONFIRMATION_CARD_KINDS else 600)
-        )
+        kind = context.get("kind")
+        if kind in PERSISTENT_CARD_KINDS:
+            expires = FEISHU_CARD_NO_EXPIRY
+        elif kind in CONFIRMATION_CARD_KINDS:
+            expires = now + 120
+        elif kind in QUEUED_CARD_KINDS:
+            expires = now + 600
+        else:
+            expires = now + 24 * 3600
         self.store.save_feishu_card(token, context, expires, now)
         return token
 
@@ -1956,6 +1981,7 @@ class FeishuCards:
             settings, context["user_id"], context["chat_id"]
         ):
             return
+        uploading = False
         try:
             task_id = context.get("task_id")
             saved_result = False
@@ -2007,7 +2033,9 @@ class FeishuCards:
                         self.store.capturing_windows.discard(context["terminal_id"])
             if not self._bound(settings, context["user_id"], context["chat_id"]):
                 return
+            uploading = True
             key = notifier.upload_image(screenshot)
+            uploading = False
             if not self._bound(settings, context["user_id"], context["chat_id"]):
                 return
             controls = []
@@ -2079,9 +2107,7 @@ class FeishuCards:
                 return
             notifier.send_text(
                 context["chat_id"],
-                str(exc)
-                if isinstance(exc, (RestoreError, Conflict))
-                else "截图暂不可用，请检查目标窗口或应用的图片上传权限。",
+                screenshot_error(exc, uploading=uploading),
                 uuid="screenshot-error:" + payload["request_id"],
             )
             raise
@@ -2118,6 +2144,7 @@ class FeishuCards:
             return
         delivery_id = payload["history_screenshot"] if page_request else payload["request_id"]
         delivered = False
+        uploading = False
 
         def history_token(next_cursor=None, total=0):
             return self._context(
@@ -2137,7 +2164,9 @@ class FeishuCards:
             result = manager.history_screenshot(context["terminal_id"], context["agent"], **options)
             if not authorized():
                 return
+            uploading = True
             image_key = notifier.upload_image(result.png)
+            uploading = False
             if not authorized():
                 return
             total = context.get("history_pages", 0) + result.pages
@@ -2206,13 +2235,9 @@ class FeishuCards:
                 )
                 delivered = True
                 return
-            if isinstance(exc, (RestoreError, Conflict)):
-                explanation = str(exc)
-            else:
-                explanation = "多屏截图暂不可用，请检查终端状态或图片上传权限后重试。"
             notifier.send_text(
                 context["chat_id"],
-                explanation,
+                screenshot_error(exc, uploading=uploading),
                 uuid="history-screenshot-error:" + payload["request_id"],
             )
         finally:

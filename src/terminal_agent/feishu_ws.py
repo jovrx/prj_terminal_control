@@ -103,7 +103,10 @@ class FeishuWebsocket:
         process.stdin.flush()
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if elapsed_ms >= 1000:
-            log.warning("Feishu event acknowledgement slow elapsed_ms=%s", elapsed_ms)
+            log.warning(
+                "Feishu event acknowledgement slow bot=%s card_callback=%s elapsed_ms=%s",
+                getattr(settings, "bot_id", "default"), callback, elapsed_ms,
+            )
         return True
 
     def _read(self, process, settings):
@@ -205,7 +208,13 @@ class FeishuWebsocket:
             if self.state != "auth_error":
                 self.state = "disconnected"
             self.failures += 1
-            self.retry_at = now + min(60, 2 ** min(self.failures, 6))
+            retry_delay = min(60, 2 ** min(self.failures, 6))
+            self.retry_at = now + retry_delay
+            log.warning(
+                "Feishu long connection retry bot=%s state=%s attempt=%s delay_seconds=%s",
+                getattr(self.ingress.settings, "bot_id", "default"),
+                self.state, self.failures, retry_delay,
+            )
 
     def close(self):
         self._stop()
