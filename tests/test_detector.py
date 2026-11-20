@@ -75,7 +75,7 @@ def test_ambiguous_terminal_is_unknown(kwargs):
     assert Detector().detect(Screen(text="OpenAI Codex\n›", **kwargs)).state == ScreenState.UNKNOWN
 
 
-def modern_codex_screen(prefix="Work completed", *, cursor=True, entered=""):
+def modern_codex_screen(prefix="Work completed", *, cursor=True, entered="", effort="high"):
     from dataclasses import asdict
     from types import SimpleNamespace
 
@@ -84,27 +84,32 @@ def modern_codex_screen(prefix="Work completed", *, cursor=True, entered=""):
         prefix
         + "\n\n"
         + prompt
-        + "\n\nGPT-6.1-Sol high · D:\\work\\example"
+        + f"\n\nGPT-6.1-Sol {effort} · D:\\work\\example"
         + "\n← for agents · ? for shortcuts    ⚠ 2 warnings · f2 to view"
     )
     offset = text.index(prompt) + 2 + len(entered) if cursor else None
     return SimpleNamespace(**(asdict(Screen(text=text)) | {"cursor_offset": offset}))
 
 
-def test_modern_codex_placeholder_with_empty_cursor_is_ready_without_scrollback_banner():
-    result = Detector().detect(modern_codex_screen())
+@pytest.mark.parametrize("effort", ["default", "high"])
+def test_modern_codex_placeholder_with_empty_cursor_is_ready_without_scrollback_banner(effort):
+    result = Detector().detect(modern_codex_screen(effort=effort))
     assert result.agent == Agent.CODEX
     assert result.state == ScreenState.READY
     assert result.confidence >= 0.9
 
 
+@pytest.mark.parametrize("effort", ["default", "high"])
 @pytest.mark.parametrize("entered", ["finish my changes", "Ask Codex to do anything"])
-def test_modern_codex_typed_input_is_not_ready_even_if_it_matches_placeholder(entered):
-    assert Detector().detect(modern_codex_screen(entered=entered)).state != ScreenState.READY
+def test_modern_codex_typed_input_is_not_ready_even_if_it_matches_placeholder(entered, effort):
+    screen = modern_codex_screen(entered=entered, effort=effort)
+    assert Detector().detect(screen).state != ScreenState.READY
 
 
-def test_modern_codex_placeholder_needs_verified_empty_cursor():
-    assert Detector().detect(modern_codex_screen(cursor=False)).state != ScreenState.READY
+@pytest.mark.parametrize("effort", ["default", "high"])
+def test_modern_codex_placeholder_needs_verified_empty_cursor(effort):
+    screen = modern_codex_screen(cursor=False, effort=effort)
+    assert Detector().detect(screen).state != ScreenState.READY
 
 
 @pytest.mark.parametrize("agent,prompt", [(Agent.CODEX, "›"), (Agent.CLAUDE, "❯")])
@@ -119,8 +124,9 @@ def test_verified_draft_can_be_replaced_but_is_never_ready(agent, prompt, positi
     assert Detector().draft(screen) == (agent, "draft")
 
 
-def test_modern_multiline_draft_has_verified_cursor_and_status_footer():
-    screen = modern_codex_screen(entered="first\n  second")
+@pytest.mark.parametrize("effort", ["default", "high"])
+def test_modern_multiline_draft_has_verified_cursor_and_status_footer(effort):
+    screen = modern_codex_screen(entered="first\n  second", effort=effort)
     assert Detector().draft(screen) == (Agent.CODEX, "first\n  second")
     assert Detector().detect(screen).state == ScreenState.UNKNOWN
 

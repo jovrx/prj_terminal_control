@@ -26,7 +26,7 @@ DEFAULT_RULES = {
 }
 
 CODEX_MODEL_STATUS = re.compile(
-    r"(?i)^GPT-[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+·\s+.+$"
+    r"(?i)^GPT-[\w.-]+\s+(?:default|minimal|low|medium|high|xhigh|max|ultra)\s+·\s+.+$"
 )
 CODEX_SHORTCUTS = re.compile(r"^(?:← for agents · )?\? for shortcuts(?:\s.*)?$")
 TOOL_PROGRESS = re.compile(
