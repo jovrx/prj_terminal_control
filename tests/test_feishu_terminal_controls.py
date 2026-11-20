@@ -21,6 +21,104 @@ def setup_project(context, tmp_path):
     return project
 
 
+def test_resume_form_submits_only_a_listed_session_to_the_same_terminal(
+    cards_context, tmp_path, monkeypatch
+):
+    store, target, settings, cards, outgoing = cards_context
+    session = "01902b92-89f1-7901-9d16-123456789abc"
+    backend = FakeWindows()
+    backend.working_directory = lambda _: str(tmp_path)
+    manager = Manager(Settings(), store, backend)
+    listing = panel(cards, settings, outgoing)
+    selected = click(cards, settings, listing, "选择此终端")["card"]["data"]
+    click(cards, settings, selected, "恢复 Codex 会话", event_id="open-resume")
+
+    monkeypatch.setattr(
+        "terminal_agent.feishu_resume.list_sessions",
+        lambda config, directory: [(session, "修复卡片 · 2026-11-21 10:00")],
+    )
+    sent = []
+    notifier = SimpleNamespace(
+        send_card=lambda chat, content, **kw: sent.append(content),
+        send_text=lambda chat, message, **kw: sent.append(message),
+    )
+    cards.resume.deliver(settings, outgoing[-1][2], notifier, manager)
+    form = sent[-1]
+    assert "修复卡片" in json.dumps(form, ensure_ascii=False)
+    invalid = click(cards, settings, form, "恢复所选会话", fields={"session_id": "other"})
+    assert invalid["toast"]["type"] == "error"
+    moved = tmp_path / "other-worktree"
+    moved.mkdir()
+    backend.working_directory = lambda _: str(moved)
+    click(
+        cards, settings, form, "恢复所选会话", fields={"session_id": session}, event_id="moved"
+    )
+    cards.resume.deliver(settings, outgoing[-1][2], notifier, manager)
+    assert "目录或会话选项已变化" in sent[-1]
+    assert not store.active_tasks()
+    backend.working_directory = lambda _: str(tmp_path)
+    for event_id in ("resume-first", "resume-repeat"):
+        click(
+            cards, settings, form, "恢复所选会话", fields={"session_id": session}, event_id=event_id
+        )
+        cards.resume.deliver(settings, outgoing[-1][2], notifier, manager)
+
+    task, = store.active_tasks()
+    assert task["terminal_id"] == target
+    assert task["instruction"] == f"/resume {session}"
+    assert task["input_kind"] == "command"
+
+
+def test_codex_session_list_keeps_only_exact_worktree(tmp_path, monkeypatch):
+    from terminal_agent import codex_sessions
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    own = "01902b92-89f1-7901-9d16-123456789abc"
+    other = "01902b92-89f1-7901-9d16-111111111111"
+    monkeypatch.setattr(
+        codex_sessions, "discover_agents",
+        lambda _: [{"agent": "codex", "executable": "codex"}],
+    )
+    monkeypatch.setattr(codex_sessions, "_read_list", lambda *_: [
+        {"id": other, "name": "主分支", "cwd": str(tmp_path)},
+        {"id": own, "name": "工作区会话", "cwd": str(worktree)},
+        {"id": "forged; command", "name": "无效值", "cwd": str(worktree)},
+    ])
+    assert codex_sessions.list_sessions(Settings(), str(worktree)) == [(own, "工作区会话")]
+
+
+def test_terminal_menu_shows_fresh_screenshot_and_consumes_old_controls(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    listing = panel(cards, settings, outgoing)
+    selected = click(cards, settings, listing, "选择此终端")["card"]["data"]
+    click(cards, settings, selected, "操作终端菜单", event_id="open-menu")
+    backend = FakeWindows()
+    backend.windows = [store_window(store, target)]
+    keys, captures, sent = [], [], []
+    backend.send_key = lambda window, key, **kw: keys.append(key)
+    backend.screenshot = lambda window: f"highlight-{len(keys)}".encode()
+    manager = Manager(Settings(), store, backend)
+    notifier = SimpleNamespace(
+        upload_image=lambda data: captures.append(data) or f"img_{len(captures)}",
+        send_card=lambda chat, content, **kw: sent.append(content),
+        send_text=lambda chat, message, **kw: None,
+    )
+    cards.deliver_terminal_menu(settings, outgoing[-1][2], notifier, manager)
+    first = sent[-1]
+    store.observation(target, Observation(Agent.UNKNOWN, ScreenState.UNKNOWN, 0, "menu"))
+    click(cards, settings, first, "↓ 下移", event_id="move-menu")
+    cards.deliver_terminal_menu(settings, outgoing[-1][2], notifier, manager)
+    second = sent[-1]
+    click(cards, settings, first, "确认", event_id="confirm-old-menu")
+    cards.deliver_terminal_menu(settings, outgoing[-1][2], notifier, manager)
+    click(cards, settings, second, "确认", event_id="confirm-current-menu")
+    cards.deliver_terminal_menu(settings, outgoing[-1][2], notifier, manager)
+
+    assert keys == ["down", "enter"]
+    assert captures == [b"highlight-0", b"highlight-1", b"highlight-2"]
+
+
 def deliver(context, payload, manager):
     _, _, settings, cards, _ = context
     sent = []

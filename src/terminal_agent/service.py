@@ -470,7 +470,7 @@ class Manager:
                     raise Conflict("终端存在关闭保护，请先处理关闭状态。")
                 self.backend.bring_to_front(raw_window(terminal))
 
-    def send_key(self, terminal_id, agent, key, *, guard=None):
+    def send_key(self, terminal_id, agent, key, *, guard=None, expected_digest=None):
         if key not in {"up", "down", "esc", "enter", "ctrl_c"}:
             raise Conflict("不支持的终端快捷键。")
         with self.lock:
@@ -487,11 +487,17 @@ class Manager:
                     raise Conflict("终端窗口不可见，请在电脑上显示窗口后重试。")
                 if self.store.closing_terminal(terminal_id):
                     raise Conflict("终端存在关闭保护，请先处理关闭状态。")
-                if terminal["agent"] != agent:
+                if terminal["agent"] != agent and not (
+                    expected_digest and terminal["agent"] == Agent.UNKNOWN
+                ):
                     raise Conflict("终端 Agent 未识别或已变化，请刷新状态并重新选择终端。")
                 if terminal_id in self.store.capturing_windows:
                     raise Conflict("终端正在截取多屏截图，请稍后再发送快捷键。")
-                if key == "enter":
+                if expected_digest:
+                    self.backend.send_key(
+                        raw_window(terminal), key, expected_digest=expected_digest
+                    )
+                elif key == "enter":
                     self.backend.send_key(raw_window(terminal), key, expected_agent=agent)
                 else:
                     self.backend.send_key(raw_window(terminal), key)
