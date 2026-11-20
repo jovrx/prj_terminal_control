@@ -162,7 +162,7 @@ def test_native_screenshot_rejects_recycled_target_before_starting_capture(monke
     monkeypatch.setattr(
         subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected capture")
     )
-    with pytest.raises(InputError, match="identity"):
+    with pytest.raises(InputError, match="目标窗口已变化"):
         backend.screenshot(RawWindow(1, 2, "WindowsTerminal.exe", 1, ""))
 
 
@@ -175,5 +175,25 @@ def test_native_screenshot_timeout_is_bounded_and_does_not_capture_desktop(monke
         raise subprocess.TimeoutExpired("screenshot", kwargs["timeout"])
 
     monkeypatch.setattr(subprocess, "run", timeout)
-    with pytest.raises(InputError, match="screenshot"):
+    with pytest.raises(InputError, match="窗口截图超时"):
         backend.screenshot(RawWindow(1, 2, "WindowsTerminal.exe", 1, ""))
+
+
+@pytest.mark.parametrize(
+    ("returncode", "message"),
+    [
+        (3, "目标窗口已最小化或隐藏，请恢复窗口后重新截图。"),
+        (1, "截图进程执行失败，请重新打开终端控制台后重试。"),
+    ],
+)
+def test_native_screenshot_reports_safe_probe_failure(monkeypatch, returncode, message):
+    backend = WindowsBackend()
+    monkeypatch.setattr(backend, "validate", lambda _: True)
+
+    def fail(args, **kwargs):
+        raise subprocess.CalledProcessError(returncode, args, stderr=b"private process output")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(InputError) as exc_info:
+        backend.screenshot(RawWindow(1, 2, "WindowsTerminal.exe", 1, ""))
+    assert str(exc_info.value) == message
