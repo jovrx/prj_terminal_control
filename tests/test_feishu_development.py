@@ -1,10 +1,14 @@
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
+from terminal_agent.api import create_app
 from terminal_agent.config import Settings
+from terminal_agent.development_history import project_merges
 from terminal_agent.models import Screen, Status, TaskRequest
 from terminal_agent.service import Manager, raw_window
 from terminal_agent.storage import Conflict
@@ -126,6 +130,84 @@ def test_feishu_commit_prepare_confirm_and_replay(cards_context, managed):
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert (root / "feature.txt").exists()
     assert manager.development.request(requests[0]["request_id"])["status"] == "merged"
+
+
+def test_project_merge_timeline_tracks_feishu_submission_and_confirmation(cards_context, managed):
+    manager, w, _ = managed
+    store, _, settings, cards, outgoing = cards_context
+    app = create_app(
+        Settings(api_token="timeline-token"), store=store, manager=manager, background=False
+    )
+    auth = {"Authorization": "Bearer timeline-token"}
+    endpoint = f"/api/projects/{w['project_id']}/development/merges"
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append(content))
+
+    with TestClient(app) as client:
+        click(cards, settings, development_panel(cards_context), "提交并申请合并")
+        assert client.get(endpoint).status_code == 401
+        pending = client.get(endpoint, headers=auth).json()[0]
+        assert pending["status"] == "queued" and pending["request_id"] is None
+        assert pending["branch"] == w["branch"]
+        payload = outgoing[-1][2]
+        for _ in range(2):
+            cards.development.deliver(settings, payload, notifier, manager)
+
+        request_id = manager.development.requests(w["workspace_id"])[0]["request_id"]
+        details_url = f"{endpoint}/{request_id}"
+        ready = client.get(details_url, headers=auth).json()
+        assert ready["status"] == "ready"
+        assert client.get(f"{endpoint}/{pending['id']}", headers=auth).json() == ready
+        assert [event["stage"] for event in ready["events"]] == [
+            "queued", "submitting", "committed", "preparing", "integrated", "checking", "ready"
+        ]
+        assert "git diff --check" in ready["events"][-2]["detail"]
+        link = next(b for b in buttons(sent[-1]) if b["text"]["content"] == "查看合并进度")
+        assert link["behaviors"][0]["default_url"].endswith(
+            f"?mergeProject={w['project_id']}&merge={request_id}#terminals"
+        )
+        other = store.create_project("Other", str(Path(w["root"]) / "other"), "")
+        assert client.get(
+            f"/api/projects/{other['project_id']}/development/merges/{request_id}", headers=auth
+        ).status_code == 404
+
+        click(cards, settings, sent[-1], "确认合入")
+        cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+        merged = client.get(details_url, headers=auth).json()
+        assert merged["status"] == "merged" and merged["result_sha"]
+        assert [event["stage"] for event in merged["events"][-3:]] == [
+            "queued", "confirming", "merged"
+        ]
+        assert len(client.get(endpoint, headers=auth).json()) == 1
+
+
+def test_failed_check_output_survives_successful_recheck(cards_context, managed):
+    manager, w, _ = managed
+    store, _, settings, cards, outgoing = cards_context
+    manager.settings.development_check_commands = [
+        [sys.executable, "-c", "print('first check failed'); raise SystemExit(1)"],
+    ]
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append(content))
+    click(cards, settings, development_panel(cards_context), "提交并申请合并")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    request_id = manager.development.requests(w["workspace_id"])[0]["request_id"]
+    failed = project_merges(store, w["project_id"], request_id)
+    assert failed["status"] == "failed"
+    assert "first check failed" in failed["events"][-1]["detail"]
+    assert "exit 1" in failed["events"][-1]["detail"]
+
+    manager.settings.development_check_commands = []
+    click(cards, settings, sent[-1], "修复后重新检查")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    ready = project_merges(store, w["project_id"], request_id)
+    assert ready["status"] == "ready"
+    assert ready["events"][:len(failed["events"])] == failed["events"]
+    assert [event["stage"] for event in ready["events"][-4:]] == [
+        "queued", "rechecking", "checking", "ready"
+    ]
 
 
 def test_next_requirement_reuses_terminal_queues_reset_and_snapshots_tasks(cards_context, managed):

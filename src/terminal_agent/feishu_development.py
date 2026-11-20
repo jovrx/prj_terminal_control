@@ -1,9 +1,14 @@
 """Feishu controls for managed development; Git work runs in the reply worker."""
 
 import hashlib
+import os
+from urllib.parse import urlencode, urlsplit, urlunsplit
+
+import psutil
 
 from .command_catalog import DEVELOPMENT_RESET_COMMAND
 from .development import Development
+from .development_history import MERGE_ACTIONS, record, stop_queued
 from .models import STOPPED
 from .storage import Conflict, NotFound
 
@@ -15,6 +20,22 @@ LABELS = {
     "failed": "准备失败",
     "merged": "已合入",
 }
+
+
+def progress_link(settings, project_id, entry_id):
+    from .feishu_cards import plain
+
+    host = settings.host if settings.host not in {"0.0.0.0", "::"} else "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    base = urlsplit(str(settings.console_url or f"http://{host}:{settings.port}/"))
+    query = urlencode({"mergeProject": project_id, "merge": entry_id})
+    url = urlunsplit((base.scheme, base.netloc, base.path or "/", query, "terminals"))
+    return {
+        "tag": "button",
+        "text": plain("查看合并进度"),
+        "behaviors": [{"type": "open_url", "default_url": url}],
+    }
 
 
 class DevelopmentControls:
@@ -291,22 +312,35 @@ class DevelopmentControls:
             title=title,
             source_token=token,
         )
-        self.cards.send(
-            settings,
-            event["context"]["open_message_id"],
-            {
-                "development_control": queued,
-                "queued_at": self.cards.clock(),
-            },
-        )
+        payload = {"development_control": queued, "queued_at": self.cards.clock()}
+        message_id = event["context"]["open_message_id"]
+        if action in MERGE_ACTIONS:
+            payload["merge_operation_id"] = operation_id
+            with self.store.transaction():
+                inserted = self.store.db.execute(
+                    "INSERT INTO development_operations(operation_id,workspace_id,action,status,"
+                    "owner_pid,owner_created,request_id,branch,title) "
+                    "VALUES(?,?,?,'queued',?,?,?,?,?) ON CONFLICT(operation_id) DO NOTHING",
+                    (operation_id, context["workspace_id"], action, os.getpid(),
+                     psutil.Process().create_time(), context.get("request_id"), context["branch"],
+                     title or "并行开发需求"),
+                ).rowcount
+                if inserted:
+                    record(self.store, operation_id, "queued")
+                    if self.cards.send(settings, message_id, payload) is False:
+                        raise Conflict("飞书配置已变化，请重新打开卡片后重试。")
+        else:
+            self.cards.send(settings, message_id, payload)
         return response("开发操作已排队，处理后会发送结果。")
 
     def deliver(self, settings, payload, notifier, manager):
         from .feishu_cards import card, text_block
 
         token = payload["development_control"]
+        progress_id = payload.get("merge_operation_id")
         context = self.store.feishu_card(token, self.cards.clock())
         if not context or context.get("kind") != "development_request":
+            stop_queued(self.store, progress_id, "开发操作已过期，请刷新飞书卡片后重试。")
             return
 
         def guard():
@@ -319,6 +353,7 @@ class DevelopmentControls:
 
         try:
             if not guard():
+                stop_queued(self.store, progress_id, "开发操作已过期或授权已变化。")
                 return
             result = manager.development_action(
                 context["workspace_id"],
@@ -339,8 +374,21 @@ class DevelopmentControls:
                 settings, context["user_id"], context["chat_id"], context["terminal_id"], notice
             )
         except (Conflict, NotFound, OSError, ValueError) as exc:
+            stop_queued(self.store, progress_id, str(exc))
             content = card("开发操作未完成", [text_block(str(exc))])
         if self._authorized(settings, context):
+            if progress_id:
+                workspace = self.development.workspace(context["workspace_id"])
+                operation = self.store._rows(
+                    "SELECT request_id FROM development_operations WHERE operation_id=?",
+                    (progress_id,),
+                )[0]
+                content["body"]["elements"].insert(
+                    1, progress_link(
+                        manager.settings, workspace["project_id"],
+                        operation["request_id"] or progress_id,
+                    ),
+                )
             notifier.send_card(
                 context["chat_id"], content, uuid="development:" + context["operation_id"]
             )

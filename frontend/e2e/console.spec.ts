@@ -414,6 +414,61 @@ async function login(page: Page) {
   await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
 }
 
+test('Feishu merge link opens the selected project timeline and refreshes its progress', async ({
+  page,
+}) => {
+  const state = await backend(page)
+  state.projects.push(
+    { project_id: 'other', name: '其他项目', directory: 'C:/other' },
+    { project_id: 'merge-project', name: '合并项目', directory: 'C:/merge' },
+  )
+  const endpoint = '**/api/projects/merge-project/development/merges'
+  const at = '2026-11-21T06:00:00Z'
+  const entry = {
+    id: 'request-1',
+    request_id: 'request-1',
+    title: '改进登录流程',
+    branch: 'parallel/login',
+    target: 'main',
+    source_sha: 'a1b2c3d',
+    result_sha: null,
+    integration_path: 'C:/merge/.worktrees/integration',
+    attempt: 1,
+    detail: '',
+    status: 'checking',
+    updated_at: at,
+  }
+  await page.route(endpoint, (route) => route.fulfill({ json: [entry] }))
+  await page.route(`${endpoint}/request-1`, (route) =>
+    route.fulfill({
+      json: {
+        ...entry,
+        events: [
+          { id: 1, operation_id: 'op-1', action: 'submit', at, stage: 'queued', detail: '' },
+          {
+            id: 2,
+            operation_id: 'op-1',
+            action: 'submit',
+            at,
+            stage: entry.status,
+            detail: entry.status === 'checking' ? 'npm test' : 'npm test: exit 0',
+          },
+        ],
+      },
+    }),
+  )
+  await page.goto('/?mergeProject=merge-project&merge=request-1#terminals')
+  await page.getByLabel('访问令牌').fill('browser-test-token')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await expect(page.getByRole('heading', { name: '合并项目' })).toBeVisible()
+  const detail = page.getByRole('article', { name: '合并详情' })
+  await expect(detail.getByRole('heading', { name: '改进登录流程' })).toBeVisible()
+  await expect(detail.getByText('npm test', { exact: true })).toBeVisible()
+  entry.status = 'ready'
+  await expect(detail.getByText('npm test: exit 0', { exact: true })).toBeVisible()
+  await expect(detail.getByText('检查已通过，在飞书卡片点击「确认合入」。')).toBeVisible()
+})
+
 test('verified terminal draft allows replacement through the task dialog', async ({ page }) => {
   const api = await backend(page, { terminalDraft: true })
   await login(page)

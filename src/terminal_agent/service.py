@@ -13,6 +13,7 @@ from .agent_discovery import launch_command
 from .command_catalog import DEVELOPMENT_RESET_COMMAND
 from .config import Settings
 from .detector import DRAFT_REASON, Detector
+from .development_history import MERGE_ACTIONS, record
 from .hook_store import HookStore
 from .models import STOPPED, Agent, Observation, RawWindow, ScreenState, Status
 from .parallel_development import SESSION_MARKER, parallel_command
@@ -225,6 +226,7 @@ class Manager:
         from .models import TaskRequest
 
         workspace = self.development.workspace(workspace_id)
+        progress_id = operation_id if action in MERGE_ACTIONS else None
         with self.store.transaction():
             if guard is not None and not guard():
                 raise Conflict("开发操作已过期或授权已变化。")
@@ -233,21 +235,42 @@ class Manager:
             )
             if previous:
                 op = previous[0]
-                if op["workspace_id"] != workspace_id or op["action"] != action:
+                if (
+                    op["workspace_id"] != workspace_id or op["action"] != action
+                    or (op["status"] == "queued" and (
+                        op["branch"] != expected_branch or op["request_id"] != request_id
+                    ))
+                ):
                     raise Conflict("操作标识已被占用。")
                 if op["status"] == "done":
                     return json.loads(op["result"])
-                raise Conflict(op["detail"] or "此操作已开始，结果尚未确认；请刷新状态后核对。")
+                if op["status"] != "queued":
+                    raise Conflict(op["detail"] or "此操作已开始，结果尚未确认；请刷新状态后核对。")
             if self.store._rows(
                 "SELECT 1 FROM development_operations WHERE workspace_id=? AND status='running'",
                 (workspace_id,),
             ):
                 raise Conflict("此工作区正在处理其他开发操作，请稍后刷新重试。")
-            self.store.db.execute(
-                "INSERT INTO development_operations(operation_id,workspace_id,action,status,"
-                "owner_pid,owner_created) VALUES(?,?,?,'running',?,?)",
-                (operation_id, workspace_id, action, os.getpid(), psutil.Process().create_time()),
-            )
+            owner = (os.getpid(), psutil.Process().create_time())
+            if previous:
+                self.store.db.execute(
+                    "UPDATE development_operations "
+                    "SET status='running',owner_pid=?,owner_created=? WHERE operation_id=?",
+                    (*owner, operation_id),
+                )
+            else:
+                self.store.db.execute(
+                    "INSERT INTO development_operations(operation_id,workspace_id,action,status,"
+                    "owner_pid,owner_created,request_id,branch,title) "
+                    "VALUES(?,?,?,'running',?,?,?,?,?)",
+                    (operation_id, workspace_id, action, *owner, request_id,
+                     expected_branch if progress_id else None, title or "并行开发需求"),
+                )
+            if progress_id:
+                record(self.store, progress_id, {
+                    "submit": "submitting", "prepare": "starting_prepare",
+                    "recheck": "rechecking", "confirm": "confirming",
+                }[action])
         terminal_id = None
         reserved = False
         try:
@@ -288,9 +311,10 @@ class Manager:
                 raise Conflict("开发操作已过期或授权已变化。")
             if action == "submit":
                 result = self.development.submit(
-                    workspace_id, title, expected_branch=expected_branch, guard=guard
+                    workspace_id, title, expected_branch=expected_branch, guard=guard,
+                    operation_id=progress_id,
                 )
-                result = self.development.prepare(result["request_id"])
+                result = self.development.prepare(result["request_id"], operation_id=progress_id)
             elif action in {"next", "reset"}:
                 if action == "next":
                     result = self.development.next_requirement(
@@ -321,7 +345,7 @@ class Manager:
                         expected_target_sha=expected_target_sha, guard=guard,
                     )
                 else:
-                    result = getattr(self.development, action)(request_id)
+                    result = getattr(self.development, action)(request_id, operation_id=progress_id)
             else:
                 raise ValueError("不支持的开发操作")
             with self.store.transaction():
@@ -329,6 +353,10 @@ class Manager:
                     "UPDATE development_operations SET status='done',result=? WHERE operation_id=?",
                     (json.dumps(result, ensure_ascii=False), operation_id),
                 )
+                if progress_id:
+                    status = result["status"]
+                    detail = result["result_sha"] if status == "merged" else result["detail"]
+                    record(self.store, progress_id, status, detail or "")
             return result
         except Exception as exc:
             with self.store.transaction():
@@ -337,6 +365,7 @@ class Manager:
                     "WHERE operation_id=?",
                     (str(exc)[:2000], operation_id),
                 )
+                record(self.store, progress_id, "failed", str(exc))
             raise
         finally:
             if reserved:
