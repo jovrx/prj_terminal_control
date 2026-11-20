@@ -10,7 +10,13 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import ValidationError
 
-from .command_catalog import CATEGORIES, input_kind, resets_context, shortcut_catalog
+from .command_catalog import (
+    CATEGORIES,
+    DEVELOPMENT_RESET_COMMAND,
+    input_kind,
+    resets_context,
+    shortcut_catalog,
+)
 from .feishu import FeishuAPIError, FeishuBusy
 from .feishu_chat import AGENTS, Conversation
 from .feishu_project_suggestions import FeishuProjectSuggestions
@@ -1541,6 +1547,25 @@ class FeishuCards:
             task_id=task_id,
             release_task_id=task_id,
         )
+        if (
+            task["status"] == "COMPLETED"
+            and task["development_workspace"]
+            and task["instruction"] == DEVELOPMENT_RESET_COMMAND
+            and self.store._rows(
+                "SELECT 1 FROM development_operations o JOIN development_workspaces w "
+                "ON o.workspace_id=w.workspace_id WHERE o.operation_id=? "
+                "AND o.action IN ('next','reset') AND w.branch=? AND w.reset_required=0",
+                (task_id, task["development_branch"]),
+            )
+        ):
+            return card(
+                "新会话已就绪",
+                [
+                    text_block(f"可以发送新需求。\n当前需求分支：{task['development_branch']}"),
+                    row(button("发送新需求", token, "new_task", type="primary_filled")),
+                ],
+                "green",
+            )
         if task["status"] == "COMPLETED" and image_key:
             content = card("", [
                 {

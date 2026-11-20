@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .command_catalog import input_kind
+from .command_catalog import DEVELOPMENT_RESET_COMMAND, input_kind
 from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
 
 FEISHU_CARD_NO_EXPIRY = -1
@@ -812,14 +812,16 @@ class Store:
             )
             if any(op["operation_id"] != development_operation_id for op in development_busy):
                 raise Conflict("终端正在提交代码或切换需求，请稍后再发送任务。")
-            reset_pending = self._rows(
-                "SELECT w.reset_required FROM development_workspaces w JOIN terminal_launches l "
-                "ON w.launch_id=l.request_id WHERE l.terminal_id=?", (request.terminal_id,),
+            workspace = self._rows(
+                "SELECT w.workspace_id,w.branch,w.reset_required FROM development_workspaces w "
+                "JOIN terminal_launches l ON w.launch_id=l.request_id WHERE l.terminal_id=?",
+                (request.terminal_id,),
             )
-            if reset_pending and reset_pending[0]["reset_required"]:
-                expected_reset = "/new" if request.agent == "codex" else "/clear"
-                if request.instruction.strip() != expected_reset:
-                    raise Conflict("分支已切换，请先在开发卡片重建新会话后发送任务。")
+            if (
+                workspace and workspace[0]["reset_required"]
+                and request.instruction.strip() != DEVELOPMENT_RESET_COMMAND
+            ):
+                raise Conflict("分支已切换，请先在开发卡片重建新会话后发送任务。")
             if request.terminal_id in self.developing_windows:
                 raise Conflict("终端正在提交代码或切换需求，请稍后再发送任务。")
             if request.terminal_id in self.capturing_windows:
@@ -864,17 +866,7 @@ class Store:
                 )
             except sqlite3.IntegrityError as exc:
                 raise Conflict("terminal is reserved or task_id already exists") from exc
-            workspace = self._rows(
-                "SELECT w.workspace_id,w.branch FROM development_workspaces w "
-                "JOIN terminal_launches l ON w.launch_id=l.request_id WHERE l.terminal_id=?",
-                (request.terminal_id,),
-            )
             if workspace:
-                if reset_pending and reset_pending[0]["reset_required"]:
-                    self.db.execute(
-                        "UPDATE development_workspaces SET reset_required=0 WHERE workspace_id=?",
-                        (workspace[0]["workspace_id"],),
-                    )
                 self.db.execute(
                     "UPDATE tasks SET development_workspace=?,development_branch=? WHERE task_id=?",
                     (workspace[0]["workspace_id"], workspace[0]["branch"], task_id),
@@ -1270,6 +1262,15 @@ class Store:
                     "UPDATE tasks SET completion_source=? WHERE task_id=?",
                     (completion_source, task_id),
                 )
+                if (
+                    task["development_workspace"]
+                    and task["instruction"].strip() == DEVELOPMENT_RESET_COMMAND
+                ):
+                    self.db.execute(
+                        "UPDATE development_workspaces SET reset_required=0 "
+                        "WHERE workspace_id=? AND branch=?",
+                        (task["development_workspace"], task["development_branch"]),
+                    )
             if screenshot is not None or screenshot_error:
                 if status != Status.COMPLETED:
                     raise ValueError("result screenshot requires a completed task")

@@ -10,6 +10,7 @@ from datetime import datetime
 import psutil
 
 from .agent_discovery import launch_command
+from .command_catalog import DEVELOPMENT_RESET_COMMAND
 from .config import Settings
 from .detector import DRAFT_REASON, Detector
 from .hook_store import HookStore
@@ -218,7 +219,7 @@ class Manager:
 
     def development_action(
         self, workspace_id, action, operation_id, *, expected_branch, title="", guard=None,
-        request_id=None, expected_result_sha=None, expected_target_sha=None,
+        request_id=None, expected_result_sha=None, expected_target_sha=None, feishu_origin=None,
     ):
         """Keep Git off the sampling lock; reserve input while switching or committing."""
         from .models import TaskRequest
@@ -300,17 +301,17 @@ class Manager:
                 # Queue a fresh conversation before other tasks can take this terminal.
                 with self.store.transaction():
                     self.store.developing_windows.discard(terminal_id)
-                    reset, _ = self.store.create_task(TaskRequest(
-                        terminal_id=terminal_id, agent=workspace["agent"],
-                        instruction="/new" if workspace["agent"] == "codex" else "/clear",
-                        task_id=operation_id,
-                    ), development_operation_id=operation_id)
-                    result["reset_task_id"] = reset["task_id"]
-                    self.store.db.execute(
-                        "UPDATE development_workspaces SET reset_required=0 WHERE workspace_id=?",
-                        (workspace_id,),
+                    reset, _ = self.store.create_task(
+                        TaskRequest(
+                            terminal_id=terminal_id,
+                            agent=workspace["agent"],
+                            instruction=DEVELOPMENT_RESET_COMMAND,
+                            task_id=operation_id,
+                        ),
+                        development_operation_id=operation_id,
+                        feishu_origin=feishu_origin,
                     )
-                    result["reset_required"] = 0
+                    result["reset_task_id"] = reset["task_id"]
             elif action in {"prepare", "confirm", "recheck"}:
                 if self.development.request(request_id)["workspace_id"] != workspace_id:
                     raise Conflict("合并申请不属于此工作区。")
