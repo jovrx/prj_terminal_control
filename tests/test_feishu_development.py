@@ -34,6 +34,10 @@ def managed(cards_context, development):
         "UPDATE terminal_launches SET terminal_id=?,status='opened' WHERE request_id='managed'",
         (terminal_id,),
     )
+    store.db.execute(
+        "UPDATE terminals SET display_name=? WHERE terminal_id=?",
+        (store.get_launch("managed")["display_name"], terminal_id),
+    )
     # Keep the worker's sample fresh, while testing the real Manager checks and Git operations.
     manager.rescan = lambda terminal_id: store.list_terminals()
     return manager, w, root
@@ -42,6 +46,53 @@ def managed(cards_context, development):
 def development_panel(context):
     _, terminal_id, settings, cards, _ = context
     return cards.development.panel(settings, "ou_owner", "oc_private", terminal_id)
+
+
+def title_input(panel):
+    form = next(e for e in panel["body"]["elements"] if e["tag"] == "form")
+    return next(e for e in form["elements"] if e["name"] == "development_title")
+
+
+@pytest.mark.parametrize("from_task", [False, True])
+def test_feishu_prefills_and_submits_requirement_title(cards_context, managed, from_task):
+    manager, w, _ = managed
+    store, terminal_id, settings, cards, outgoing = cards_context
+    if from_task:
+        task, _ = store.create_task(
+            TaskRequest(
+                terminal_id=terminal_id, agent="codex", instruction="修复终端名称\n补充验证"
+            ),
+            feishu_origin={
+                "app_id": settings.app_id, "user_id": "ou_owner", "chat_id": "oc_private"
+            },
+        )
+        for status in (Status.LOCATING, Status.READY, Status.SENDING, Status.COMPLETED):
+            store.transition(task["task_id"], status, "test progress")
+        store.release(task["task_id"], "done")
+    (Path(w["path"]) / "feature.txt").write_text("feature")
+    panel = development_panel(cards_context)
+    assert "终端：并行终端 1" in json.dumps(panel, ensure_ascii=False)
+    title = "修复终端名称" if from_task else "并行终端 1 · 需求 1"
+    assert title_input(panel)["default_value"] == title
+    click(cards, settings, panel, "提交并申请合并")
+    notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    assert manager.development.requests(w["workspace_id"])[0]["title"] == title
+    assert git(w["path"], "log", "-1", "--format=%s") == title
+
+
+def test_feishu_next_requirement_does_not_inherit_prefilled_title(cards_context, managed):
+    manager, w, _ = managed
+    _, _, settings, cards, outgoing = cards_context
+    panel = development_panel(cards_context)
+    click(
+        cards, settings, panel, "开始新需求",
+        fields={"development_title": title_input(panel)["default_value"]},
+    )
+    notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    assert manager.development.workspace(w["workspace_id"])["title"] == ""
+    assert title_input(development_panel(cards_context))["default_value"] == "并行终端 1 · 需求 2"
 
 
 def test_feishu_commit_prepare_confirm_and_replay(cards_context, managed):
@@ -88,6 +139,7 @@ def test_next_requirement_reuses_terminal_queues_reset_and_snapshots_tasks(cards
         cards.development.deliver(settings, payload, notifier, manager)
     current = manager.development.workspace(w["workspace_id"])
     assert current["path"] == w["path"] and current["branch"] != w["branch"]
+    assert title_input(development_panel(cards_context))["default_value"] == "next"
     tasks = store.list_tasks()
     assert len(tasks) == 1 and tasks[0]["instruction"] == "/clear"
     assert tasks[0]["development_branch"] == current["branch"]

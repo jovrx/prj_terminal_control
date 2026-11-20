@@ -300,15 +300,11 @@ class FeishuCards:
     def _terminal_name(terminal):
         return terminal.get("display_name") or terminal["title"] or terminal["terminal_id"]
 
-    def _short_terminal_name(self, terminal):
-        name = " ".join(self._terminal_name(terminal).split())
-        return name if len(name) <= 20 else name[:19] + "…"
-
     def _summary(self, terminal, *, agent=None):
         project = " ".join(self._project_name(terminal).split())
         project = project if len(project) <= 16 else project[:15] + "…"
         return (
-            f"{project} · {self._short_terminal_name(terminal)}\n"
+            f"{project} · {self._terminal_name(terminal)}\n"
             f"{AGENTS.get(agent or terminal['agent'], '未识别')}"
         )
 
@@ -432,7 +428,7 @@ class FeishuCards:
                 previous_project = item.get("project_id")
             if item.get("project_id"):
                 project_details[item["project_id"]] = self._project_text(item)
-            name = self._short_terminal_name(item)
+            name = self._terminal_name(item)
             label = (
                 "已预留"
                 if item.get("current_task_id")
@@ -536,7 +532,7 @@ class FeishuCards:
             elements.append(
                 row(
                     text_block(
-                        f"{self._project_name(terminal)} · {self._short_terminal_name(terminal)}\n"
+                        f"{self._project_name(terminal)} · {self._terminal_name(terminal)}\n"
                         f"{TASK_STATES.get(task['status'], '处理中')} · "
                         f"{task['task_id'][:12]}"
                     ),
@@ -1588,6 +1584,7 @@ class FeishuCards:
             return card(
                 "新会话已就绪",
                 [
+                    text_block(f"终端：{self._terminal_name(terminal)}"),
                     text_block(f"可以发送新需求。\n当前需求分支：{task['development_branch']}"),
                     row(button("发送新需求", token, "new_task", type="primary_filled")),
                 ],
@@ -1890,7 +1887,7 @@ class FeishuCards:
             }[payload["key"]]
             notifier.send_text(
                 context["chat_id"],
-                f"「{label}」已发送到终端「{self._short_terminal_name(target)}」。",
+                f"「{label}」已发送到终端「{self._terminal_name(target)}」。",
                 uuid="terminal-key:" + payload["request_id"],
             )
         except Exception as exc:
