@@ -91,6 +91,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         if background:
             for operation, interval in (
                 (manager.tick, lambda: settings.poll_seconds),
+                (manager.refresh_terminal_names, lambda: settings.poll_seconds),
                 (flush_notifications, lambda: 1),
                 (fleet.tick, lambda: 0.5),
                 (channels.tick, lambda: 1),

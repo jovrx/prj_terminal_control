@@ -1,9 +1,10 @@
-"""Short-lived, read-only console directory probe; never writes terminal input."""
+"""Short-lived console directory and title operations, without writing input."""
 
 import ctypes
 import json
 import re
 import sys
+from contextlib import contextmanager
 from ctypes import wintypes
 
 import psutil
@@ -14,6 +15,13 @@ from .windows import InputError, WindowsBackend
 
 
 class DirectoryConsole(ConsoleApi):
+    def set_title(self, title):
+        operation = self.kernel.SetConsoleTitleW
+        operation.argtypes = (wintypes.LPCWSTR,)
+        operation.restype = wintypes.BOOL
+        if not operation(title):
+            raise ctypes.WinError(ctypes.get_last_error())
+
     def process_ids(self):
         operation = self.kernel.GetConsoleProcessList
         operation.argtypes = (ctypes.POINTER(wintypes.DWORD), wintypes.DWORD)
@@ -30,7 +38,8 @@ class DirectoryConsole(ConsoleApi):
         raise InputError("控制台进程过多，无法确认目录。")
 
 
-def probe(window, backend, api, process=psutil.Process):
+@contextmanager
+def attached_console(window, backend, api):
     try:
         if not backend.validate(window):
             raise InputError("终端窗口身份已变化。")
@@ -40,8 +49,16 @@ def probe(window, backend, api, process=psutil.Process):
             or api.created(target.pid) != target.created
             or api.console_window() != target.hwnd
             or api.owner(target.hwnd) != window.hwnd
+            or not backend.validate(window)
         ):
             raise InputError("无法确认目标控制台。")
+        yield
+    finally:
+        api.detach()
+
+
+def probe(window, backend, api, process=psutil.Process):
+    with attached_console(window, backend, api):
         agents, shells = [], []
         for pid in api.process_ids():
             try:
@@ -82,22 +99,23 @@ def probe(window, backend, api, process=psutil.Process):
         if len(directories) != 1 or not backend.validate(window):
             raise InputError("终端目录不唯一或窗口已变化。")
         return directories.pop()
-    finally:
-        api.detach()
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     request = json.loads(sys.stdin.buffer.read(16384))
     try:
-        directory = probe(
-            RawWindow(**request["window"]),
-            WindowsBackend(request["timeout"]),
-            DirectoryConsole(),
-        )
-        print(json.dumps({"directory": directory}, ensure_ascii=True))
+        window = RawWindow(**request["window"])
+        backend = WindowsBackend(request["timeout"])
+        api = DirectoryConsole()
+        if "title" in request:
+            with attached_console(window, backend, api):
+                api.set_title(request["title"])
+            result = {}
+        else:
+            result = {"directory": probe(window, backend, api)}
+        print(json.dumps(result, ensure_ascii=True))
     except Exception:
-        print(json.dumps({"error": "无法可靠读取此终端的当前目录。"}, ensure_ascii=True))
         raise SystemExit(1) from None
 
 

@@ -19,6 +19,7 @@ from .models import STOPPED, Agent, Observation, RawWindow, ScreenState, Status
 from .parallel_development import SESSION_MARKER, parallel_command
 from .projects import normalize_directory
 from .storage import Conflict, Store
+from .terminal_names import git_branch
 from .windows import CloseUncertain, InputError, ScreenshotProbeError, same_window
 
 log = logging.getLogger(__name__)
@@ -79,6 +80,8 @@ class Manager:
         self.last_error = ""
         self.last_tick_at = None
         self.passive_cursor = 0
+        self.title_attempts = {}
+        self.title_directories = {}
         self.hooks = HookStore(store)
         from .development import Development
 
@@ -124,7 +127,70 @@ class Manager:
                         Agent.UNKNOWN, ScreenState.UNKNOWN, 0, "UIA window sampling failed"
                     )
                 self.store.observation(terminal["terminal_id"], observation)
-            return self.store.list_terminals()
+        self.refresh_terminal_names(terminal_id, update_native=False)
+        return self.store.list_terminals()
+
+    def refresh_terminal_names(self, terminal_id=None, *, update_native=True):
+        targets = self.store.terminal_title_targets(terminal_id)
+        if update_native:
+            present = {target["terminal_id"] for target in targets}
+            self.title_attempts = {
+                key: attempt for key, attempt in self.title_attempts.items() if key in present
+            }
+            self.title_directories = {
+                key: entry for key, entry in self.title_directories.items() if key in present
+            }
+        directories = {}
+        probe_available = True
+        for target in targets:
+            window = raw_window(target)
+            directory = target["launch_directory"]
+            if directory is None:
+                if not hasattr(self.backend, "working_directory"):
+                    continue
+                if update_native:
+                    key = target["terminal_id"]
+                    directory, next_probe = self.title_directories.get(key, (None, 0))
+                    now = self.clock()
+                    if probe_available and now >= next_probe:
+                        probe_available = False
+                        directory = self._terminal_directory(window) or directory
+                        self.title_directories[key] = (directory, now + (30 if directory else 10))
+                else:
+                    directory = self._terminal_directory(window)
+                if directory is None:
+                    continue
+            if directory not in directories:
+                directories[directory] = git_branch(directory)
+            branch = directories[directory]
+            if branch != target["git_branch"]:
+                self.store.set_terminal_branch(target, branch)
+            if branch and update_native and hasattr(self.backend, "set_terminal_title"):
+                self._sync_native_title(target, window, branch)
+
+    def _terminal_directory(self, window):
+        try:
+            return self.backend.working_directory(window)
+        except (InputError, OSError):
+            return None
+
+    def _sync_native_title(self, target, window, branch):
+        name = f"{target['project_name']} · {branch}"
+        key = target["terminal_id"]
+        if window.title == name:
+            self.title_attempts.pop(key, None)
+            return
+        attempt = (window.title, name)
+        now = self.clock()
+        previous, retry_at = self.title_attempts.get(key, (None, 0))
+        if previous == attempt and now < retry_at:
+            return
+        try:
+            self.backend.set_terminal_title(window, name)
+        except (InputError, OSError):
+            self.title_attempts[key] = (attempt, now + 15)
+        else:
+            self.title_attempts[key] = (attempt, float("inf"))
 
     def create_terminal(
         self,
@@ -200,18 +266,20 @@ class Manager:
                 )
             if new:
                 try:
+                    options = {}
+                    if (
+                        launch["project_id"] and hasattr(self.backend, "set_terminal_title")
+                        and git_branch(launch["directory"])
+                    ):
+                        options["dynamic_title"] = True
                     if launch["agent"]:
-                        command = self.hooks.command(
+                        options["command"] = self.hooks.command(
                             launch["startup_command"],
                             launch["project_id"],
                             launch["agent"],
                             launch_id=request_id,
                         )
-                        self.backend.launch_terminal(
-                            launch["directory"], launch["marker"], command=command
-                        )
-                    else:
-                        self.backend.launch_terminal(launch["directory"], launch["marker"])
+                    self.backend.launch_terminal(launch["directory"], launch["marker"], **options)
                 except subprocess.TimeoutExpired:
                     self.store.fail_launch(request_id, uncertain=True)
                 except (OSError, subprocess.SubprocessError):

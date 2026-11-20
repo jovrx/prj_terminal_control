@@ -104,15 +104,26 @@ class WindowsBackend:
         self.uia_timeout = uia_timeout
         self.paste_settle = paste_settle
 
-    def launch_terminal(self, directory, marker, command=None):
+    def launch_terminal(self, directory, marker, command=None, *, dynamic_title=False):
         if sys.platform != "win32":
             raise RuntimeError("Windows is required for the native backend")
         startup = []
-        if command is not None:
-            if not command.strip() or any(ord(c) < 32 for c in command):
-                raise ValueError("Agent 启动命令必须是非空单行命令")
+        if command is not None and (not command.strip() or any(ord(c) < 32 for c in command)):
+            raise ValueError("Agent 启动命令必须是非空单行命令")
+        if command is not None or dynamic_title:
             literal_directory = directory.replace("'", "''")
-            script = f"Set-Location -LiteralPath '{literal_directory}' -ErrorAction Stop\n{command}"
+            script = f"Set-Location -LiteralPath '{literal_directory}' -ErrorAction Stop\n"
+            if dynamic_title:
+                literal_marker = marker.replace("'", "''")
+                # The manager sets the real title only after matching this marker to the window.
+                script += (
+                    f"$launchMarker = '{literal_marker}'\n"
+                    "[Console]::Title = $launchMarker\n"
+                    "$titleDeadline = [DateTime]::UtcNow.AddSeconds(30)\n"
+                    "while ([Console]::Title -eq $launchMarker -and "
+                    "[DateTime]::UtcNow -lt $titleDeadline) { Start-Sleep -Milliseconds 100 }\n"
+                )
+            script += command or ""
             startup = [
                 "-EncodedCommand",
                 base64.b64encode(script.encode("utf-16-le")).decode("ascii"),
@@ -127,7 +138,7 @@ class WindowsBackend:
                 directory.replace(";", r"\;"),  # WT parses argv for ';' even without a shell.
                 "--title",
                 marker,
-                "--suppressApplicationTitle",
+                "--useApplicationTitle" if dynamic_title else "--suppressApplicationTitle",
                 "powershell.exe",
                 "-NoLogo",
                 "-NoExit",
@@ -283,12 +294,26 @@ class WindowsBackend:
             return Screen(title=window.title, readable=False, capture_error="UIA probe failed")
 
     def working_directory(self, window):
+        result = self._console_probe(window)
+        try:
+            return result["directory"]
+        except KeyError as exc:
+            raise InputError("无法可靠读取此终端的当前目录。") from exc
+
+    def set_terminal_title(self, window, title):
+        title = " ".join(title.split())
+        if not title or any(ord(character) < 32 or ord(character) == 127 for character in title):
+            raise InputError("终端标题包含不支持的字符。")
+        self._console_probe(window, title=title)
+
+    def _console_probe(self, window, **options):
         if sys.platform != "win32" or not self.validate(window):
             raise InputError("无法确认终端窗口身份。")
         try:
+            request = {"window": asdict(window), "timeout": self.uia_timeout, **options}
             result = subprocess.run(
                 [sys.executable, "-m", "terminal_agent.directory_probe"],
-                input=json.dumps({"window": asdict(window), "timeout": self.uia_timeout}),
+                input=json.dumps(request),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -296,12 +321,12 @@ class WindowsBackend:
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 check=True,
             )
-            directory = json.loads(result.stdout)["directory"]
+            response = json.loads(result.stdout)
             if not self.validate(window):
                 raise InputError("终端窗口身份已变化。")
-            return directory
-        except (subprocess.SubprocessError, ValueError, KeyError) as exc:
-            raise InputError("无法可靠读取此终端的当前目录。") from exc
+            return response
+        except (subprocess.SubprocessError, ValueError) as exc:
+            raise InputError("无法可靠操作此终端的控制台。") from exc
 
     def screenshot(self, window) -> bytes:
         if not self.validate(window):

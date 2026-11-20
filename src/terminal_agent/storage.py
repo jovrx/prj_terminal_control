@@ -193,6 +193,7 @@ class Store:
         for name, definition in (
             ("project_id", "TEXT REFERENCES projects(project_id) ON DELETE SET NULL"),
             ("display_name", "TEXT"),
+            ("git_branch", "TEXT"),
         ):
             if name not in terminal_columns:
                 self.db.execute(f"ALTER TABLE terminals ADD COLUMN {name} {definition}")
@@ -340,18 +341,51 @@ class Store:
         return [self.get_terminal(terminal_id) for terminal_id in ids]
 
     def list_terminals(self, include_closed=False):
-        return self._rows(
-            "SELECT t.*, k.task_id AS current_task_id FROM terminals t "
+        rows = self._rows(
+            "SELECT t.*,p.name AS title_project_name,k.task_id AS current_task_id "
+            "FROM terminals t LEFT JOIN projects p ON p.project_id=t.project_id "
             "LEFT JOIN tasks k ON k.terminal_id=t.terminal_id AND k.reserved=1 "
             + ("" if include_closed else "WHERE t.present=1 ")
             + "ORDER BY t.first_seen"
         )
+        return [self._with_terminal_display_name(row) for row in rows]
+
+    @staticmethod
+    def _with_terminal_display_name(row):
+        project_name = row.pop("title_project_name")
+        branch = row.pop("git_branch")
+        if project_name and branch:
+            row["display_name"] = f"{project_name} · {branch}"
+        return row
 
     def get_terminal(self, terminal_id):
-        rows = self._rows("SELECT * FROM terminals WHERE terminal_id=?", (terminal_id,))
+        rows = self._rows(
+            "SELECT t.*,p.name AS title_project_name FROM terminals t "
+            "LEFT JOIN projects p ON p.project_id=t.project_id WHERE t.terminal_id=?",
+            (terminal_id,),
+        )
         if not rows:
             raise NotFound("terminal not found")
-        return rows[0]
+        return self._with_terminal_display_name(rows[0])
+
+    def terminal_title_targets(self, terminal_id=None):
+        return self._rows(
+            "SELECT t.*,p.name AS project_name,l.directory AS launch_directory "
+            "FROM terminals t JOIN projects p ON p.project_id=t.project_id "
+            "LEFT JOIN terminal_launches l ON l.terminal_id=t.terminal_id "
+            "AND l.project_id=t.project_id AND l.status='opened' "
+            "WHERE t.present=1 AND t.visible=1 AND (? IS NULL OR t.terminal_id=?) "
+            "ORDER BY l.directory IS NULL,t.first_seen",
+            (terminal_id, terminal_id),
+        )
+
+    def set_terminal_branch(self, terminal, branch):
+        with self.lock:
+            self.db.execute(
+                "UPDATE terminals SET git_branch=? WHERE terminal_id=? AND present=1 "
+                "AND project_id=? AND git_branch IS ?",
+                (branch, terminal["terminal_id"], terminal["project_id"], terminal["git_branch"]),
+            )
 
     def observation(self, terminal_id, observation):
         with self.lock:
@@ -502,8 +536,9 @@ class Store:
             if project_id is not None:
                 self.get_project(project_id)
             self.db.execute(
-                "UPDATE terminals SET project_id=? WHERE terminal_id=?",
-                (project_id, terminal_id),
+                "UPDATE terminals SET git_branch=CASE WHEN project_id IS ? THEN git_branch END, "
+                "project_id=? WHERE terminal_id=?",
+                (project_id, project_id, terminal_id),
             )
         return self.get_terminal(terminal_id)
 
@@ -737,7 +772,8 @@ class Store:
             elif len(matches) == 1:
                 terminal_id = matches[0]["terminal_id"]
                 self.db.execute(
-                    "UPDATE terminals SET project_id=?,display_name=? WHERE terminal_id=?",
+                    "UPDATE terminals SET project_id=?,display_name=?,git_branch=NULL "
+                    "WHERE terminal_id=?",
                     (launch["project_id"], launch["display_name"], terminal_id),
                 )
                 self.db.execute(

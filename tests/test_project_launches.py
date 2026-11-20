@@ -170,3 +170,48 @@ def test_pending_timeout_and_ambiguous_marker_do_not_guess(client, tmp_path):
     store.db.execute("UPDATE terminal_launches SET created_at='2000-01-01T00:00:00+00:00'")
     manager.refresh()
     assert store.get_launch("pending")["status"] == "failed"
+
+
+def test_project_terminal_name_follows_its_worktree_branch(client, tmp_path):
+    session, store, manager = client
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    def git(path, *args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+    git(root, "init", "-b", "main")
+    git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit",
+        "--allow-empty", "-m", "initial")
+    worktree = tmp_path / "worktree"
+    git(root, "worktree", "add", "-b", "feature/first", str(worktree))
+
+    project_id = project(session, root)
+    window = store.list_terminals()[0]
+    store.assign_project(window["terminal_id"], project_id)
+    manager.backend.working_directory = lambda target: str(worktree)
+
+    manager.rescan()
+    first = session.get("/api/terminals", headers=AUTH).json()[0]
+    assert first["display_name"] == "repo · feature/first"
+
+    git(worktree, "switch", "-c", "feature/second")
+    manager.rescan()
+    switched = session.get("/api/terminals", headers=AUTH).json()[0]
+    assert switched["terminal_id"] == first["terminal_id"]
+    assert switched["display_name"] == "repo · feature/second"
+
+
+def test_native_project_launch_keeps_marker_until_title_update(monkeypatch, tmp_path):
+    import base64
+
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: calls.append(args))
+    WindowsBackend().launch_terminal(str(tmp_path), "tam-unique-marker", command="codex",
+                                     dynamic_title=True)
+    args = calls[0]
+    assert args[args.index("--title") + 1] == "tam-unique-marker"
+    assert "--useApplicationTitle" in args
+    startup = base64.b64decode(args[-1]).decode("utf-16-le")
+    assert "[Console]::Title = $launchMarker" in startup
+    assert startup.index("[Console]::Title -eq $launchMarker") < startup.index("\ncodex")
