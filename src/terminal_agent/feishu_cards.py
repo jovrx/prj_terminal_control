@@ -20,7 +20,7 @@ from .models import TaskRequest
 from .scrollshot import HistoryChanged, RestoreError
 from .service import UNCERTAIN_TRACKING, raw_window
 from .storage import FEISHU_CARD_NO_EXPIRY, Conflict, NotFound
-from .windows import InputError
+from .windows import SCREENSHOT_FAILURE_MESSAGES, InputError, ScreenshotFailure
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 4
@@ -1557,19 +1557,23 @@ class FeishuCards:
             content.pop("header")
             return content
         if task["status"] == "COMPLETED":
-            notice = (
-                "截图上传失败，可点击「查看截图」重试。"
-                if image_upload_failed
-                else "点击「查看截图」加载结果截图。"
-                if task["screenshot_status"] == "captured"
-                else "结果截图不可用，可在电脑上查看终端结果。"
-            )
             controls = [
                 button("继续任务", token, "new_task", type="primary_filled"),
                 button("查看文字", token, "terminal_text"),
             ]
             if task["screenshot_status"] == "captured":
+                notice = (
+                    "截图上传失败，可点击「查看截图」重试。"
+                    if image_upload_failed else "点击「查看截图」加载结果截图。"
+                )
                 controls.append(button("查看截图", token, "screenshot"))
+            else:
+                failure = ScreenshotFailure.__members__.get(task["screenshot_error"])
+                notice = "结果截图不可用。"
+                if failure is not None:
+                    notice += SCREENSHOT_FAILURE_MESSAGES[failure]
+                if terminal["present"]:
+                    controls.append(button("截取当前终端", token, "history_screenshot"))
             return card("结果截图", [text_block(notice, muted=True), *actions(*controls)], "green")
         status = TASK_STATES.get(task["status"], "处理中")
         uncertain = task["summary"] == UNCERTAIN_TRACKING and task["status"] == "RUNNING"

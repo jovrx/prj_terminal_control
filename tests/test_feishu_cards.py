@@ -1074,6 +1074,38 @@ def test_result_card_does_not_invent_summary_or_offer_missing_saved_screenshot(r
     assert "继续任务" in labels and "查看截图" not in labels
 
 
+def test_result_card_explains_capture_failure_and_can_request_current_terminal(
+    result_context, cards_context,
+):
+    from types import SimpleNamespace
+
+    store, settings, cards, task_id = result_context
+    store.transition(task_id, Status.COMPLETED, "fixture", screenshot_error="WINDOW_NOT_VISIBLE")
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    assert "最小化或隐藏" in json.dumps(content, ensure_ascii=False)
+    denied = click(cards, settings, content, "截取当前终端", user="ou_intruder")
+    assert denied["toast"]["type"] == "error"
+    click(cards, settings, content, "截取当前终端")
+    payload = cards_context[-1][-1][2]
+    sent = []
+    current = b"current terminal image"
+    manager = SimpleNamespace(
+        history_screenshot=lambda *_: SimpleNamespace(
+            png=current, pages=2, cursor=None, reached_top=True,
+        ),
+    )
+    notifier = SimpleNamespace(
+        upload_image=lambda png: "img_current" if png == current else "img_wrong",
+        send_card=lambda chat, card, **kw: sent.append((chat, card)),
+    )
+    cards.deliver_history_screenshot(settings, payload, notifier, manager)
+    chat, card = sent[0]
+    assert chat == "oc_private"
+    assert "当前终端最近 2 屏" in json.dumps(card, ensure_ascii=False)
+    assert "img_current" in json.dumps(card)
+    assert store.get_task(task_id)["screenshot_status"] == "failed"
+
+
 @pytest.mark.parametrize("reason,explanation", [
     ("service restarted; inspect terminal before releasing reservation", "服务重启"),
     ("execution/completion cannot be reliably confirmed", "无法可靠确认"),

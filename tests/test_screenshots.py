@@ -128,6 +128,24 @@ def test_result_capture_gives_up_after_three_failures_and_releases_terminal(scre
     assert attempts == [backend.window] * 3
 
 
+def test_result_capture_persists_native_probe_reason(screenshot_app, monkeypatch, caplog):
+    _, manager, store, backend, _ = screenshot_app
+    native = WindowsBackend()
+    monkeypatch.setattr(native, "validate", lambda _: True)
+
+    def minimized(args, **kwargs):
+        raise subprocess.CalledProcessError(3, args, stderr=b"private process output")
+
+    monkeypatch.setattr(subprocess, "run", minimized)
+    backend.screenshot = native.screenshot
+    task = finish(manager, store, backend)
+    assert task["status"] == "COMPLETED" and task["screenshot_status"] == "failed"
+    assert task["screenshot_error"] == "WINDOW_NOT_VISIBLE"
+    assert f"Task {task['task_id']} screenshot failed" in caplog.text
+    assert "3 attempt(s) (WINDOW_NOT_VISIBLE)" in caplog.text
+    assert "private process output" not in caplog.text
+
+
 def test_result_capture_does_not_repeat_a_timed_out_probe(screenshot_app):
     _, manager, store, backend, _ = screenshot_app
     attempts = []

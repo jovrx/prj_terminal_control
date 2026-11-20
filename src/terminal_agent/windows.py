@@ -48,17 +48,23 @@ class InputError(Exception):
 
 
 class ScreenshotFailure(IntEnum):
+    PROBE_FAILED = 1
     TARGET_CHANGED = 2
     WINDOW_NOT_VISIBLE = 3
     UNSUPPORTED_SIZE = 4
     RENDER_FAILED = 5
+    TIMED_OUT = 6
+    INVALID_IMAGE = 7
 
 
 SCREENSHOT_FAILURE_MESSAGES = {
+    ScreenshotFailure.PROBE_FAILED: "截图进程执行失败，请重新打开终端控制台后重试。",
     ScreenshotFailure.TARGET_CHANGED: "目标窗口已变化，请重新选择终端后截图。",
     ScreenshotFailure.WINDOW_NOT_VISIBLE: "目标窗口已最小化或隐藏，请恢复窗口后重新截图。",
     ScreenshotFailure.UNSUPPORTED_SIZE: "窗口大小超出截图支持范围，请调整窗口大小后重试。",
     ScreenshotFailure.RENDER_FAILED: "Windows 未能渲染目标窗口，请将终端调到前台后重试。",
+    ScreenshotFailure.TIMED_OUT: "窗口截图超时，请稍后重试。",
+    ScreenshotFailure.INVALID_IMAGE: "截图无效或文件过大，请缩小终端窗口后重试。",
 }
 
 
@@ -321,16 +327,17 @@ class WindowsBackend:
             log.warning(
                 "Window screenshot probe failed hwnd=%s exit_code=%s", window.hwnd, exc.returncode
             )
-            message = SCREENSHOT_FAILURE_MESSAGES.get(
-                exc.returncode, "截图进程执行失败，请重新打开终端控制台后重试。"
-            )
-            raise InputError(message) from exc
+            try:
+                failure = ScreenshotFailure(exc.returncode)
+            except ValueError:
+                failure = ScreenshotFailure.PROBE_FAILED
+            raise ScreenshotProbeError(failure) from exc
         except subprocess.TimeoutExpired as exc:
-            raise InputError("窗口截图超时，请稍后重试。") from exc
+            raise ScreenshotProbeError(ScreenshotFailure.TIMED_OUT) from exc
         if not self.validate(window):
             raise ScreenshotProbeError(ScreenshotFailure.TARGET_CHANGED)
         if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n") or len(result.stdout) > 20_000_000:
-            raise InputError("window screenshot is invalid or oversized")
+            raise ScreenshotProbeError(ScreenshotFailure.INVALID_IMAGE)
         return result.stdout
 
     def bring_to_front(self, window):

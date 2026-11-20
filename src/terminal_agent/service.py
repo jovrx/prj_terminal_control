@@ -17,7 +17,7 @@ from .models import STOPPED, Agent, Observation, RawWindow, ScreenState, Status
 from .parallel_development import SESSION_MARKER, parallel_command
 from .projects import normalize_directory
 from .storage import Conflict, Store
-from .windows import CloseUncertain, InputError, same_window
+from .windows import CloseUncertain, InputError, ScreenshotProbeError, same_window
 
 log = logging.getLogger(__name__)
 UNCERTAIN_TRACKING = "execution state uncertain; monitoring continues"
@@ -874,7 +874,10 @@ class Manager:
             try:
                 return self.backend.screenshot(window), ""
             except Exception as exc:
-                error_type = type(exc).__name__
+                reason = (
+                    exc.failure.name if isinstance(exc, ScreenshotProbeError)
+                    else f"window screenshot unavailable ({type(exc).__name__})"
+                )
                 timed_out = isinstance(exc, subprocess.TimeoutExpired) or isinstance(
                     exc.__cause__, subprocess.TimeoutExpired
                 )
@@ -882,9 +885,9 @@ class Manager:
                 break
             time.sleep(0.2)
         log.warning(
-            "Task %s screenshot failed after %d attempt(s) (%s)", task_id, attempt + 1, error_type
+            "Task %s screenshot failed after %d attempt(s) (%s)", task_id, attempt + 1, reason
         )
-        return None, f"window screenshot unavailable ({error_type})"
+        return None, reason
 
     def _wait_for_command_menu(self, task, runtime, observation):
         if (
