@@ -2,7 +2,7 @@
 
 from .models import now_iso
 
-MERGE_ACTIONS = {"submit", "prepare", "recheck", "confirm"}
+MERGE_ACTIONS = {"submit", "prepare", "repair", "recheck", "confirm"}
 
 
 def record(store, operation_id, stage, detail=""):
@@ -38,6 +38,8 @@ def _progress(row):
         }
     elif error and row["status"] != "merged":
         action = row["last_action"]
+        if action == "repair" and row["status"] == "ready" and "主分支已变化" not in error:
+            return row
         if "主分支已变化" in error:
             next_action, message = "prepare", "主分支已变化，请重新准备合并。"
         elif "主分支所在终端仍在执行任务或被占用" in error:

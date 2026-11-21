@@ -6,6 +6,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from queue import Empty, Full, Queue
+from types import SimpleNamespace
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -33,11 +34,13 @@ class FeishuRuntime:
         self.store, self.manager = store, manager
         self.notifier = Notifier(settings, store)
         self.replies = Queue(maxsize=100)
+        self.repairs = Queue(maxsize=10)
         self.queue_lock = threading.RLock()
         self.delivery_lock = threading.RLock()
         self.pending_reads = set()
         self.stop = threading.Event()
         self.worker = None
+        self.repair_worker = None
         self.reply_failed = False
         self.chat = FeishuChat(
             store, self.enqueue_reply, lambda: manager.settings.minimum_confidence
@@ -67,7 +70,9 @@ class FeishuRuntime:
                     >= self.replies.maxsize
                 ):
                     raise Full
-                self.replies.put_nowait((settings, message_id, content))
+                repair = isinstance(content, dict) and content.get("repair_merge")
+                queue = self.repairs if repair else self.replies
+                queue.put_nowait((settings, message_id, content))
             except Full:
                 self.reply_failed = True
                 log.warning("Feishu queue full pending=%s", self.replies.qsize())
@@ -92,13 +97,11 @@ class FeishuRuntime:
     def clear_replies(self):
         abandoned = []
         with self.queue_lock:
-            while True:
-                try:
-                    _, _, content = self.replies.get_nowait()
-                except Empty:
-                    break
-                if isinstance(content, dict) and content.get("merge_operation_id"):
-                    abandoned.append(content["merge_operation_id"])
+            for queue in (self.replies, self.repairs):
+                while not queue.empty():
+                    _, _, content = queue.get_nowait()
+                    if isinstance(content, dict) and content.get("merge_operation_id"):
+                        abandoned.append(content["merge_operation_id"])
             self.pending_reads.clear()
             self.notifier.pending_messages.clear()
         for operation_id in abandoned:
@@ -213,12 +216,39 @@ class FeishuRuntime:
             daemon=True,
         )
         self.worker.start()
+        self.repair_worker = threading.Thread(
+            target=run_worker, args=(self._deliver_repair, lambda: 0.2, self.stop),
+            name="feishu-merge-repair", daemon=True,
+        )
+        self.repair_worker.start()
+
+    def _deliver_repair(self):
+        with self.queue_lock:
+            try:
+                config, _, payload = self.repairs.get_nowait()
+            except Empty:
+                return
+
+        def active():
+            return config is self.settings and not self.stop.is_set()
+
+        def send_card(chat_id, card, *, uuid):
+            with self.delivery_lock:
+                if active():
+                    with self.notifier.defer_messages():
+                        self.notifier.send_card(chat_id, card, uuid=uuid)
+
+        self.cards.development.deliver(
+            config, payload, SimpleNamespace(send_card=send_card), self.manager, active=active,
+        )
 
     def close(self):
         self.stop.set()
         self.notifier.stop.set()
         if self.worker is not None:
             self.worker.join()
+        if self.repair_worker is not None:
+            self.repair_worker.join()
         self.websocket.close()
         self.notifier.close()
 

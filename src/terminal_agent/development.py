@@ -3,7 +3,9 @@
 import contextlib
 import hashlib
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -12,6 +14,7 @@ from pathlib import Path
 import psutil
 
 from .development_history import record
+from .merge_repair import repair_with_agent
 from .parallel_development import repository_root
 from .storage import Conflict, NotFound
 
@@ -77,7 +80,7 @@ def initialize(store):
                 store.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
-def git(path, *args, check=True):
+def git(path, *args, check=True, raw=False, env=None):
     try:
         result = subprocess.run(
             ["git", "-c", "core.quotepath=false", "-C", str(path), *args],
@@ -86,13 +89,16 @@ def git(path, *args, check=True):
             encoding="utf-8",
             errors="replace",
             timeout=120,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise Conflict(f"Git 操作未能完成，请检查仓库：{exc}") from exc
     if check and result.returncode:
         raise Conflict((result.stderr or result.stdout or "Git 操作失败").strip()[-6000:])
-    return result.stdout.strip() if check else result
+    if not check:
+        return result
+    return result.stdout if raw else result.stdout.strip()
 
 
 @contextlib.contextmanager
@@ -650,7 +656,87 @@ class Development:
                 )
             return self.request(request_id)
 
-    def recheck(self, request_id, *, operation_id=None):
+    def repair(self, request_id, *, expected_attempt, guidance, guard, operation_id):
+        r = self.request(request_id)
+        with repository_lock(r["root"]):
+            r = self.request(request_id)
+            if r["attempt"] == expected_attempt and (
+                r["status"] in {"ready", "merged"} or r["result_sha"]
+            ):
+                return r
+            path = self._path(r["root"], Path(r["integration_path"] or "").name)
+            self._validate_repair(r, path, expected_attempt, guard)
+            files = git(path, "diff", "--name-only", "--diff-filter=U", "-z", raw=True)
+            files = files.split("\0")[:-1]
+            index = git(path, "ls-files", "--stage", "-z", raw=True)
+            self._repair_changes(path, files)
+
+        summary = ""
+        if files:
+            record(self.store, operation_id, "repairing", "\n".join(files))
+            agent = self.workspace(r["workspace_id"])["agent"]
+            try:
+                summary = repair_with_agent(
+                    path, agent, files, guidance, self.settings, guard=guard
+                )
+            except Conflict as exc:
+                raise Conflict(f"{exc}\n冲突文件：\n" + "\n".join(files)) from exc
+
+        with repository_lock(r["root"]):
+            self._validate_repair(r, path, expected_attempt, guard)
+            if index != git(path, "ls-files", "--stage", "-z", raw=True):
+                raise Conflict("集成目录的暂存区已变化，请重新检查集成目录。")
+            self._repair_changes(path, files)
+            if files:
+                args = ("--literal-pathspecs", "add", "-A", "--", *files)
+                # Validate the prospective commit without losing unmerged entries on failure.
+                index_path = git(
+                    path, "rev-parse", "--path-format=absolute", "--git-path", "index"
+                )
+                with tempfile.TemporaryDirectory(prefix="termlooper-merge-") as directory:
+                    temp_index = Path(directory) / "index"
+                    shutil.copyfile(index_path, temp_index)
+                    env = {**os.environ, "GIT_INDEX_FILE": str(temp_index)}
+                    git(path, *args, env=env)
+                    git(path, "diff", "--cached", "--check", env=env)
+                if guard is not None and not guard():
+                    raise Conflict("开发操作已过期或授权已变化。")
+                git(path, *args)
+            else:
+                git(path, "diff", "--cached", "--check")
+            git(path, "commit", "--no-edit")
+
+        record(self.store, operation_id, "rechecking", summary)
+        return self.recheck(request_id, operation_id=operation_id, repair_summary=summary)
+
+    def _validate_repair(self, r, path, expected_attempt, guard):
+        current = self.request(r["request_id"])
+        if guard is not None and not guard():
+            raise Conflict("开发操作已过期或授权已变化。")
+        if current["attempt"] != expected_attempt or not r["integration_path"]:
+            raise Conflict("集成版本已变化，请刷新卡片后重试。")
+        if git(r["root"], "rev-parse", f"refs/heads/{r['target']}") != r["target_sha"]:
+            raise Conflict("主分支已变化，请重新准备合并。")
+        if current["status"] != "conflict" or current["integration_path"] != str(path):
+            raise Conflict("当前申请已不在合并冲突状态，请刷新卡片。")
+        branch = f"parallel/integration-{r['request_id']}-{expected_attempt}"
+        head = git(path, "rev-parse", "HEAD")
+        merge_head = git(path, "rev-parse", "--verify", "-q", "MERGE_HEAD", check=False)
+        if (
+            git(path, "branch", "--show-current") != branch
+            or head != r["target_sha"]
+            or merge_head.stdout.strip() != r["source_sha"]
+        ):
+            raise Conflict("集成提交已变化，请重新检查。")
+
+    @staticmethod
+    def _repair_changes(path, files):
+        changed = git(path, "diff", "--name-only", "-z", raw=True).split("\0")[:-1]
+        untracked = git(path, "ls-files", "--others", "--exclude-standard", "-z", raw=True)
+        if set(changed).difference(files) or untracked:
+            raise Conflict("集成目录有冲突文件以外的未提交改动，请查看后重试。")
+
+    def recheck(self, request_id, *, operation_id=None, repair_summary=""):
         """Validate manual conflict repairs without discarding their integration worktree."""
         r = self.request(request_id)
         with repository_lock(r["root"]):
@@ -666,6 +752,8 @@ class Development:
             for sha in (r["target_sha"], r["source_sha"]):
                 git(path, "merge-base", "--is-ancestor", sha, "HEAD")
             ok, detail = self._checks(str(path), operation_id)
+            if repair_summary:
+                detail = f"修复摘要：{repair_summary}\n{detail}"
             self._update(
                 "development_merges",
                 "request_id",

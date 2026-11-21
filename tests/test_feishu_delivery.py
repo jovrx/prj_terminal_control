@@ -107,6 +107,29 @@ def test_slow_bot_does_not_delay_later_messages_to_another_bot(delivery_fleet, m
         release.set()
 
 
+def test_merge_repair_does_not_block_replies_for_same_bot(delivery_fleet, monkeypatch):
+    fleet, _ = delivery_fleet
+    runtime = fleet.get("default")
+    repairing, release, replied = threading.Event(), threading.Event(), threading.Event()
+
+    def repair(settings, payload, notifier, manager, *, active):
+        assert active()
+        repairing.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(runtime.cards.development, "deliver", repair)
+    monkeypatch.setattr(runtime.notifier, "reply", lambda *args: replied.set())
+    monkeypatch.setattr(runtime.cards, "flush_results", lambda *args: None)
+    runtime.enqueue_reply(runtime.settings, "om_repair", {"repair_merge": True})
+    try:
+        runtime.start_delivery()
+        assert repairing.wait(2)
+        runtime.enqueue_reply(runtime.settings, "om_normal", "ordinary reply")
+        assert replied.wait(2)
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("failure", ["rate_limit", "business_rate_limit", "server", "network"])
 def test_transient_http_failure_retries_same_message_uuid(failure, caplog):
     requests, waits = [], []

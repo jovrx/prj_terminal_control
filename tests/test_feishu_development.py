@@ -228,6 +228,64 @@ def test_failed_check_output_survives_successful_recheck(cards_context, managed)
     ]
 
 
+@pytest.mark.parametrize("first_result", ["success", "needs_guidance", "keeps_markers"])
+def test_feishu_repairs_conflicts_and_checks_without_merging(
+    cards_context, managed, monkeypatch, first_result,
+):
+    manager, w, root = managed
+    store, _, settings, cards, outgoing = cards_context
+    source = Path(w["path"])
+    (source / "base.txt").write_text("feature\n")
+    (root / "base.txt").write_text("master\n")
+    git(root, "commit", "-am", "master")
+    master = git(root, "rev-parse", "HEAD")
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append(content))
+    click(cards, settings, development_panel(cards_context), "提交并申请合并")
+    cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+    merge, = manager.development.requests(w["workspace_id"])
+    integration = Path(merge["integration_path"])
+    assert merge["status"] == "conflict"
+    assert "一键修复冲突" in {b["text"]["content"] for b in buttons(sent[-1])}
+
+    calls = []
+
+    def run_agent(path, agent, files, guidance, settings, *, guard):
+        calls.append((path, agent, files, guidance))
+        if first_result == "needs_guidance" and not guidance:
+            raise Conflict("请确认合并后的内容。")
+        if first_result == "keeps_markers" and not guidance:
+            return "Agent reported success without resolving the markers"
+        (path / "base.txt").write_text("combined\n")
+        return "合并了两边的内容"
+
+    monkeypatch.setattr("terminal_agent.development.repair_with_agent", run_agent)
+    click(cards, settings, sent[-1], "一键修复冲突")
+    payload = outgoing[-1][2]
+    cards.development.deliver(settings, payload, notifier, manager)
+    cards.development.deliver(settings, payload, notifier, manager)
+    assert calls == [(integration, "codex", ["base.txt"], "")]
+    if first_result != "success":
+        failure = json.dumps(sent[-1], ensure_ascii=False)
+        assert "base.txt" in failure
+        if first_result == "needs_guidance":
+            assert "请确认合并后的内容" in failure
+        assert git(integration, "diff", "--name-only", "--diff-filter=U") == "base.txt"
+        assert git(integration, "rev-parse", "HEAD") == master
+        click(cards, settings, sent[-1], "补充要求并重试",
+              fields={"repair_guidance": "保留两边内容"})
+        cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
+        assert calls[-1] == (integration, "codex", ["base.txt"], "保留两边内容")
+    ready = project_merges(store, w["project_id"], merge["request_id"])
+    assert ready["status"] == "ready"
+    assert "合并了两边的内容" in json.dumps(sent[-1], ensure_ascii=False)
+    assert "确认合入" in {b["text"]["content"] for b in buttons(sent[-1])}
+    assert git(integration, "status", "--porcelain") == ""
+    assert (integration / "base.txt").read_text() == "combined\n"
+    assert git(root, "rev-parse", "master") == master
+    assert (source / "base.txt").read_text() == "feature\n"
+
+
 def test_confirm_after_target_moves_shows_reprepare_on_both_surfaces(cards_context, managed):
     manager, w, root = managed
     store, _, settings, cards, outgoing = cards_context
