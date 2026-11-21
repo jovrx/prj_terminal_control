@@ -1704,6 +1704,9 @@ class FeishuCards:
                 "green",
             )
         if task["status"] == "COMPLETED" and image_key:
+            merge_entry = self.development.result_entry(
+                settings, user_id, chat_id, task["terminal_id"], task
+            )
             content = card("", [
                 {
                     "tag": "img", "img_key": image_key,
@@ -1714,6 +1717,7 @@ class FeishuCards:
                     button("截取最近3屏", token, "history_screenshot"),
                     button("新任务", token, "new_task", type="primary_filled"),
                 ),
+                *([merge_entry] if merge_entry else []),
                 row(button("查看文字", token, "terminal_text")),
             ])
             content.pop("header")
@@ -2172,7 +2176,14 @@ class FeishuCards:
             settings, context["user_id"], context["chat_id"], kind="result",
             terminal_id=context["terminal_id"], agent=context["agent"], task_id=context["task_id"],
         )
-        return [button("新任务", token, "new_task", type="primary_filled")]
+        task = self.store.get_task(context["task_id"])
+        controls = []
+        if merge_entry := self.development.result_entry(
+            settings, context["user_id"], context["chat_id"], context["terminal_id"], task
+        ):
+            controls.append(merge_entry)
+        controls.append(button("新任务", token, "new_task", type="primary_filled"))
+        return controls
 
     def deliver_terminal_text(self, settings, payload, notifier, backend):
         context = payload["terminal_text"]

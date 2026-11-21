@@ -79,6 +79,22 @@ class DevelopmentControls:
             return row(button("需求与会话", token, "development_tools"))
         return None
 
+    def result_entry(self, settings, user, chat, terminal_id, task):
+        workspace = self.development.for_terminal(terminal_id)
+        if (
+            not workspace
+            or task.get("development_workspace") != workspace["workspace_id"]
+            or task.get("development_branch") != workspace["branch"]
+        ):
+            return None
+        from .feishu_cards import button, row
+
+        try:
+            _, _, _, token = self._workspace_context(settings, user, chat, terminal_id)
+        except Conflict:
+            return None
+        return row(button("提交合并申请", token, "development_submit_open", type="primary"))
+
     def _authorized(self, settings, context):
         try:
             return self._authorization_matches(settings, context)

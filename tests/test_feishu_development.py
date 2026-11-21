@@ -13,7 +13,7 @@ from terminal_agent.models import Screen, Status, TaskRequest
 from terminal_agent.service import Manager, raw_window
 from terminal_agent.storage import Conflict
 
-from .helpers import FakeWindows
+from .helpers import TEST_PNG, FakeWindows
 from .test_feishu_cards import buttons, click
 from .test_feishu_cards import cards_context as cards_context
 from .test_worktree_flow import development as development
@@ -92,6 +92,68 @@ def test_feishu_prefills_and_submits_requirement_title(cards_context, managed, f
     assert git(w["path"], "log", "-1", "--format=%s") == (
         "Fix terminal naming" if from_task else "Implement requirement 1"
     )
+
+
+def test_completed_parallel_task_result_offers_merge_request_entry(cards_context, managed):
+    manager, workspace, _ = managed
+    store, terminal_id, settings, cards, _ = cards_context
+    task, _ = store.create_task(
+        TaskRequest(terminal_id=terminal_id, agent="codex", instruction="完成实现"),
+        event_id="parallel-result",
+        message_id="parallel-result-message",
+        feishu_origin={
+            "app_id": settings.app_id,
+            "user_id": "ou_owner",
+            "chat_id": "oc_private",
+        },
+    )
+    store.transition(task["task_id"], Status.LOCATING, "located")
+    store.transition(task["task_id"], Status.READY, "ready")
+    store.transition(task["task_id"], Status.SENDING, "sent")
+    store.transition(task["task_id"], Status.COMPLETED, "done")
+
+    result = cards.result_card(
+        settings, "ou_owner", "oc_private", task["task_id"], image_key="image-key"
+    )
+    assert "提交合并申请" in {button["text"]["content"] for button in buttons(result)}
+
+    opened = click(cards, settings, result, "提交合并申请")
+    form = opened["card"]["data"]
+    assert form["header"]["title"]["content"] == "开发与合并"
+    assert "development_form" in {element.get("name") for element in form["body"]["elements"]}
+
+
+def test_completed_parallel_task_screenshot_offers_merge_request_entry(
+    cards_context, managed,
+):
+    manager, workspace, _ = managed
+    store, terminal_id, settings, cards, outgoing = cards_context
+    task, _ = store.create_task(
+        TaskRequest(terminal_id=terminal_id, agent="codex", instruction="完成实现"),
+        event_id="parallel-screenshot",
+        message_id="parallel-screenshot-message",
+        feishu_origin={
+            "app_id": settings.app_id,
+            "user_id": "ou_owner",
+            "chat_id": "oc_private",
+        },
+    )
+    store.transition(task["task_id"], Status.LOCATING, "located")
+    store.transition(task["task_id"], Status.READY, "ready")
+    store.transition(task["task_id"], Status.SENDING, "sent")
+    store.transition(
+        task["task_id"], Status.COMPLETED, "done", screenshot=TEST_PNG, result_summary="完成"
+    )
+    result = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"])
+    click(cards, settings, result, "查看截图")
+    payload = outgoing[-1][2]
+    sent = []
+    notifier = SimpleNamespace(
+        upload_image=lambda _: "uploaded-image",
+        send_card=lambda _chat, content, **_kwargs: sent.append(content),
+    )
+    cards.deliver_screenshot(settings, payload, notifier, SimpleNamespace())
+    assert "提交合并申请" in {button["text"]["content"] for button in buttons(sent[0])}
 
 
 def test_feishu_next_requirement_does_not_inherit_prefilled_title(cards_context, managed):
