@@ -191,8 +191,7 @@ class DevelopmentControls:
             current = next(
                 (entry for entry in visible if entry["id"] == focus), None
             ) or next(
-                (entry for entry in visible
-                 if entry["branch"] == w["branch"] and entry["status"] != "merged"), None
+                (entry for entry in visible if entry["branch"] == w["branch"]), None
             )
 
         elements = [text_block(f"终端：{name}", muted=True)]
@@ -337,6 +336,11 @@ class DevelopmentControls:
             )
             if action == "recheck" or (action == "confirm" and not attention):
                 details.append(row(button("重新准备合并", token, "development_prepare")))
+        if status == "merged" and not attention and entry["branch"] == w["branch"]:
+            token = self._token(settings, user, chat, terminal_id, w)
+            elements.append(
+                row(button("新需求", token, "development_tools", type="primary_filled"))
+            )
         elements.append(collapsed("合并详情", details))
         return elements
 

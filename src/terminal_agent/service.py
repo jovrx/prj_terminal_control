@@ -757,8 +757,32 @@ class Manager:
         if not terminal["present"]:
             change(Status.FAILED, "target terminal closed")
             return
-        observation = observations.get(task["terminal_id"])
         native_command = task["input_kind"] == "command"
+        if status == Status.QUEUED and task["follow_up_to"]:
+            route = self.store.feishu_task_route(task_id)
+            if not route or not self.store.feishu_bound(
+                route["app_id"], route["user_id"], route["chat_id"]
+            ):
+                change(Status.CANCELLED, "飞书会话授权已撤销，已取消追加需求。")
+                return
+            if (
+                not terminal["visible"]
+                or observation is None
+                or observation.confidence < self.settings.minimum_confidence
+            ):
+                runtime.reset()
+                return
+            if observation.agent not in {Agent.UNKNOWN, task["agent"]}:
+                change(Status.FAILED, "终端中的 Agent 已变化，无法发送追加需求。")
+                return
+            if observation.state != ScreenState.READY or observation.agent != task["agent"]:
+                runtime.reset()
+                return
+            if runtime.stable(observation.text) < self.settings.stable_samples:
+                return
+            change(Status.LOCATING, "target terminal located")
+            self._dispatch(task, terminal, runtime, observation)
+            return
         if runtime.sent is not None:
             turn = self.hooks.turn(task_id)
             if (

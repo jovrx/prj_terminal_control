@@ -135,6 +135,12 @@ def test_feishu_commit_prepare_confirm_and_replay(cards_context, managed):
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert (root / "feature.txt").exists()
     assert manager.development.request(requests[0]["request_id"])["status"] == "merged"
+    for merged_card in (sent[-1], development_panel(cards_context)):
+        next_requirement = click(cards, settings, merged_card, "新需求")["card"]["data"]
+        assert title_input(next_requirement)["default_value"] == ""
+        assert "开始新需求" in {
+            action["text"]["content"] for action in buttons(next_requirement)
+        }
 
 
 def test_project_merge_timeline_tracks_feishu_submission_and_confirmation(cards_context, managed):
