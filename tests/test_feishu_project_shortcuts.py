@@ -91,6 +91,7 @@ def test_edited_shortcuts_use_names_and_content_and_pin_existing_card(cards_cont
     ]
     settings.shortcut_catalogs = values
     old = workspace(cards_context)
+    old = click(cards, settings, old, "常用命令")["card"]["data"]
     values["codex"]["native"][0]["instruction"] = "/status"
     settings.shortcut_catalogs = values
     # Re-rendering the same workspace also preserves its pinned shortcuts.
@@ -112,12 +113,12 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
     ]
     values["codex"]["git"] = [{"label": "重新开始", "instruction": "/new"}]
     settings.shortcut_catalogs = values
-    content = workspace(cards_context)
+    content = click(cards, settings, workspace(cards_context), "更多命令")["card"]["data"]
+    content = click(cards, settings, content, "原生命令")["card"]["data"]
     form = next(e for e in content["body"]["elements"] if e["tag"] == "form")
-    shortcuts = next(e for e in form["elements"] if e["tag"] == "collapsible_panel")
     select = next(
         e
-        for r in shortcuts["elements"]
+        for r in form["elements"]
         if r.get("tag") == "column_set"
         for c in r["columns"]
         for e in c["elements"]
@@ -128,7 +129,7 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
     assert result["toast"]["type"] == "success"
     assert store.list_tasks()[0]["instruction"] == values["codex"]["native"][4]["instruction"]
     store.force_release(store.list_tasks()[0]["task_id"], target, "test fixture")
-    fresh = workspace(cards_context)
+    fresh = click(cards, settings, workspace(cards_context), "更多命令")["card"]["data"]
     selected = click(cards, settings, fresh, "Git", fields={"shortcut_category": "git"})["card"][
         "data"
     ]
@@ -141,7 +142,7 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
 
 def test_old_literal_more_command_cards_still_work(cards_context):
     store, _, settings, cards, _ = cards_context
-    content = workspace(cards_context)
+    content = click(cards, settings, workspace(cards_context), "常用命令")["card"]["data"]
     control = next(b for b in buttons(content) if b["text"]["content"] == "发送所选内容")
     control["text"]["content"] = "填入所选内容"
     token = control["name"].split("_")[1]

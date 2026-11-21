@@ -131,7 +131,7 @@ async function save() {
       </div>
       <div v-if="shortcutCategory === 'favorites'" class="favorite-settings">
         <p class="field-help">
-          从下方勾选最多 12 项。卡片上的常用命令默认折叠，展开后按勾选顺序显示（已选
+          从下方勾选最多 12 项。卡片通过「常用命令」和「更多命令」按钮切换，按勾选顺序显示（已选
           {{ group.favorites.length }} 项）。
         </p>
         <div class="favorite-groups">

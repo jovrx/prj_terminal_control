@@ -720,7 +720,7 @@ class FeishuCards:
         default="",
         task_id="",
         category="favorites",
-        expand_favorites=False,
+        shortcut_menu="closed",
         submission_token="",
         catalog=None,
         pool_id=None,
@@ -763,6 +763,7 @@ class FeishuCards:
             release_task_id=target.get("current_task_id"),
             shortcut_catalog=catalog,
             shortcut_category=category,
+            shortcut_menu=shortcut_menu,
             shortcut_options="index",
             draft=default,
             submission_token=submission_token or secrets.token_hex(16),
@@ -859,22 +860,26 @@ class FeishuCards:
                 disabled=not available,
             ),
         ]
-        other_controls = actions(*(
-            control for key, control in category_buttons.items() if key != "favorites"
-        ))
-        if category == "favorites":
-            form_controls.append(
-                collapsed(CATEGORIES["favorites"], controls, expanded=expand_favorites)
+        form_controls.append(
+            row(
+                form_button(
+                    CATEGORIES["favorites"], token, "shortcut_menu", "_0",
+                    type="primary" if shortcut_menu == "favorites" else "default",
+                ),
+                form_button(
+                    "更多命令", token, "shortcut_menu", "_1",
+                    type="primary" if shortcut_menu == "more" else "default",
+                ),
             )
-        else:
-            if "favorites" in category_buttons:
-                form_controls.append(row(category_buttons["favorites"]))
-            other_controls.extend(controls)
-        if other_controls:
-            # Keep category controls in the form so switching categories carries the draft.
-            form_controls.append(
-                collapsed("··· 更多命令", other_controls, expanded=category != "favorites")
-            )
+        )
+        if shortcut_menu == "favorites":
+            form_controls.extend(controls)
+        elif shortcut_menu == "more":
+            form_controls.append(actions(*(
+                control for key, control in category_buttons.items() if key != "favorites"
+            )))
+            if category != "favorites":
+                form_controls.extend(controls)
         if pool_items or pool_id:
             form_controls.insert(
                 0,
@@ -1051,7 +1056,7 @@ class FeishuCards:
             if not isinstance(value, dict):
                 raise ValueError("invalid action")
             form_action = re.fullmatch(
-                r"(submit|follow_up|category|more|shortcut|pool_task|status|screenshot|"
+                r"(submit|follow_up|category|shortcut_menu|more|shortcut|pool_task|status|screenshot|"
                 r"create_terminal|assign_project|"
                 r"project_open|project_up|project_jump|project_page|project_drive|project_create|"
                 r"project_sort_save|development_submit|development_next|development_repair|resume_submit)"
@@ -1396,17 +1401,26 @@ class FeishuCards:
                         default=default,
                         pool_id=pool_id,
                         category=context.get("shortcut_category", "favorites"),
+                        shortcut_menu=context.get("shortcut_menu", "closed"),
                         task_id=context.get("task_id", ""),
                         submission_token=context.get("submission_token", token),
                         catalog=context.get("shortcut_catalog"),
                     ),
                 )
-            if operation in {"category", "more", "shortcut"}:
+            if operation in {"category", "shortcut_menu", "more", "shortcut"}:
                 if context["kind"] != "workspace":
                     raise ValueError("wrong shortcut context")
                 fields = action.get("form_value") or {}
                 category = context["shortcut_category"]
-                if operation == "category":
+                if operation == "shortcut_menu":
+                    default = fields.get("instruction", context.get("draft", ""))
+                    if not isinstance(default, str) or len(default) > 1000:
+                        raise ValueError("invalid draft")
+                    if not form_action or form_action[3] not in {"0", "1"}:
+                        raise ValueError("shortcut menu outside card")
+                    category = "favorites"
+                    shortcut_menu = "favorites" if form_action[3] == "0" else "more"
+                elif operation == "category":
                     categories = list(context["shortcut_catalog"])
                     default = fields.get("instruction", context.get("draft", ""))
                     if not isinstance(default, str) or len(default) > 1000:
@@ -1420,6 +1434,7 @@ class FeishuCards:
                         category = fields.get("shortcut_category")
                     if not isinstance(category, str) or category not in categories:
                         raise ValueError("invalid category")
+                    shortcut_menu = "favorites" if category == "favorites" else "more"
                 else:
                     shortcuts = context["shortcut_catalog"][category]
                     if operation == "shortcut":
@@ -1463,7 +1478,7 @@ class FeishuCards:
                         target,
                         default=default,
                         category=category,
-                        expand_favorites=category == "favorites",
+                        shortcut_menu=shortcut_menu,
                         task_id=context.get("task_id", ""),
                         submission_token=context.get("submission_token", token),
                         catalog=context.get("shortcut_catalog"),
@@ -1546,6 +1561,10 @@ class FeishuCards:
                         category=(
                             "favorites" if operation == "new_task"
                             else context.get("shortcut_category", "favorites")
+                        ),
+                        shortcut_menu=(
+                            "closed" if operation == "new_task"
+                            else context.get("shortcut_menu", "closed")
                         ),
                         submission_token=(
                             ""
@@ -1964,6 +1983,8 @@ class FeishuCards:
                     context["chat_id"],
                     target,
                     default=context.get("draft", ""),
+                    category=context.get("shortcut_category", "favorites"),
+                    shortcut_menu=context.get("shortcut_menu", "closed"),
                     submission_token=context.get("submission_token", ""),
                 )
                 if target
@@ -2157,6 +2178,8 @@ class FeishuCards:
                 context["chat_id"],
                 target,
                 default=context.get("draft", ""),
+                category=context.get("shortcut_category", "favorites"),
+                shortcut_menu=context.get("shortcut_menu", "closed"),
                 task_id=context.get("task_id", ""),
                 submission_token=context.get("submission_token", ""),
                 catalog=context.get("shortcut_catalog"),

@@ -44,8 +44,10 @@ def test_feishu_pool_filters_fills_editable_body_and_consumes_once(cards_context
         cards, settings, workspace, "填入任务池", fields={"task_pool": selected["pool_id"]}
     )["card"]["data"]
     assert form_input(filled)["default_value"] == "original"
+    filled_menu = click(cards, settings, filled, "更多命令")["card"]["data"]
     switched = click(
-        cards, settings, filled, "常用任务", form="edited", fields={"shortcut_category": "tasks"}
+        cards, settings, filled_menu, "常用任务",
+        form="edited", fields={"shortcut_category": "tasks"},
     )["card"]["data"]
     assert form_input(switched)["default_value"] == "edited"
     result = click(cards, settings, switched, "发送任务", form="edited final", event_id="pool-send")
@@ -119,9 +121,10 @@ def test_feishu_shortcut_switches_selected_pool_task_back_to_manual(cards_contex
     filled = click(
         cards, settings, workspace, "填入任务池", fields={"task_pool": selected["pool_id"]}
     )["card"]["data"]
-    category = click(cards, settings, filled, "常用任务", fields={"shortcut_category": "tasks"})[
-        "card"
-    ]["data"]
+    filled_menu = click(cards, settings, filled, "更多命令")["card"]["data"]
+    category = click(
+        cards, settings, filled_menu, "常用任务", fields={"shortcut_category": "tasks"}
+    )["card"]["data"]
     result = click(cards, settings, category, "运行测试", form="original")
     assert result["toast"]["type"] == "success"
     assert store.list_tasks()[0]["source"] == "manual"
