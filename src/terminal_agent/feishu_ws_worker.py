@@ -8,6 +8,16 @@ import os
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
+
+from .feishu_network import (
+    Addresses,
+    NetworkFailure,
+    connect_with_fallback,
+    discover,
+    local_proxy,
+    open_websocket,
+)
 
 MAX_EVENT = 262144
 # Feishu allows three seconds for a card response. Leave time to send the frame.
@@ -114,6 +124,90 @@ def watch_parent(pid):
         os._exit(0)
 
 
+def make_client(sdk, credentials):
+    pipe_lock = asyncio.Lock()
+    addresses = Addresses(
+        credentials.get("dns", {}),
+        lambda host, ips, until: emit({"dns": [host, ips, until]}),
+    )
+
+    class Client(sdk.Client):
+        async def _handle_data_frame(self, frame):
+            if sdk._get_by_key(frame.headers, sdk.HEADER_TYPE) in {
+                sdk.MessageType.CARD.value, sdk.MessageType.EVENT.value,
+            }:
+                await handle_data_frame(sdk, self, frame, pipe_lock)
+            else:
+                await super()._handle_data_frame(frame)
+
+        async def connect_route(self, route, endpoint, proxy):
+            proxy = proxy if route == "proxy" else None
+            response = await discover(
+                endpoint, route, proxy, addresses,
+                {**self._headers, "locale": "zh", sdk.USER_AGENT: self._user_agent},
+                {"AppID": self._app_id, "AppSecret": self._app_secret},
+            )
+            if response.status_code != 200:
+                raise NetworkFailure("endpoint")
+            try:
+                result = sdk.JSON.unmarshal(response.text, sdk.EndpointResp)
+            except (ValueError, TypeError) as exc:
+                raise NetworkFailure("endpoint") from exc
+            if result.code is None:
+                raise NetworkFailure("endpoint")
+            if result.code in {sdk.SYSTEM_BUSY, sdk.INTERNAL_ERROR}:
+                raise NetworkFailure("endpoint")
+            if result.code != sdk.OK:
+                raise sdk.ClientException(result.code, "Feishu endpoint rejected credentials")
+            url = result.data.URL if result.data is not None else None
+            if not isinstance(url, str):
+                raise NetworkFailure("endpoint")
+            if route == "proxy" and not local_proxy(url):
+                raise NetworkFailure("proxy_bypassed")
+            parameters = parse_qs(urlsplit(url).query)
+            try:
+                conn_id = parameters[sdk.DEVICE_ID][0]
+                service_id = parameters[sdk.SERVICE_ID][0]
+            except KeyError as exc:
+                raise NetworkFailure("endpoint") from exc
+            connection = await open_websocket(
+                url, route, proxy, addresses, self._connection_headers,
+                sdk._parse_ws_conn_exception,
+            )
+            if result.data.ClientConfig is not None:
+                self._configure(result.data.ClientConfig)
+            self._conn_url, self._conn_id, self._service_id = url, conn_id, service_id
+            return connection
+
+        async def _connect(self):
+            async with self._lock:
+                if self._conn is not None:
+                    return
+                endpoint = self._domain + sdk.GEN_ENDPOINT_URI
+                proxy = local_proxy(endpoint)
+                self.route, self._conn = await connect_with_fallback(
+                    lambda route: self.connect_route(route, endpoint, proxy),
+                    proxy=bool(proxy), preferred=credentials.get("preferred", ""),
+                    avoid=credentials.get("avoid", ""),
+                    failed=lambda route, reason: emit({"network_failure": reason, "route": route}),
+                )
+                emit({"state": "connected", "route": self.route})
+                sdk.loop.create_task(self._receive_message_loop())
+
+        async def _receive_message_loop(self):
+            try:
+                await super()._receive_message_loop()
+            except Exception:
+                emit({"state": "disconnected", "network_failure": "closed", "route": self.route})
+            finally:
+                sdk.loop.stop()
+
+    return Client(
+        credentials["app_id"], credentials["app_secret"],
+        event_handler=PipeDispatcher(), auto_reconnect=False,
+    )
+
+
 def main():
     if sys.platform == "win32":
         threading.Thread(target=watch_parent, args=(int(sys.argv[1]),), daemon=True).start()
@@ -122,35 +216,9 @@ def main():
 
         # SDK logs can include signed connection URLs and message bodies.
         logging.getLogger("Lark").disabled = True
-        pipe_lock = asyncio.Lock()
-
-        class Client(sdk.Client):
-            async def _handle_data_frame(self, frame):
-                if sdk._get_by_key(frame.headers, sdk.HEADER_TYPE) in {
-                    sdk.MessageType.CARD.value, sdk.MessageType.EVENT.value,
-                }:
-                    await handle_data_frame(sdk, self, frame, pipe_lock)
-                else:
-                    await super()._handle_data_frame(frame)
-
-            async def _connect(self):
-                await super()._connect()
-                emit({"state": "connected"})
-
-            async def _receive_message_loop(self):
-                try:
-                    await super()._receive_message_loop()
-                finally:
-                    sdk.loop.stop()
-
         credentials = json.loads(sys.stdin.readline(32768))
         emit({"state": "connecting"})
-        Client(
-            credentials["app_id"],
-            credentials["app_secret"],
-            event_handler=PipeDispatcher(),
-            auto_reconnect=False,
-        ).start()
+        make_client(sdk, credentials).start()
     except Exception as exc:
         reason = "auth_error" if type(exc).__name__ == "ClientException" else "disconnected"
         emit({"state": reason})

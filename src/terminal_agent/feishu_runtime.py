@@ -16,7 +16,9 @@ from .feishu import FeishuBusy, FeishuIngress, Notifier
 from .feishu_cards import FeishuCards
 from .feishu_chat import FeishuChat
 from .feishu_images import FeishuImages
+from .feishu_network import NetworkState
 from .feishu_settings import persist_fleet
+from .feishu_ws import FeishuWebsocket
 from .scheduler import run_worker
 from .storage import Conflict, NotFound
 
@@ -226,6 +228,7 @@ class FeishuFleet:
         self.settings, self.store, self.manager = settings, store, manager
         self.lock, self.notification_lock = threading.RLock(), threading.RLock()
         self.websocket_factory = websocket_factory
+        self.network = NetworkState()
         self.runtimes = {bot_id: self._runtime(config) for bot_id, config in self.configs().items()}
         self.retired = []
 
@@ -236,7 +239,10 @@ class FeishuFleet:
         }
 
     def _runtime(self, config):
-        return FeishuRuntime(config, self.store, self.manager, self.lock, self.websocket_factory)
+        runtime = FeishuRuntime(config, self.store, self.manager, self.lock, self.websocket_factory)
+        if isinstance(runtime.websocket, FeishuWebsocket):
+            runtime.websocket.network = self.network
+        return runtime
 
     def get(self, bot_id):
         runtime = self.runtimes.get(bot_id)

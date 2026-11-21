@@ -11,6 +11,7 @@ import time
 import psutil
 
 from .feishu import EventError, FeishuBusy
+from .feishu_network import FAILURES, ROUTES, NetworkState
 from .storage import Conflict, NotFound
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,11 @@ class FeishuWebsocket:
         self.started = 0.0
         self.retry_at = 0.0
         self.failures = 0
+        self.network = NetworkState()
+        self.route = ""
+        self.connected_at = 0.0
+        self.network_failure = ""
+        self.avoid = ""
 
     def status(self):
         with self.lock:
@@ -39,7 +45,12 @@ class FeishuWebsocket:
                 state = "missing_credentials"
             else:
                 state = self.state if active else "connecting"
-            return {"state": state, "last_event": self.last_event if active else ""}
+            result = {"state": state, "last_event": self.last_event if active else ""}
+            if active and self.route:
+                result["route"] = self.route
+            if active and self.network_failure:
+                result["network_failure"] = self.network_failure
+            return result
 
     def _dispatch(self, process, settings, item):
         started = time.monotonic()
@@ -50,6 +61,18 @@ class FeishuWebsocket:
                 or not settings.enabled
             ):
                 return False
+            route = item.get("route")
+            reason = item.get("network_failure")
+            if route in ROUTES and reason in FAILURES:
+                self.network_failure = reason
+                log.warning(
+                    "Feishu connection attempt failed bot=%s route=%s reason=%s",
+                    getattr(settings, "bot_id", "default"), route, reason,
+                )
+                if reason == "closed" and started - self.connected_at < 30:
+                    self.avoid = route
+            if "dns" in item:
+                self.network.remember_dns(*item["dns"])
             state = item.get("state")
             if state in ("connecting", "connected", "disconnected", "auth_error"):
                 if state == "connecting" and self.state == "initializing":
@@ -57,6 +80,11 @@ class FeishuWebsocket:
                 self.state = state
                 if state == "connected":
                     self.failures = 0
+                    self.connected_at = started
+                    self.network_failure = self.avoid = ""
+                    if route in ROUTES:
+                        self.route = route
+                        self.network.remember(route)
                 return True
             if "event" not in item:
                 return True
@@ -158,6 +186,7 @@ class FeishuWebsocket:
                 self.session = settings
                 self.state, self.last_event = "connecting", ""
                 self.retry_at, self.failures = 0, 0
+                self.route = self.network_failure = self.avoid = ""
         if not enabled:
             return
         if self.process is not None:
@@ -176,6 +205,13 @@ class FeishuWebsocket:
             return
         process = None
         try:
+            with self.lock:
+                credentials = {
+                    "app_id": settings.app_id, "app_secret": settings.app_secret,
+                    **self.network.options(),
+                }
+                if self.avoid:
+                    credentials["avoid"] = self.avoid
             process = subprocess.Popen(
                 [sys.executable, "-m", "terminal_agent.feishu_ws_worker", str(os.getpid())],
                 stdin=subprocess.PIPE,
@@ -185,9 +221,7 @@ class FeishuWebsocket:
                 encoding="utf-8",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            process.stdin.write(
-                json.dumps({"app_id": settings.app_id, "app_secret": settings.app_secret}) + "\n"
-            )
+            process.stdin.write(json.dumps(credentials) + "\n")
             process.stdin.flush()
             reader = threading.Thread(target=self._read, args=(process, settings), daemon=True)
             with self.lock:
@@ -208,7 +242,8 @@ class FeishuWebsocket:
             if self.state != "auth_error":
                 self.state = "disconnected"
             self.failures += 1
-            retry_delay = min(60, 2 ** min(self.failures, 6))
+            limit = 15 if self.network_failure and self.state != "auth_error" else 60
+            retry_delay = min(limit, 2 ** min(self.failures, 6))
             self.retry_at = now + retry_delay
             log.warning(
                 "Feishu long connection retry bot=%s state=%s attempt=%s delay_seconds=%s",

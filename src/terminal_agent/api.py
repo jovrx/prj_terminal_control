@@ -234,7 +234,11 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             "notifications": store.notification_stats(),
             "feishu_connection": {
                 key: connections[0][key]
-                for key in ("state", "last_event", "paired_count", "reply_failed")
+                for key in (
+                    "state", "last_event", "paired_count", "reply_failed",
+                    "route", "network_failure",
+                )
+                if key in connections[0]
             },
             "feishu_connections": connections,
             "channels": channels.status(),
