@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +21,60 @@ from .storage import Conflict, NotFound
 
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
+
+_SUBJECT_OBJECTS = (
+    ("终端名称", "terminal naming"),
+    ("后台配色", "admin colors"),
+    ("渠道页面", "channel page"),
+    ("工作区", "worktree"),
+    ("截图", "screenshots"),
+    ("请求队列", "request queue"),
+    ("输入", "input"),
+)
+_SUBJECT_ACTIONS = (
+    ("修复", "Fix"),
+    ("支持", "Support"),
+    ("添加", "Add"),
+    ("增加", "Add"),
+    ("优化", "Improve"),
+    ("改进", "Improve"),
+    ("重构", "Refactor"),
+    ("删除", "Remove"),
+    ("实现", "Implement"),
+    ("更新", "Update"),
+    ("修改", "Update"),
+    ("调整", "Update"),
+)
+
+
+def commit_subject(title):
+    """Create a short English Git subject while retaining the original title in storage."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text:
+        return "Implement requested change"
+    if not re.search(r"[\u3400-\u9fff]", text):
+        return text.split("\n", 1)[0][:72].rstrip(" .")
+    first = re.split(r"[,，。；;\n]|\s+·\s+", text, maxsplit=1)[0].strip()
+    if text.startswith("并行终端") and "需求" in text:
+        match = re.search(r"需求\s*(\d+)", text)
+        return f"Implement requirement {match.group(1)}" if match else "Implement requirement"
+    action_pair = next(
+        ((chinese, english) for chinese, english in _SUBJECT_ACTIONS if first.startswith(chinese)),
+        None,
+    )
+    action = action_pair[1] if action_pair else None
+    if action:
+        remainder = first[len(action_pair[0]) :]
+        object_name = next(
+            (english for chinese, english in _SUBJECT_OBJECTS if chinese in remainder),
+            None,
+        )
+        if object_name:
+            return f"{action} {object_name}"
+    for chinese, english in _SUBJECT_OBJECTS:
+        if chinese in first:
+            return f"Update {english}"
+    return "Implement requested change"
 
 
 def initialize(store):
@@ -517,7 +572,7 @@ class Development:
                 raise Conflict("开发操作已过期或授权已变化。")
             if git(w["path"], "status", "--porcelain"):
                 git(w["path"], "add", "--all")
-                git(w["path"], "commit", "-m", title or "完成并行开发需求")
+                git(w["path"], "commit", "-m", commit_subject(title))
             sha = git(w["path"], "rev-parse", "HEAD")
             record(self.store, operation_id, "committed", sha)
             rows = self.store._rows(
@@ -629,7 +684,7 @@ class Development:
                     "--no-ff",
                     "--no-edit",
                     "-m",
-                    f"Merge: {r['title']}",
+                    f"Merge: {commit_subject(r['title'])}",
                     r["source_sha"],
                     check=False,
                 )

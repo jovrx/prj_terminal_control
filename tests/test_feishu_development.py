@@ -89,7 +89,9 @@ def test_feishu_prefills_and_submits_requirement_title(cards_context, managed, f
     notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert manager.development.requests(w["workspace_id"])[0]["title"] == title
-    assert git(w["path"], "log", "-1", "--format=%s") == title
+    assert git(w["path"], "log", "-1", "--format=%s") == (
+        "Fix terminal naming" if from_task else "Implement requirement 1"
+    )
 
 
 def test_feishu_next_requirement_does_not_inherit_prefilled_title(cards_context, managed):
