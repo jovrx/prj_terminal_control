@@ -1051,7 +1051,7 @@ class FeishuCards:
                 r"(submit|follow_up|category|more|shortcut|pool_task|status|screenshot|"
                 r"create_terminal|assign_project|"
                 r"project_open|project_up|project_jump|project_page|project_drive|project_create|"
-                r"project_sort_save|development_submit|development_next|resume_submit)"
+                r"project_sort_save|development_submit|development_next|development_repair|resume_submit)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name") or "",
             )

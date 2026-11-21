@@ -21,6 +21,7 @@ LABELS = {
     "starting_prepare": "正在试合并",
     "preparing": "正在试合并",
     "integrated": "正在试合并",
+    "repairing": "Agent 正在修复冲突",
     "rechecking": "正在运行检查",
     "checking": "正在运行检查",
     "ready": "待确认合入",
@@ -32,10 +33,11 @@ LABELS = {
 }
 RUNNING = {
     "queued", "submitting", "committed", "starting_prepare", "preparing",
-    "integrated", "rechecking", "checking", "confirming",
+    "integrated", "repairing", "rechecking", "checking", "confirming",
 }
 RETRY_LABELS = {
     "prepare": "重新准备合并",
+    "repair": "一键修复冲突",
     "recheck": "修复后重新检查",
     "confirm": "确认合入",
 }
@@ -191,8 +193,7 @@ class DevelopmentControls:
             current = next(
                 (entry for entry in visible if entry["id"] == focus), None
             ) or next(
-                (entry for entry in visible
-                 if entry["branch"] == w["branch"] and entry["status"] != "merged"), None
+                (entry for entry in visible if entry["branch"] == w["branch"]), None
             )
 
         elements = [text_block(f"终端：{name}", muted=True)]
@@ -267,7 +268,7 @@ class DevelopmentControls:
         return f"{name[:100]} · 需求 {workspace['generation']}"
 
     def _request_elements(self, settings, user, chat, terminal_id, w, entry):
-        from .feishu_cards import button, collapsed, row, text_block
+        from .feishu_cards import button, collapsed, form_button, plain, row, text_block
 
         status = entry["status"]
         attention = entry["attention"]
@@ -292,7 +293,6 @@ class DevelopmentControls:
         elif status == "ready":
             action = "confirm"
         elif status == "conflict":
-            elements.append(text_block("请在集成目录解决冲突并提交，然后重新检查。"))
             action = "recheck"
         elif status in {"pending", "failed", "interrupted"}:
             if not entry["request_id"]:
@@ -302,7 +302,8 @@ class DevelopmentControls:
                 action = "recheck"
             else:
                 action = "prepare"
-        if path and action == "recheck":
+        can_repair = status == "conflict" and path and action in {"repair", "recheck"}
+        if path and action in {"repair", "recheck"}:
             elements.append(text_block(f"集成目录：{path}"))
 
         details = [text_block(f"分支：{entry['branch']} → {target}")]
@@ -310,9 +311,16 @@ class DevelopmentControls:
             details.append(text_block(f"需求提交：{entry['source_sha']}"))
         if entry["result_sha"]:
             details.append(text_block(f"集成提交：{entry['result_sha']}"))
-        if path and action != "recheck":
+        if path and action not in {"repair", "recheck"}:
             details.append(text_block(f"集成目录：{path}"))
         latest_event = entry["events"][-1] if entry["events"] else None
+        if latest_event and entry["last_action"] == "repair" and status in {"ready", "failed"}:
+            summary = next((
+                e["detail"] for e in reversed(entry["events"])
+                if e["operation_id"] == latest_event["operation_id"] and e["stage"] == "rechecking"
+            ), "")
+            if summary:
+                elements.append(text_block(f"修复摘要\n{summary}"))
         logs = entry["detail"]
         if latest_event and (not logs or attention and status != "merged"):
             logs = latest_event["detail"] or logs
@@ -328,15 +336,39 @@ class DevelopmentControls:
             token = self._token(
                 settings, user, chat, terminal_id, w, request_id=entry["request_id"],
                 expected_result_sha=entry["result_sha"], expected_target_sha=entry["target_sha"],
+                expected_attempt=entry["attempt"],
             )
-            button_label = RETRY_LABELS[action]
-            if action == "prepare" and status == "pending":
-                button_label = "准备合并"
-            elements.append(
-                row(button(button_label, token, f"development_{action}", type="primary"))
-            )
-            if action == "recheck" or (action == "confirm" and not attention):
+            if can_repair:
+                elements.append(
+                    row(button("一键修复冲突", token, "development_repair", type="primary"))
+                )
+                if action == "repair":
+                    elements.append({
+                        "tag": "form",
+                        "name": "repair_form",
+                        "elements": [
+                            {
+                                "tag": "input", "name": "repair_guidance", "max_length": 1000,
+                                "required": True, "label": plain("补充合并要求"),
+                            },
+                            row(form_button("补充要求并重试", token, "development_repair")),
+                        ],
+                    })
+                details.append(row(button("修复后重新检查", token, "development_recheck")))
+            else:
+                button_label = RETRY_LABELS[action]
+                if action == "prepare" and status == "pending":
+                    button_label = "准备合并"
+                elements.append(
+                    row(button(button_label, token, f"development_{action}", type="primary"))
+                )
+            if action in {"repair", "recheck"} or (action == "confirm" and not attention):
                 details.append(row(button("重新准备合并", token, "development_prepare")))
+        if status == "merged" and not attention and entry["branch"] == w["branch"]:
+            token = self._token(settings, user, chat, terminal_id, w)
+            elements.append(
+                row(button("新需求", token, "development_tools", type="primary_filled"))
+            )
         elements.append(collapsed("合并详情", details))
         return elements
 
@@ -371,20 +403,20 @@ class DevelopmentControls:
         if not operation or not operation.startswith("development_"):
             return None
         action = operation.removeprefix("development_")
-        if context["kind"] != "development" or action not in {
-            "submit",
-            "next",
-            "prepare",
-            "confirm",
-            "recheck",
-            "reset",
-        }:
+        if context["kind"] != "development" or action not in MERGE_ACTIONS | {"next", "reset"}:
             raise ValueError("invalid development action")
         if not self._authorized(settings, context):
             raise Conflict("项目、固定终端或授权已变化，请重新打开卡片。")
-        if action in {"prepare", "confirm", "recheck"} and not context.get("request_id"):
+        if action in MERGE_ACTIONS - {"submit"} and not context.get("request_id"):
             raise ValueError("missing merge request")
         fields = event["action"].get("form_value") or {}
+        if not isinstance(fields, dict):
+            raise ValueError("invalid form values")
+        guidance = fields.get("repair_guidance", "") if action == "repair" else ""
+        if not isinstance(guidance, str) or len(guidance) > 1000 or any(
+            ord(c) < 32 and c not in "\r\n\t" for c in guidance
+        ):
+            raise ValueError("补充合并要求最多 1000 字。")
         title = fields.get("development_title", "").strip()
         if len(title) > 200 or any(ord(c) < 32 for c in title):
             raise ValueError("需求名称最多 200 字，不能含控制字符")
@@ -393,7 +425,10 @@ class DevelopmentControls:
             title = default_title
         elif action == "next" and title == default_title:
             title = ""
-        operation_id = hashlib.sha256(f"{token}:{action}".encode()).hexdigest()[:32]
+        operation_key = f"{token}:{action}"
+        if action == "repair" and guidance.strip():
+            operation_key += ":" + guidance.strip()
+        operation_id = hashlib.sha256(operation_key.encode()).hexdigest()[:32]
         queued = self.cards._context(
             settings,
             context["user_id"],
@@ -406,6 +441,8 @@ class DevelopmentControls:
             request_id=context.get("request_id"),
             expected_result_sha=context.get("expected_result_sha"),
             expected_target_sha=context.get("expected_target_sha"),
+            expected_attempt=context.get("expected_attempt"),
+            repair_guidance=guidance.strip(),
             operation=action,
             operation_id=operation_id,
             title=title,
@@ -415,7 +452,15 @@ class DevelopmentControls:
         message_id = event["context"]["open_message_id"]
         if action in MERGE_ACTIONS:
             payload["merge_operation_id"] = operation_id
+            if action == "repair":
+                payload["repair_merge"] = True
             with self.store.transaction():
+                if action == "repair" and self.store._rows(
+                    "SELECT 1 FROM development_operations WHERE request_id=? AND action='repair'"
+                    " AND status IN ('queued','running')",
+                    (context["request_id"],),
+                ):
+                    return response("冲突修复已受理，处理后会发送结果。")
                 inserted = self.store.db.execute(
                     "INSERT INTO development_operations(operation_id,workspace_id,action,status,"
                     "owner_pid,owner_created,request_id,branch,title) "
@@ -442,7 +487,7 @@ class DevelopmentControls:
             self.cards.send(settings, message_id, payload)
         return response("开发操作已排队，处理后会发送结果。")
 
-    def deliver(self, settings, payload, notifier, manager):
+    def deliver(self, settings, payload, notifier, manager, *, active=lambda: True):
         from .feishu_cards import card, text_block
 
         token = payload["development_control"]
@@ -452,13 +497,16 @@ class DevelopmentControls:
             stop_queued(self.store, progress_id, "开发操作已过期，请刷新飞书卡片后重试。")
             return
 
-        def guard():
+        def authorized():
             return (
-                0 <= self.cards.clock() - payload["queued_at"] <= 120
+                active()
                 and self.store.feishu_card(token, self.cards.clock())
                 and self.store.feishu_card(context["source_token"], self.cards.clock())
                 and self._authorized(settings, context)
             )
+
+        def guard():
+            return 0 <= self.cards.clock() - payload["queued_at"] <= 120 and authorized()
 
         try:
             if not guard():
@@ -470,17 +518,22 @@ class DevelopmentControls:
                 context["operation_id"],
                 expected_branch=context["branch"],
                 title=context["title"],
-                guard=guard,
+                guard=authorized if context["operation"] == "repair" else guard,
                 request_id=context.get("request_id"),
                 expected_result_sha=context.get("expected_result_sha"),
                 expected_target_sha=context.get("expected_target_sha"),
                 feishu_origin={key: context[key] for key in ("app_id", "user_id", "chat_id")},
+                **(
+                    {"expected_attempt": context.get("expected_attempt"),
+                     "repair_guidance": context.get("repair_guidance", "")}
+                    if context["operation"] == "repair" else {}
+                ),
             )
             content = None
         except (Conflict, NotFound, OSError, ValueError) as exc:
             stop_queued(self.store, progress_id, str(exc))
             content = card("开发操作未完成", [text_block(str(exc))])
-        if not self._authorized(settings, context):
+        if not active() or not self._authorized(settings, context):
             return
 
         args = (settings, context["user_id"], context["chat_id"], context["terminal_id"])

@@ -51,6 +51,7 @@ const labels: Record<string, string> = {
   starting_prepare: '正在读取主分支',
   preparing: '正在试合并',
   integrated: '试合并完成',
+  repairing: 'Agent 正在修复冲突',
   rechecking: '正在验证集成版本',
   checking: '正在运行检查',
   ready: '待确认合入',
@@ -63,6 +64,7 @@ const labels: Record<string, string> = {
 const actions: Record<string, string> = {
   submit: '提交并申请合并',
   prepare: '重新准备合并',
+  repair: '一键修复冲突',
   recheck: '修复后重新检查',
   confirm: '确认合入',
 }
@@ -74,6 +76,7 @@ const phaseByStatus: Record<string, number> = {
   starting_prepare: 1,
   preparing: 1,
   integrated: 1,
+  repairing: 1,
   rechecking: 1,
   checking: 1,
   conflict: 1,
@@ -100,7 +103,7 @@ function tone(entry: MergeEntry) {
 const currentPhase = computed(() => {
   const entry = detail.value
   if (!entry) return 0
-  if (entry.attention?.next_action === 'prepare' || entry.attention?.next_action === 'recheck')
+  if (['prepare', 'repair', 'recheck'].includes(entry.attention?.next_action ?? ''))
     return 1
   if (entry.status in phaseByStatus) return phaseByStatus[entry.status]
   if (entry.last_action === 'confirm') return 2
@@ -115,7 +118,7 @@ const guidance = computed(() => {
     case 'ready':
       return '在飞书卡片点击「确认合入」。'
     case 'conflict':
-      return '在集成目录解决冲突并提交，然后在飞书卡片点击「修复后重新检查」。'
+      return '在飞书卡片点击「一键修复冲突」。'
     case 'failed':
       return entry.integration_path && entry.result_sha
         ? '查看检查输出，修复后在飞书卡片点击「修复后重新检查」。'

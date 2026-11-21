@@ -289,6 +289,7 @@ class Manager:
     def development_action(
         self, workspace_id, action, operation_id, *, expected_branch, title="", guard=None,
         request_id=None, expected_result_sha=None, expected_target_sha=None, feishu_origin=None,
+        expected_attempt=None, repair_guidance="",
     ):
         """Keep Git off the sampling lock; reserve input while switching or committing."""
         from .models import TaskRequest
@@ -337,7 +338,7 @@ class Manager:
             if progress_id:
                 record(self.store, progress_id, {
                     "submit": "submitting", "prepare": "starting_prepare",
-                    "recheck": "rechecking", "confirm": "confirming",
+                    "repair": "repairing", "recheck": "rechecking", "confirm": "confirming",
                 }[action])
         terminal_id = None
         reserved = False
@@ -404,13 +405,18 @@ class Manager:
                         feishu_origin=feishu_origin,
                     )
                     result["reset_task_id"] = reset["task_id"]
-            elif action in {"prepare", "confirm", "recheck"}:
+            elif action in MERGE_ACTIONS:
                 if self.development.request(request_id)["workspace_id"] != workspace_id:
                     raise Conflict("合并申请不属于此工作区。")
                 if action == "confirm":
                     result = self.development.confirm(
                         request_id, expected_result_sha=expected_result_sha,
                         expected_target_sha=expected_target_sha, guard=guard,
+                    )
+                elif action == "repair":
+                    result = self.development.repair(
+                        request_id, expected_attempt=expected_attempt, guidance=repair_guidance,
+                        guard=guard, operation_id=progress_id,
                     )
                 else:
                     result = getattr(self.development, action)(request_id, operation_id=progress_id)
