@@ -12,6 +12,10 @@ from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_is
 FEISHU_CARD_NO_EXPIRY = -1
 
 
+def accepts_follow_ups(task):
+    return task["reserved"] and task["status"] not in STOPPED and task["input_kind"] == "task"
+
+
 class Conflict(Exception):
     pass
 
@@ -229,6 +233,7 @@ class Store:
             ("recovery_next_at", "REAL"),
             ("recovery_attempts", "INTEGER NOT NULL DEFAULT 0"),
             ("tracking_overdue", "INTEGER NOT NULL DEFAULT 0"),
+            ("follow_up_to", "TEXT REFERENCES tasks(task_id)"),
         ):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -800,6 +805,7 @@ class Store:
         feishu_origin=None,
         event_namespace=None,
         development_operation_id=None,
+        follow_up_to=None,
     ):
         if event_namespace and event_id is not None:
             event_id = json.dumps([event_namespace, event_id], separators=(",", ":"))
@@ -866,6 +872,24 @@ class Store:
                 raise Conflict("终端正在关闭，请先在电脑上确认窗口已关闭。")
             if not terminal["present"]:
                 raise Conflict("terminal is closed")
+            kind = input_kind(request.agent, request.instruction)
+            if follow_up_to is not None:
+                previous = self.get_task(follow_up_to)
+                route = self.feishu_task_route(follow_up_to)
+                if (
+                    not accepts_follow_ups(previous)
+                    or previous["terminal_id"] != request.terminal_id
+                    or previous["agent"] != request.agent
+                    or not route
+                    or not feishu_origin
+                    or any(route[key] != value for key, value in feishu_origin.items())
+                    or not self.feishu_bound(
+                        route["app_id"], route["user_id"], route["chat_id"]
+                    )
+                ):
+                    raise Conflict("当前任务已结束或会话已变化，请刷新状态后重新发送。")
+                if kind != "task" or effective_pool_id is not None:
+                    raise Conflict("追加需求仅支持任务正文。")
             pool = None
             if effective_pool_id is not None:
                 pool = self._pool_record(effective_pool_id)
@@ -876,28 +900,31 @@ class Store:
             source = "task_pool" if pool else "manual"
             task_id = request.task_id or uuid.uuid4().hex
             timestamp = now_iso()
+            status = Status.QUEUED if follow_up_to is not None else Status.RECEIVED
             try:
                 self.db.execute(
                     "INSERT INTO tasks(task_id,terminal_id,agent,instruction,status,"
                     "created_at,updated_at,timeout_seconds,feishu_managed,input_kind,"
-                    "pool_id,pool_title,pool_project_id,pool_project_name,source) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "pool_id,pool_title,pool_project_id,pool_project_name,source,reserved,"
+                    "follow_up_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         task_id,
                         request.terminal_id,
                         request.agent,
                         request.instruction,
-                        Status.RECEIVED,
+                        status,
                         timestamp,
                         timestamp,
                         request.timeout_seconds,
                         int(feishu_origin is not None or event_id is not None),
-                        input_kind(request.agent, request.instruction),
+                        kind,
                         pool["pool_id"] if pool else None,
                         pool["title"] if pool else None,
                         pool["project_id"] if pool else None,
                         pool["project_name"] if pool else None,
                         source,
+                        int(follow_up_to is None),
+                        follow_up_to,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -922,7 +949,7 @@ class Store:
                         feishu_origin["chat_id"],
                     ),
                 )
-            self._record(task_id, Status.RECEIVED, "task accepted", timestamp)
+            self._record(task_id, status, "task accepted", timestamp)
             if pool:
                 self.db.execute(
                     "INSERT INTO task_pool_history(pool_id,title,instruction,project_id,"
@@ -1191,8 +1218,30 @@ class Store:
     def active_tasks(self):
         placeholders = ",".join("?" for _ in STOPPED)
         return self._rows(
-            f"SELECT * FROM tasks WHERE status NOT IN ({placeholders})", tuple(STOPPED)
+            f"SELECT * FROM tasks WHERE reserved=1 AND status NOT IN ({placeholders})",
+            tuple(STOPPED),
         )
+
+    def _advance_follow_ups(self, task, status):
+        if not task["reserved"] or status not in STOPPED:
+            return
+        queued = self._rows(
+            "SELECT task_id FROM tasks WHERE terminal_id=? AND reserved=0 AND status=? "
+            "AND follow_up_to IS NOT NULL ORDER BY rowid",
+            (task["terminal_id"], Status.QUEUED),
+        )
+        if status == Status.COMPLETED:
+            if queued:
+                # Transfer the reservation before committing completion, in submission order.
+                self.db.execute(
+                    "UPDATE tasks SET reserved=1,updated_at=? WHERE task_id=?",
+                    (now_iso(), queued[0]["task_id"]),
+                )
+            return
+        for item in queued:
+            self.transition(
+                item["task_id"], Status.CANCELLED, "前一条任务未完成，已取消排队的追加需求。"
+            )
 
     def timed_out_reservations(self):
         return self._rows(
@@ -1331,6 +1380,7 @@ class Store:
                     ),
                 )
             self._record(task_id, status, reason, timestamp, notify=notify)
+            self._advance_follow_ups(task, status)
             if recovery_notice is not None:
                 from .recovery import record_notice
 
@@ -1396,6 +1446,8 @@ class Store:
 
     def recover(self):
         for task in self.active_tasks():
+            if task["follow_up_to"] and task["status"] == Status.QUEUED:
+                continue
             if task["status"] == Status.WAITING_RECOVERY and self._rows(
                 "SELECT 1 FROM task_recoveries WHERE task_id=?", (task["task_id"],)
             ):
@@ -1452,6 +1504,7 @@ class Store:
                     (Status.CANCELLED, timestamp, timestamp, duration, reason, reason, task_id),
                 )
                 self._record(task_id, Status.CANCELLED, reason, timestamp)
+                self._advance_follow_ups(task, Status.CANCELLED)
             self.db.execute(
                 "UPDATE tasks SET reserved=0,updated_at=? WHERE task_id=?", (timestamp, task_id)
             )

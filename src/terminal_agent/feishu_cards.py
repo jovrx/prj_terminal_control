@@ -26,7 +26,7 @@ from .feishu_terminal_controls import TerminalControls
 from .models import TaskRequest
 from .scrollshot import HistoryChanged, RestoreError
 from .service import UNCERTAIN_TRACKING, raw_window
-from .storage import FEISHU_CARD_NO_EXPIRY, Conflict, NotFound
+from .storage import FEISHU_CARD_NO_EXPIRY, Conflict, NotFound, accepts_follow_ups
 from .windows import SCREENSHOT_FAILURE_MESSAGES, InputError, ScreenshotFailure
 
 log = logging.getLogger(__name__)
@@ -204,6 +204,21 @@ def form_button(label, token, operation="submit", suffix="", **values):
         "width": "fill",
         "size": "large",
         **values,
+    }
+
+
+def instruction_input(label, placeholder, default=""):
+    return {
+        "tag": "input",
+        "name": "instruction",
+        "input_type": "multiline_text",
+        "required": False,
+        "max_length": 1000,
+        "default_value": default,
+        "label": plain(label),
+        "placeholder": plain(placeholder),
+        "rows": 3,
+        "width": "fill",
     }
 
 
@@ -681,6 +696,20 @@ class FeishuCards:
                 return [row(control)]
         return []
 
+    def _can_follow_up(self, settings, user_id, chat_id, terminal, task):
+        if (
+            not accepts_follow_ups(task)
+            or not terminal["present"]
+            or not terminal["visible"]
+            or terminal["agent"] != task["agent"]
+            or self.store.closing_terminal(terminal["terminal_id"])
+        ):
+            return False
+        route = self.store.feishu_task_route(task["task_id"])
+        return bool(route) and (route["app_id"], route["user_id"], route["chat_id"]) == (
+            settings.app_id, user_id, chat_id,
+        )
+
     def _workspace(
         self,
         settings,
@@ -709,6 +738,17 @@ class FeishuCards:
             raise Conflict("任务池模板已失效，请刷新卡片重新选择。")
         fixed = self.store.feishu_terminal(settings.app_id)
         project = self.store.feishu_project(settings.app_id)
+        is_fixed = fixed and all(target[key] == fixed[key] for key in ("terminal_id", "agent"))
+        current_task_id = target.get("current_task_id")
+        follow_up = (
+            current_task_id
+            and not pool_id
+            and (not fixed or is_fixed)
+            and (not project or target.get("project_id") == project["project_id"])
+            and self._can_follow_up(
+                settings, user_id, chat_id, target, self.store.get_task(current_task_id)
+            )
+        )
         token = self._context(
             settings,
             user_id,
@@ -717,6 +757,7 @@ class FeishuCards:
             terminal_id=target["terminal_id"],
             agent=target["agent"],
             task_id=task_id,
+            follow_up_task_id=current_task_id if follow_up else "",
             quick_tasks=quick_tasks,
             release_task_id=target.get("current_task_id"),
             shortcut_catalog=catalog,
@@ -729,7 +770,6 @@ class FeishuCards:
             pool_terminal_project_id=target.get("project_id"),
             fixed_terminal=fixed,
         )
-        is_fixed = fixed and all(target[key] == fixed[key] for key in ("terminal_id", "agent"))
         blocked = (
             "此机器人已固定到其他终端。若要改用此终端，请先点击「固定到此机器人」。"
             if fixed and not is_fixed else self.chat.submit_block_reason(target, target["agent"])
@@ -737,14 +777,13 @@ class FeishuCards:
         if project and target.get("project_id") != project["project_id"]:
             blocked = "此终端不属于机器人绑定的项目，请重新打开「终端」。"
         available = not blocked
-        elements = [
-            text_block(f"{self._summary(target)} · {'可发送任务' if available else '暂不可发送'}")
-        ]
+        admission = "可追加需求" if follow_up else "可发送任务" if available else "暂不可发送"
+        elements = [text_block(f"{self._summary(target)} · {admission}")]
         if is_fixed:
             elements.append(text_block("此机器人的固定终端 · 重启服务后仍保留", muted=True))
         if project:
             elements.append(text_block("此机器人已绑定项目 · 重启服务后仍保留", muted=True))
-        if blocked:
+        if blocked and not follow_up:
             elements.append(text_block(f"发送限制：{blocked}"))
         elements.append(text_block(
             "也可在机器人私聊直接发送图片，交给当前选中的空闲终端分析。", muted=True
@@ -758,21 +797,16 @@ class FeishuCards:
             elements.append(
                 text_block(f"最近任务 · {TASK_STATES.get(task['status'], '处理中')}", muted=True)
             )
-        controls = [
-            text_block("点击快捷项立即发送；清空会话命令需确认。", muted=True),
-            *actions(
-                *(
-                    form_button(
-                        CATEGORIES[key],
-                        token,
-                        "category",
-                        f"_{index}",
-                        type="primary" if key == category else "default",
-                    )
-                    for index, key in enumerate(catalog)
-                )
-            ),
-        ]
+        category_buttons = {
+            key: form_button(
+                CATEGORIES[key], token, "category", f"_{index}",
+                type="primary" if key == category else "default",
+            )
+            for index, key in enumerate(catalog)
+        }
+        controls = []
+        if shortcuts:
+            controls.append(text_block("点击快捷项立即发送；清空会话命令需确认。", muted=True))
         quick = [
             form_button(item["label"], token, "shortcut", f"_{index}", disabled=not available)
             for index, item in enumerate(shortcuts)
@@ -789,11 +823,12 @@ class FeishuCards:
             (str(index), item["label"]) for index, item in enumerate(shortcuts) if item.get("more")
         ]
         if more:
+            more_label = {"favorites": "更多常用命令", "tasks": "更多任务"}.get(
+                category, "更多命令"
+            )
             controls.append(
                 row(
-                    select(
-                        "more_command", "更多命令" if category != "tasks" else "更多任务", more
-                    ),
+                    select("more_command", more_label, more),
                     form_button("发送所选内容", token, "more", disabled=not available),
                 )
             )
@@ -809,26 +844,34 @@ class FeishuCards:
                 )
         # Keep the panel in the form to receive category drafts and the selected more option.
         form_controls = [
-            {
-                "tag": "input",
-                "name": "instruction",
-                "input_type": "multiline_text",
-                "required": False,
-                "max_length": 1000,
-                "default_value": default,
-                "label": plain("任务内容"),
-                "placeholder": plain("填写任务或原生命令；快捷项点击后立即发送"),
-                "rows": 3,
-                "width": "fill",
-            },
-            form_button(
+            instruction_input(
+                "任务内容",
+                "当前任务完成且终端可输入后发送" if follow_up
+                else "填写任务或原生命令；快捷项点击后立即发送",
+                default,
+            ),
+            form_button("追加需求", token, "follow_up", type="primary_filled") if follow_up
+            else form_button(
                 "发送命令" if input_kind(target["agent"], default) == "command" else "发送任务",
                 token,
                 type="primary_filled",
                 disabled=not available,
             ),
-            collapsed("快捷命令与任务", controls),
         ]
+        other_controls = actions(*(
+            control for key, control in category_buttons.items() if key != "favorites"
+        ))
+        if category == "favorites":
+            form_controls.extend([text_block(CATEGORIES["favorites"]), *controls])
+        else:
+            if "favorites" in category_buttons:
+                form_controls.append(row(category_buttons["favorites"]))
+            other_controls.extend(controls)
+        if other_controls:
+            # Keep category controls in the form so switching categories carries the draft.
+            form_controls.append(
+                collapsed("··· 更多命令", other_controls, expanded=category != "favorites")
+            )
         if pool_items or pool_id:
             form_controls.insert(
                 0,
@@ -1005,7 +1048,8 @@ class FeishuCards:
             if not isinstance(value, dict):
                 raise ValueError("invalid action")
             form_action = re.fullmatch(
-                r"(submit|category|more|shortcut|pool_task|status|screenshot|create_terminal|assign_project|"
+                r"(submit|follow_up|category|more|shortcut|pool_task|status|screenshot|"
+                r"create_terminal|assign_project|"
                 r"project_open|project_up|project_jump|project_page|project_drive|project_create|"
                 r"project_sort_save|development_submit|development_next|resume_submit)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
@@ -1293,6 +1337,11 @@ class FeishuCards:
                 and operation in {"history_screenshot", "screenshot"}
             ):
                 raise ValueError("wrong card kind")
+            if operation == "follow_up":
+                return self._submit_follow_up(
+                    settings, user_id, chat_id, context, token, header["event_id"],
+                    (action.get("form_value") or {}).get("instruction"),
+                )
             if operation == "submit":
                 if context["kind"] != "workspace":
                     raise ValueError("wrong submit context")
@@ -1343,7 +1392,7 @@ class FeishuCards:
                         target,
                         default=default,
                         pool_id=pool_id,
-                        category=context.get("shortcut_category", "native"),
+                        category=context.get("shortcut_category", "favorites"),
                         task_id=context.get("task_id", ""),
                         submission_token=context.get("submission_token", token),
                         catalog=context.get("shortcut_catalog"),
@@ -1452,8 +1501,15 @@ class FeishuCards:
                 )
                 return response("已请求截图，稍后发送到此私聊。")
             if operation == "status" and context.get("task_id") and context["kind"] == "result":
+                draft = (action.get("form_value") or {}).get("instruction", "")
+                if not isinstance(draft, str) or len(draft) > 1000:
+                    raise ValueError("invalid draft")
                 return response(
-                    "状态已刷新", self.result_card(settings, user_id, chat_id, context["task_id"])
+                    "状态已刷新",
+                    self.result_card(
+                        settings, user_id, chat_id, context["task_id"], draft=draft,
+                        submission_token=context.get("submission_token", token),
+                    ),
                 )
             if operation == "new_task" and self.store.feishu_terminal(settings.app_id):
                 return response("已打开终端", self._console(settings, user_id, chat_id))
@@ -1483,7 +1539,10 @@ class FeishuCards:
                         target,
                         default=default,
                         task_id=context.get("task_id", ""),
-                        category=context.get("shortcut_category", "native"),
+                        category=(
+                            "favorites" if operation == "new_task"
+                            else context.get("shortcut_category", "favorites")
+                        ),
                         submission_token=(
                             ""
                             if operation == "new_task"
@@ -1557,9 +1616,45 @@ class FeishuCards:
         except (KeyError, TypeError):
             return {"ignored": True}
 
+    def _submit_follow_up(self, settings, user_id, chat_id, context, token, event_id, instruction):
+        previous_id = context.get("follow_up_task_id")
+        if not previous_id:
+            raise Conflict("此卡片无法追加需求，请刷新任务状态。")
+        submission = context.get("submission_token", token)
+        with self.store.lock:
+            if self.store.feishu_task(
+                event_id, "follow_up:" + submission, event_namespace=settings.app_id
+            ):
+                return response("此需求已提交。")
+            if not self._matches_fixed(settings, context):
+                raise Conflict("终端或项目绑定已变化，请重新打开控制台。")
+            self._target(context["terminal_id"], context["agent"])
+            if (
+                not isinstance(instruction, str)
+                or not instruction.strip()
+                or len(instruction) > 1000
+            ):
+                raise Conflict("需求正文不能为空或超过 1000 字。")
+            request = TaskRequest(
+                agent=context["agent"], terminal_id=context["terminal_id"], instruction=instruction
+            )
+            self.store.create_task(
+                request,
+                event_id=event_id,
+                message_id="follow_up:" + submission,
+                event_namespace=settings.app_id,
+                feishu_origin={k: context[k] for k in ("app_id", "user_id", "chat_id")},
+                follow_up_to=previous_id,
+            )
+        return response(
+            "追加需求已排队。",
+            self.result_card(settings, user_id, chat_id, previous_id),
+        )
+
     def result_card(
         self, settings, user_id, chat_id, task_id, image_key="", *,
         task_snapshot=None, image_upload_failed=False, delivery_retry=False,
+        draft="", submission_token="",
     ):
         route = self.store.feishu_task_route(task_id)
         if not route or (route["app_id"], route["user_id"], route["chat_id"]) != (
@@ -1571,6 +1666,7 @@ class FeishuCards:
         task = task_snapshot if task_snapshot is not None else self.store.get_task(task_id)
         image_key = image_key or route["image_key"]
         terminal = self.store.get_terminal(task["terminal_id"])
+        follow_up = self._can_follow_up(settings, user_id, chat_id, terminal, task)
         token = self._context(
             settings,
             user_id,
@@ -1580,6 +1676,8 @@ class FeishuCards:
             agent=task["agent"],
             task_id=task_id,
             release_task_id=task_id,
+            follow_up_task_id=task_id if follow_up else "",
+            submission_token=submission_token or secrets.token_hex(16),
         )
         if (
             task["status"] == "COMPLETED"
@@ -1684,6 +1782,19 @@ class FeishuCards:
             )
         if task.get("source") == "task_pool":
             elements.append(text_block(f"来源：任务池 · {task['pool_title']}", muted=True))
+        if follow_up:
+            elements.append({
+                "tag": "form",
+                "name": "follow_up_form",
+                "vertical_spacing": "8px",
+                "elements": [
+                    instruction_input("补充需求", "当前任务完成且终端可输入后发送", draft),
+                    row(
+                        form_button("追加需求", token, "follow_up", type="primary_filled"),
+                        form_button("刷新状态", token, "status"),
+                    ),
+                ],
+            })
         screenshot = []
         if image_key:
             screenshot.append(
@@ -1724,12 +1835,15 @@ class FeishuCards:
             "COMMAND_SENT",
         }:
             primary = button("查看截图", token, "screenshot", type="primary_filled")
-            secondary = [button("刷新状态", token, "status")]
+            secondary = [] if follow_up else [button("刷新状态", token, "status")]
         else:
-            primary = button("刷新状态", token, "status", type="primary_filled")
+            primary = (
+                None if follow_up else button("刷新状态", token, "status", type="primary_filled")
+            )
             secondary = [button("查看截图", token, "screenshot")]
         secondary.append(button("查看文字", token, "terminal_text"))
-        elements.append(row(primary))
+        if primary:
+            elements.append(row(primary))
         elements.extend(actions(*secondary))
         if screenshot:
             elements.append(collapsed("结果截图 · 点击展开", screenshot))

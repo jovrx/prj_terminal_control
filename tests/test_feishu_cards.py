@@ -159,6 +159,48 @@ def test_rescan_revalidates_authorization_and_does_not_deliver_stale_cards(cards
     cards.deliver_rescan(settings, payload, notifier, SimpleNamespace(rescan=rescan))
 
 
+def test_workspace_shows_favorites_and_hides_other_shortcut_categories(cards_context):
+    _, _, settings, cards, outgoing = cards_context
+    workspace = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
+        "data"
+    ]
+
+    def menu(content):
+        form = next(item for item in content["body"]["elements"] if item["tag"] == "form")
+        more = next(
+            item for item in form["elements"]
+            if item["tag"] == "collapsible_panel"
+            and item["header"]["title"]["content"] == "··· 更多命令"
+        )
+        visible = buttons([item for item in form["elements"] if item is not more])
+        return form, more, {button["text"]["content"] for button in visible}
+
+    _, more, visible = menu(workspace)
+    assert "/status 会话状态" in visible
+    assert {"原生命令", "常用任务", "Git"}.isdisjoint(visible)
+    assert more["expanded"] is False
+    assert {button["text"]["content"] for button in buttons(more)} == {
+        "原生命令", "常用任务", "Git",
+    }
+
+    other = click(cards, settings, workspace, "常用任务", form="正在编辑的需求")["card"]["data"]
+    form, more, visible = menu(other)
+    assert more["expanded"] is True
+    assert "继续上次任务" in {button["text"]["content"] for button in buttons(more)}
+    assert "常用命令" in visible
+    assert next(item for item in form["elements"] if item["tag"] == "input")[
+        "default_value"
+    ] == "正在编辑的需求"
+
+    favorites = click(cards, settings, other, "常用命令", form="更新后的需求")["card"]["data"]
+    form, more, visible = menu(favorites)
+    assert "/status 会话状态" in visible
+    assert more["expanded"] is False
+    assert next(item for item in form["elements"] if item["tag"] == "input")[
+        "default_value"
+    ] == "更新后的需求"
+
+
 def test_click_select_shortcut_and_durable_submit_dedup(cards_context):
     store, target, settings, cards, outgoing = cards_context
     listing = panel(cards, settings, outgoing)
@@ -977,6 +1019,76 @@ def result_context(cards_context):
     for state in (Status.LOCATING, Status.READY, Status.SENDING):
         store.transition(task["task_id"], state, "fixture")
     return store, settings, cards, task["task_id"]
+
+
+@pytest.mark.parametrize("entry", ["status_card", "workspace"])
+def test_running_card_queues_multiple_requirements_for_the_same_terminal(
+    result_context, cards_context, entry,
+):
+    from terminal_agent.config import Settings
+    from terminal_agent.models import Screen
+    from terminal_agent.service import Manager
+
+    from .helpers import FakeWindows
+
+    store, settings, cards, task_id = result_context
+    store.transition(task_id, Status.RUNNING, "fixture")
+    terminal_id = store.get_task(task_id)["terminal_id"]
+    store.observation(terminal_id, Observation(Agent.CODEX, ScreenState.BUSY, 0.99, "busy"))
+    if entry == "workspace":
+        listing = panel(cards, settings, cards_context[-1])
+        content = click(cards, settings, listing, "选择此终端")["card"]["data"]
+    else:
+        content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+
+    denied = click(cards, settings, content, "追加需求", form="外部输入", user="ou_intruder")
+    assert denied["toast"]["type"] == "error"
+    command = click(cards, settings, content, "追加需求", form="/clear", event_id="command")
+    assert command["toast"]["type"] == "error"
+    first = click(cards, settings, content, "追加需求", form="补充第一条", event_id="first")
+    assert "排队" in first["toast"]["content"]
+    click(cards, settings, content, "追加需求", form="补充第一条", event_id="retry")
+    second = click(
+        cards, settings, first["card"]["data"], "追加需求", form="补充第二条", event_id="second",
+    )
+    assert second["toast"]["type"] == "success"
+    queued = {task["instruction"]: task for task in store.list_tasks(status=Status.QUEUED)}
+    assert set(queued) == {"补充第一条", "补充第二条"}
+    assert all(task["status"] == Status.QUEUED and not task["reserved"] for task in queued.values())
+    assert [task["task_id"] for task in store.active_tasks()] == [task_id]
+
+    backend = FakeWindows("OpenAI Codex\n• Working (esc to interrupt)")
+    backend.window = RawWindow(10, 20, "WindowsTerminal.exe", 1, "Backend")
+    backend.windows = [backend.window]
+    manager = Manager(Settings(stable_samples=2), store, backend)
+    store.transition(task_id, Status.COMPLETED, "fixture")
+    store.recover()
+    manager.tick()
+    assert not backend.sent
+    backend.screen = Screen(text="OpenAI Codex v1\n›")
+    manager.tick()
+    manager.tick()
+    assert backend.sent == ["补充第一条"]
+    first_id = queued["补充第一条"]["task_id"]
+    store.transition(first_id, Status.COMPLETED, "fixture")
+    manager.tick()
+    manager.tick()
+    assert backend.sent == ["补充第一条", "补充第二条"]
+    assert store.get_task(queued["补充第二条"]["task_id"])["reserved"]
+
+
+def test_force_release_cancels_queued_requirements(result_context):
+    store, settings, cards, task_id = result_context
+    store.transition(task_id, Status.RUNNING, "fixture")
+    content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
+    result = click(cards, settings, content, "追加需求", form="补充需求")
+    assert result["toast"]["type"] == "success"
+    queued = next(task for task in store.list_tasks() if task["status"] == Status.QUEUED)
+
+    store.force_release(task_id, queued["terminal_id"], "fixture")
+
+    assert store.get_task(queued["task_id"])["status"] == Status.CANCELLED
+    assert not store.active_tasks()
 
 
 @pytest.mark.parametrize("instruction", ["优化飞书卡片", "/status"])
