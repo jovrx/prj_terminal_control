@@ -23,7 +23,7 @@ def native_workspace(context):
     return click(cards, settings, workspace(context), "原生命令")["card"]["data"]
 
 
-def test_workspace_opens_favorites_and_routes_categories_in_saved_order(cards_context):
+def test_workspace_groups_favorites_and_routes_categories_in_saved_order(cards_context):
     from terminal_agent.command_catalog import editable_catalogs
     from terminal_agent.config import ShortcutCatalogs
 
@@ -37,8 +37,8 @@ def test_workspace_opens_favorites_and_routes_categories_in_saved_order(cards_co
 
     content = workspace(cards_context)
     labels = [b["text"]["content"] for b in buttons(content)]
-    assert [label for label in labels if label in {"Git", "常用任务", "常用命令", "原生命令"}] == [
-        "Git", "常用任务", "常用命令", "原生命令",
+    assert [label for label in labels if label in {"Git", "常用任务", "原生命令"}] == [
+        "Git", "常用任务", "原生命令",
     ]
     assert "检查分支状态" in labels
     assert "/compact 压缩上下文" not in labels
@@ -80,21 +80,24 @@ def test_exit_shortcut_submits_native_command_once(cards_context, agent):
     assert input_kind(agent, tasks[0]["instruction"]) == "command"
 
 
-def test_shortcuts_are_collapsed_on_open_category_switch_and_refresh(cards_context):
+def test_favorites_fold_again_on_status_refresh(cards_context):
     _, _, settings, cards, _ = cards_context
     content = workspace(cards_context)
 
     def expanded(card):
         form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
-        return next(e for e in form["elements"] if e["tag"] == "collapsible_panel")["expanded"]
+        return next(
+            e["expanded"] for e in form["elements"]
+            if e["tag"] == "collapsible_panel" and e["header"]["title"]["content"] == "常用命令"
+        )
 
     assert not expanded(content)
-    labels = [b["text"]["content"] for b in buttons(content)]
-    assert "Git" in labels and "常用命令" in labels and "运行测试" in labels
     filled = click(cards, settings, content, "常用任务", form="草稿")["card"]["data"]
-    assert not expanded(filled)
-    refreshed = click(cards, settings, filled, "查看状态", form="/compact")["card"]["data"]
+    favorites = click(cards, settings, filled, "常用命令", form="/compact")["card"]["data"]
+    assert expanded(favorites)
+    refreshed = click(cards, settings, favorites, "查看状态")["card"]["data"]
     assert not expanded(refreshed)
+    assert input_value(refreshed) == "/compact"
 
 
 @pytest.mark.parametrize("legacy", [False, True])

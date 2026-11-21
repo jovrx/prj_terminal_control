@@ -159,7 +159,7 @@ def test_rescan_revalidates_authorization_and_does_not_deliver_stale_cards(cards
     cards.deliver_rescan(settings, payload, notifier, SimpleNamespace(rescan=rescan))
 
 
-def test_workspace_shows_favorites_and_hides_other_shortcut_categories(cards_context):
+def test_workspace_collapses_favorites_and_other_shortcut_categories(cards_context):
     _, _, settings, cards, outgoing = cards_context
     workspace = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][
         "data"
@@ -172,11 +172,18 @@ def test_workspace_shows_favorites_and_hides_other_shortcut_categories(cards_con
             if item["tag"] == "collapsible_panel"
             and item["header"]["title"]["content"] == "··· 更多命令"
         )
-        visible = buttons([item for item in form["elements"] if item is not more])
-        return form, more, {button["text"]["content"] for button in visible}
+        favorite_panel = next(
+            (item for item in form["elements"] if item["tag"] == "collapsible_panel"
+             and item["header"]["title"]["content"] == "常用命令"),
+            None,
+        )
+        visible = buttons([item for item in form["elements"] if item["tag"] != "collapsible_panel"])
+        return form, more, favorite_panel, {button["text"]["content"] for button in visible}
 
-    _, more, visible = menu(workspace)
-    assert "/status 会话状态" in visible
+    _, more, favorites, visible = menu(workspace)
+    assert favorites is not None and favorites["expanded"] is False
+    assert "/status 会话状态" in {button["text"]["content"] for button in buttons(favorites)}
+    assert "/status 会话状态" not in visible
     assert {"原生命令", "常用任务", "Git"}.isdisjoint(visible)
     assert more["expanded"] is False
     assert {button["text"]["content"] for button in buttons(more)} == {
@@ -184,7 +191,8 @@ def test_workspace_shows_favorites_and_hides_other_shortcut_categories(cards_con
     }
 
     other = click(cards, settings, workspace, "常用任务", form="正在编辑的需求")["card"]["data"]
-    form, more, visible = menu(other)
+    form, more, favorites, visible = menu(other)
+    assert favorites is None
     assert more["expanded"] is True
     assert "继续上次任务" in {button["text"]["content"] for button in buttons(more)}
     assert "常用命令" in visible
@@ -192,9 +200,10 @@ def test_workspace_shows_favorites_and_hides_other_shortcut_categories(cards_con
         "default_value"
     ] == "正在编辑的需求"
 
-    favorites = click(cards, settings, other, "常用命令", form="更新后的需求")["card"]["data"]
-    form, more, visible = menu(favorites)
-    assert "/status 会话状态" in visible
+    selected = click(cards, settings, other, "常用命令", form="更新后的需求")["card"]["data"]
+    form, more, favorites, visible = menu(selected)
+    assert favorites is not None and favorites["expanded"] is True
+    assert "/status 会话状态" in {button["text"]["content"] for button in buttons(favorites)}
     assert more["expanded"] is False
     assert next(item for item in form["elements"] if item["tag"] == "input")[
         "default_value"

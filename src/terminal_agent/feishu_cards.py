@@ -720,6 +720,7 @@ class FeishuCards:
         default="",
         task_id="",
         category="favorites",
+        expand_favorites=False,
         submission_token="",
         catalog=None,
         pool_id=None,
@@ -862,7 +863,9 @@ class FeishuCards:
             control for key, control in category_buttons.items() if key != "favorites"
         ))
         if category == "favorites":
-            form_controls.extend([text_block(CATEGORIES["favorites"]), *controls])
+            form_controls.append(
+                collapsed(CATEGORIES["favorites"], controls, expanded=expand_favorites)
+            )
         else:
             if "favorites" in category_buttons:
                 form_controls.append(row(category_buttons["favorites"]))
@@ -1460,6 +1463,7 @@ class FeishuCards:
                         target,
                         default=default,
                         category=category,
+                        expand_favorites=category == "favorites",
                         task_id=context.get("task_id", ""),
                         submission_token=context.get("submission_token", token),
                         catalog=context.get("shortcut_catalog"),
