@@ -1,9 +1,12 @@
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from terminal_agent.development import Development
+from terminal_agent.development_cleanup import cleanup
+from terminal_agent.models import RawWindow
 from terminal_agent.storage import Conflict, Store
 
 
@@ -57,6 +60,49 @@ def test_two_workspaces_merge_against_latest_and_reuse_directory(development):
     assert (root / "login.txt").exists() and (root / "export.txt").exists()
     assert not (Path(a["path"]) / "export.txt").exists()
     assert service.confirm(rb["request_id"])["status"] == "merged"
+
+
+def test_development_cleanup_waits_seven_days_and_rechecks_unmerged_tips(development):
+    service, project, root = development
+    workspace = service.create(project, "cleanup-dev", "codex")
+    path, branch = Path(workspace["path"]), workspace["branch"]
+    launch, _ = service.store.reserve_launch(
+        project["project_id"], workspace["launch_id"], directory=str(path),
+        agent="codex", parallel=True,
+    )
+    window = RawWindow(10, 100, "WindowsTerminal.exe", 1.0, launch["marker"], window_token=5)
+    terminal = service.store.sync_windows([window])[0]
+    assert service.store.get_launch(launch["request_id"])["terminal_id"] == terminal["terminal_id"]
+    assert cleanup(service, project)[0]["reason"] == "开发终端仍打开"
+
+    service.store.sync_windows([])
+    closed = service.store.get_terminal(terminal["terminal_id"])["closed_at"]
+    assert closed is not None
+    assert cleanup(service, project)[0]["reason"] == "终端关闭未满 7 天"
+    assert path.exists()
+    with service.store.transaction():
+        service.store.db.execute(
+            "UPDATE terminals SET closed_at=? WHERE terminal_id=?",
+            ((datetime.now(UTC) - timedelta(days=7)).isoformat(), terminal["terminal_id"]),
+        )
+    service.store.sync_windows([])
+    eligible = cleanup(service, project)[0]
+    assert eligible["reason"] is None
+
+    (path / "keep.txt").write_text("not merged")
+    git(path, "add", "keep.txt")
+    git(path, "commit", "-m", "new work")
+    assert cleanup(service, project)[0]["reason"] == "分支最新提交尚未合入目标分支"
+    result = cleanup(service, project, {branch: eligible["revision"]})
+    assert result[0]["status"] == "skipped"
+    assert (path / "keep.txt").read_text() == "not merged"
+
+    git(root, "merge", "--ff-only", branch)
+    eligible = cleanup(service, project)[0]
+    result = cleanup(service, project, {branch: eligible["revision"]})
+    assert result[0]["status"] == "removed", result
+    assert not path.exists()
+    assert (root / "keep.txt").read_text() == "not merged"
 
 
 def test_confirmation_revalidates_target_and_dirty_master_is_preserved(development):

@@ -64,14 +64,14 @@ export function useConsole() {
   }
   const request: RequestApi = async <T>(
     path: string,
-    options: RequestInit = {},
+    { timeoutMs = 18000, ...options }: RequestInit & { timeoutMs?: number } = {},
     responseType: 'json' | 'blob' = 'json',
   ): Promise<T> => {
     const epoch = generation
     const requestToken = token.value
     const controller = new AbortController()
     controllers.add(controller)
-    const timeout = setTimeout(() => controller.abort(), 18000)
+    const timeout = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetch(path, {
         ...options,

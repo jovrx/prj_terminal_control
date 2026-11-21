@@ -422,6 +422,49 @@ async function login(page: Page) {
   await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
 }
 
+test('project cleanup previews skipped items and submits only reviewed candidates', async ({
+  page,
+}) => {
+  const state = await backend(page)
+  state.projects.push({ project_id: 'cleanup', name: '清理测试', directory: 'C:/cleanup' })
+  const revision = 'a'.repeat(64)
+  const ready = {
+    branch: 'parallel/dev-old-1',
+    kind: 'branch',
+    target: 'main',
+    path: null,
+    reason: null,
+    revision,
+  }
+  const retained = {
+    ...ready,
+    branch: 'parallel/dev-open-1',
+    kind: 'development',
+    path: 'C:/cleanup/.worktrees/dev-open',
+    reason: '终端关闭未满 7 天',
+  }
+  let applied: unknown = null
+  await page.route('**/api/projects/cleanup/development/cleanup', (route) => {
+    if (route.request().method() === 'POST') {
+      applied = route.request().postDataJSON()
+      return route.fulfill({ json: [{ branch: ready.branch, status: 'removed', reason: null }] })
+    }
+    return route.fulfill({ json: applied ? [retained] : [ready, retained] })
+  })
+  await page.goto('/?mergeProject=cleanup&merge=unused#terminals')
+  await page.getByLabel('访问令牌').fill('browser-test-token')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await page.getByRole('button', { name: '清理预览' }).click()
+
+  const dialog = page.getByRole('dialog', { name: '清理预览' })
+  await expect(dialog.getByText('终端关闭未满 7 天')).toBeVisible()
+  await expect(dialog.getByRole('checkbox', { name: ready.branch })).toBeChecked()
+  expect(applied).toBeNull()
+  await dialog.getByRole('button', { name: '确认清理 1 项' }).click()
+  await expect(dialog.getByRole('status')).toContainText('已清理 1 项')
+  expect(applied).toEqual({ items: [{ branch: ready.branch, revision }] })
+})
+
 test('Feishu merge link follows a queued request and keeps logs collapsed', async ({ page }) => {
   const state = await backend(page)
   state.projects.push(

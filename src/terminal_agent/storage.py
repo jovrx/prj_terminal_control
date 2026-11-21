@@ -41,7 +41,7 @@ class Store:
                 terminal_id TEXT PRIMARY KEY, hwnd INTEGER, pid INTEGER,
                 process_name TEXT, process_created REAL, title TEXT, visible INTEGER,
                 window_token INTEGER NOT NULL DEFAULT 0,
-                present INTEGER NOT NULL, first_seen TEXT, last_seen TEXT,
+                present INTEGER NOT NULL, first_seen TEXT, last_seen TEXT, closed_at TEXT,
                 updated_at TEXT, agent TEXT DEFAULT 'unknown',
                 screen_state TEXT DEFAULT 'unknown', confidence REAL DEFAULT 0,
                 reason TEXT DEFAULT 'not sampled'
@@ -159,6 +159,11 @@ class Store:
         """)
         if "sort_order" not in {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}:
             self.db.execute("ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        terminal_columns = {r[1] for r in self.db.execute("PRAGMA table_info(terminals)")}
+        if "closed_at" not in terminal_columns:
+            self.db.execute("ALTER TABLE terminals ADD COLUMN closed_at TEXT")
+            if "last_seen" in terminal_columns:
+                self.db.execute("UPDATE terminals SET closed_at=last_seen WHERE present=0")
         launch_columns = {r[1] for r in self.db.execute("PRAGMA table_info(terminal_launches)")}
         for name, definition in (
             ("agent", "TEXT"),
@@ -317,8 +322,8 @@ class Store:
                 )
                 if previous:
                     self.db.execute(
-                        "UPDATE terminals SET title=?,visible=?,present=1,last_seen=? "
-                        "WHERE terminal_id=?",
+                        "UPDATE terminals SET title=?,visible=?,present=1,last_seen=?,"
+                        "closed_at=NULL WHERE terminal_id=?",
                         (window.title, window.visible, timestamp, terminal_id),
                     )
                 else:
@@ -342,6 +347,10 @@ class Store:
                         ),
                     )
                 ids.append(terminal_id)
+            self.db.execute(
+                "UPDATE terminals SET closed_at=? WHERE present=0 AND closed_at IS NULL",
+                (timestamp,),
+            )
             self._associate_launches(ids, timestamp)
         return [self.get_terminal(terminal_id) for terminal_id in ids]
 

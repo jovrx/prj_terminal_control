@@ -258,7 +258,7 @@ export interface TaskInput {
 }
 export type RequestApi = <T>(
   path: string,
-  options?: RequestInit,
+  options?: RequestInit & { timeoutMs?: number },
   responseType?: 'json' | 'blob',
 ) => Promise<T>
 

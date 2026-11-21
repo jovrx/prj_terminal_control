@@ -23,6 +23,7 @@ import type {
   Terminal,
   TerminalLaunch,
 } from '../types'
+import ProjectCleanup from './ProjectCleanup.vue'
 import ProjectDialog from './ProjectDialog.vue'
 import ProjectMergeHistory from './ProjectMergeHistory.vue'
 import TerminalCard from './TerminalCard.vue'
@@ -46,6 +47,7 @@ const mergeLink = new URLSearchParams(window.location.search)
 const linkedProject = mergeLink.get('mergeProject')
 const linkedMerge = mergeLink.get('merge') || ''
 const mergeHistoryOpen = ref(!!linkedProject && !!linkedMerge)
+const cleanupOpen = ref(false)
 let followMergeLink = mergeHistoryOpen.value
 const collapsed = ref(new Set<string>())
 const dialogOpen = ref(false),
@@ -488,6 +490,7 @@ async function remove() {
             @click="mergeHistoryOpen = !mergeHistoryOpen"
             >开发与合并</ElButton
           >
+          <ElButton :disabled="!online" @click="cleanupOpen = true">清理预览</ElButton>
           <ElButton :disabled="!online || busy" :loading="hookBusy" @click="enableHooks">{{
             agentStatus?.hook.enabled ? '更新项目 Hook' : '启用项目 Hook'
           }}</ElButton>
@@ -524,6 +527,13 @@ async function remove() {
         :project-id="project.project_id"
         :initial-entry="project.project_id === linkedProject ? linkedMerge : ''"
         :request="request"
+      />
+      <ProjectCleanup
+        v-if="project && cleanupOpen"
+        :key="project.project_id"
+        :project-id="project.project_id"
+        :request="request"
+        @close="cleanupOpen = false"
       />
       <p v-if="busy" class="project-launch-status" role="status">正在打开新窗口…</p>
       <template v-for="start in starts" :key="start.request_id"

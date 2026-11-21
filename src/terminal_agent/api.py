@@ -17,6 +17,7 @@ from .channel_api import channel_router
 from .channel_runtime import ChannelService
 from .config import Settings
 from .console import SettingsPatch, apply_overrides, public_settings, update_settings
+from .development_cleanup import cleanup
 from .development_history import project_merges
 from .feishu import EventError
 from .feishu_runtime import FeishuFleet
@@ -38,6 +39,15 @@ from .storage import Conflict, NotFound, Store
 from .windows import WindowsBackend
 
 log = logging.getLogger(__name__)
+
+
+class CleanupItem(BaseModel):
+    branch: str = Field(min_length=1)
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CleanupRequest(BaseModel):
+    items: list[CleanupItem] = Field(min_length=1)
 
 
 class ReleaseRequest(BaseModel):
@@ -263,6 +273,22 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         if entry is None:
             raise NotFound("合并申请或操作不存在")
         return entry
+
+    @app.get("/api/projects/{project_id}/development/cleanup", dependencies=protected)
+    def development_cleanup_preview(project_id: str):
+        with manager.launch_lock:
+            project = store.get_project(project_id)
+            manager.refresh()
+            return cleanup(manager.development, project)
+
+    @app.post("/api/projects/{project_id}/development/cleanup", dependencies=protected)
+    def development_cleanup_apply(project_id: str, body: CleanupRequest):
+        with manager.launch_lock:
+            project = store.get_project(project_id)
+            manager.refresh()
+            return cleanup(manager.development, project, {
+                item.branch: item.revision for item in body.items
+            })
 
     @app.post("/api/terminals/project-suggestions", dependencies=protected)
     def detect_project_suggestions():

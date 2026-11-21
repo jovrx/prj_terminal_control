@@ -80,7 +80,7 @@ def initialize(store):
                 store.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
-def git(path, *args, check=True, raw=False, env=None):
+def git(path, *args, check=True, raw=False, env=None, stdin=None):
     try:
         result = subprocess.run(
             ["git", "-c", "core.quotepath=false", "-C", str(path), *args],
@@ -90,6 +90,7 @@ def git(path, *args, check=True, raw=False, env=None):
             errors="replace",
             timeout=120,
             env=env,
+            input=stdin,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:

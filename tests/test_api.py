@@ -25,6 +25,65 @@ def client(tmp_path):
 AUTH = {"Authorization": "Bearer local-test-token"}
 
 
+def test_project_cleanup_requires_review_and_preserves_merge_history(client, tmp_path):
+    from pathlib import Path
+
+    from terminal_agent.development import git
+
+    session, store, manager = client
+    root = tmp_path / "project"
+    root.mkdir()
+    git(root, "init", "-b", "master")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.com")
+    (root / ".gitignore").write_text(".worktrees/\nkeep.local\n")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "initial")
+    project = store.create_project("Cleanup", str(root), str(root))
+    project_id = project["project_id"]
+    endpoint = f"/api/projects/{project_id}/development/cleanup"
+    development = manager.development
+    workspace = development.create(project, "cleanup", "codex")
+    (Path(workspace["path"]) / "feature.txt").write_text("feature")
+    merge = development.submit(workspace["workspace_id"], "feature")
+    development.prepare(merge["request_id"])
+    merged = development.confirm(merge["request_id"])
+    integration = Path(merged["integration_path"])
+    integration_branch = git(integration, "branch", "--show-current")
+    development.next_requirement(workspace["workspace_id"], "next")
+    git(root, "branch", "parallel/manual")
+
+    assert session.get(endpoint).status_code == 401
+    preview = session.get(endpoint, headers=AUTH)
+    assert preview.status_code == 200, preview.text
+    entries = {entry["branch"]: entry for entry in preview.json()}
+    assert "parallel/manual" not in entries
+    assert entries[integration_branch]["reason"] is None
+    assert entries[workspace["branch"]]["reason"] is None
+    assert integration.is_dir()
+
+    (integration / "keep.local").write_text("local changes")
+    reviewed = [
+        {"branch": branch, "revision": entries[branch]["revision"]}
+        for branch in (integration_branch, workspace["branch"])
+    ]
+    manual = {"branch": "parallel/manual", "revision": entries[integration_branch]["revision"]}
+    result = session.post(endpoint, headers=AUTH, json={"items": [*reviewed, manual]})
+    assert result.status_code == 200, result.text
+    assert {entry["branch"]: entry["status"] for entry in result.json()} == {
+        integration_branch: "skipped", workspace["branch"]: "removed", "parallel/manual": "skipped",
+    }, result.json()
+    assert (integration / "keep.local").read_text() == "local changes"
+    assert workspace["branch"] not in git(root, "branch", "--list", "parallel/*")
+    assert git(root, "branch", "--list", "parallel/manual") == "parallel/manual"
+
+    (integration / "keep.local").unlink()
+    result = session.post(endpoint, headers=AUTH, json={"items": [reviewed[0]]})
+    assert result.json()[0]["status"] == "removed", result.json()
+    assert not integration.exists()
+    assert development.request(merge["request_id"])["status"] == "merged"
+
+
 def test_refresh_reads_current_terminal_state_without_advancing_tasks(client):
     session, store, manager = client
     result = session.post("/api/terminals/refresh", headers=AUTH)
