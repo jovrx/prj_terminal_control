@@ -47,7 +47,9 @@ def test_shortcut_groups_are_buttons_and_open_their_content(cards_context):
     assert input_value(favorites) == "草稿"
 
     more = click(cards, settings, initial, "更多命令", form="其他草稿")["card"]["data"]
-    assert "原生命令" in [button["text"]["content"] for button in buttons(more)]
+    more_form = next(element for element in more["body"]["elements"] if element["tag"] == "form")
+    assert all(isinstance(element, dict) and "tag" in element for element in more_form["elements"])
+    assert "原生命令" in [button["text"]["content"] for button in buttons(more_form)]
     assert input_value(more) == "其他草稿"
 
 

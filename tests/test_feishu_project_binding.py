@@ -1,10 +1,11 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from terminal_agent.feishu_cards import FeishuCards
 from terminal_agent.feishu_chat import FeishuChat
-from terminal_agent.models import Status
+from terminal_agent.models import Agent, Observation, ScreenState, Status, TaskRequest
 from terminal_agent.storage import Store
 
 from .test_feishu_cards import buttons, click, panel
@@ -46,6 +47,83 @@ def test_project_menu_enters_single_terminal_and_survives_restart(cards_context)
         assert restarted.get_task(result["task_id"])["terminal_id"] == target
     finally:
         restarted.close()
+
+
+def test_project_terminal_menu_keeps_release_in_management(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    project(store, target)
+    bind(cards_context)
+    _, content = menu(cards_context, "terminal_console")
+    visible = [
+        element for element in content["body"]["elements"]
+        if element["tag"] != "collapsible_panel"
+    ]
+    assert "强制释放占用" not in [b["text"]["content"] for b in buttons(visible)]
+    management = next(
+        element for element in content["body"]["elements"]
+        if element["tag"] == "collapsible_panel"
+        and element["header"]["title"]["content"] == "终端管理"
+    )
+    assert management["expanded"] is False
+    release = next(b for b in buttons(management) if b["text"]["content"] == "强制释放占用")
+    assert not release.get("disabled", False)
+    task, _ = store.create_task(TaskRequest(agent="codex", terminal_id=target, instruction="work"))
+    store.transition(task["task_id"], Status.NEEDS_MANUAL_CHECK, "fixture")
+    confirmation = click(cards, settings, management, "强制释放占用")["card"]["data"]
+    assert store.get_task(task["task_id"])["reserved"]
+    click(cards, settings, confirmation, "确认强制释放")
+    sent = []
+    cards.deliver_force_release(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(send_card=lambda chat, content, **kwargs: sent.append(content)),
+        SimpleNamespace(lock=store.lock, force_release=store.force_release),
+    )
+
+    assert not store.get_task(task["task_id"])["reserved"]
+    assert not next(b for b in buttons(sent[-1]) if b["text"]["content"] == "发送任务")["disabled"]
+    submission = click(cards, settings, sent[-1], "发送任务", form="/status")
+    assert submission["toast"]["type"] == "success"
+    assert store.list_tasks()[0]["instruction"] == "/status"
+
+
+def test_project_terminal_menu_can_rescan_an_unready_terminal(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    project(store, target)
+    bind(cards_context)
+    store.observation(target, Observation(Agent.CODEX, ScreenState.UNKNOWN, 0.5, "unknown"))
+    _, content = menu(cards_context, "terminal_console")
+    visible = [
+        element for element in content["body"]["elements"]
+        if element["tag"] != "collapsible_panel"
+    ]
+    labels = [b["text"]["content"] for b in buttons(visible)]
+    assert "重新识别" not in labels
+    assert "强制释放占用" not in labels
+    management = next(
+        element for element in content["body"]["elements"]
+        if element["tag"] == "collapsible_panel"
+        and element["header"]["title"]["content"] == "终端管理"
+    )
+    release = next(b for b in buttons(management) if b["text"]["content"] == "强制释放占用")
+    assert not release.get("disabled", False)
+    before = len(outgoing)
+    result = click(cards, settings, management, "强制释放占用")
+    assert "没有任务占用" in result["toast"]["content"]
+    assert len(outgoing) == before
+    assert next(b for b in buttons(content) if b["text"]["content"] == "发送任务")["disabled"]
+
+    click(cards, settings, management, "重新识别")
+    sent = []
+    cards.deliver_rescan(
+        settings,
+        outgoing[-1][2],
+        SimpleNamespace(send_card=lambda chat, content, **kwargs: sent.append(content)),
+        SimpleNamespace(rescan=lambda terminal_id: store.observation(
+            terminal_id, Observation(Agent.CODEX, ScreenState.READY, 0.99, "ready")
+        )),
+    )
+    assert not next(b for b in buttons(sent[-1]) if b["text"]["content"] == "发送任务")["disabled"]
 
 
 def test_multiple_project_terminals_require_selection_and_exclude_other_projects(cards_context):

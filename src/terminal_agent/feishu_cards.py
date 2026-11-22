@@ -323,7 +323,7 @@ class FeishuCards:
             f"{AGENTS.get(agent or terminal['agent'], '未识别')}"
         )
 
-    def _management(self, settings, user_id, chat_id, target, token, *, release_task_id=None):
+    def _management(self, target, token):
         controls = [text_block("终端与项目")]
         controls.extend(
             actions(
@@ -337,18 +337,11 @@ class FeishuCards:
         )
         if development_tools := self.development.tools_entry(target["terminal_id"], token):
             controls.append(development_tools)
-        protected_controls = []
+        controls.append(text_block("谨慎操作"))
         # Closing protection and recovery must remain visible outside the collapsed area.
         if not self.store.closing_terminal(target["terminal_id"]):
-            protected_controls.extend(self.terminal_controls.close_controls(target, token))
-        protected_controls.extend(
-            self._release_control(
-                settings, user_id, chat_id, release_task_id, target["terminal_id"], token
-            )
-        )
-        if protected_controls:
-            controls.append(text_block("谨慎操作"))
-            controls.extend(protected_controls)
+            controls.extend(self.terminal_controls.close_controls(target, token))
+        controls.append(row(button("强制释放占用", token, "force_release", type="danger")))
         return collapsed("终端管理", controls)
 
     @staticmethod
@@ -688,14 +681,6 @@ class FeishuCards:
         task = self.store.get_task(task_id)
         return task["terminal_id"] == terminal_id and self._bound(settings, user_id, chat_id)
 
-    def _release_control(self, settings, user_id, chat_id, task_id, terminal_id, token):
-        if self._release_allowed(settings, user_id, chat_id, task_id, terminal_id):
-            if self.store.get_task(task_id)["reserved"]:
-                control = button("强制释放占用", token, "force_release")
-                control["type"] = "danger"
-                return [row(control)]
-        return []
-
     def _can_follow_up(self, settings, user_id, chat_id, terminal, task):
         if (
             not accepts_follow_ups(task)
@@ -760,7 +745,6 @@ class FeishuCards:
             task_id=task_id,
             follow_up_task_id=current_task_id if follow_up else "",
             quick_tasks=quick_tasks,
-            release_task_id=target.get("current_task_id"),
             shortcut_catalog=catalog,
             shortcut_category=category,
             shortcut_menu=shortcut_menu,
@@ -875,7 +859,7 @@ class FeishuCards:
         if shortcut_menu == "favorites":
             form_controls.extend(controls)
         elif shortcut_menu == "more":
-            form_controls.append(actions(*(
+            form_controls.extend(actions(*(
                 control for key, control in category_buttons.items() if key != "favorites"
             )))
             if category != "favorites":
@@ -919,16 +903,7 @@ class FeishuCards:
         elements.append(self._terminal_keys(token, target["agent"]))
         if self.store.closing_terminal(target["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(target, token))
-        elements.append(
-            self._management(
-                settings,
-                user_id,
-                chat_id,
-                target,
-                token,
-                release_task_id=target.get("current_task_id"),
-            )
-        )
+        elements.append(self._management(target, token))
         elements.append(
             self._details(target, task=self.store.get_task(task_id) if task_id else None)
         )
@@ -1250,15 +1225,26 @@ class FeishuCards:
                 return response("任务列表已刷新", self._recent(settings, user_id, chat_id))
             if operation in {"force_release", "confirm_force_release"}:
                 expected = {"workspace", "result"} if operation == "force_release" else {"release"}
-                if context.get("kind") not in expected or not self._release_allowed(
-                    settings,
-                    user_id,
-                    chat_id,
-                    context.get("release_task_id"),
-                    context["terminal_id"],
-                ):
+                if context.get("kind") not in expected:
                     raise Conflict("此卡片无权释放该任务，请刷新终端状态。")
-                task = self.store.get_task(context["release_task_id"])
+                terminal_id = context["terminal_id"]
+                task_id = context.get("release_task_id")
+                if context["kind"] == "workspace":
+                    if not self._matches_fixed(settings, context):
+                        raise Conflict("机器人的终端或项目绑定已变化，请重新打开控制台。")
+                    task_id = next(
+                        (
+                            terminal["current_task_id"]
+                            for terminal in self.store.list_terminals(include_closed=True)
+                            if terminal["terminal_id"] == terminal_id
+                        ),
+                        None,
+                    )
+                    if not task_id:
+                        return response("当前终端没有任务占用。")
+                if not self._release_allowed(settings, user_id, chat_id, task_id, terminal_id):
+                    raise Conflict("此卡片无权释放该任务，请刷新终端状态。")
+                task = self.store.get_task(task_id)
                 if not task["reserved"]:
                     raise Conflict("此任务的占用已解除，请刷新终端状态。")
                 if operation == "confirm_force_release":
@@ -1877,9 +1863,7 @@ class FeishuCards:
         elements.append(self._terminal_keys(token, task["agent"]))
         if self.store.closing_terminal(terminal["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(terminal, token))
-        elements.append(
-            self._management(settings, user_id, chat_id, terminal, token, release_task_id=task_id)
-        )
+        elements.append(self._management(terminal, token))
         elements.append(self._details(terminal, task=task))
         elements.append(row(button("切换终端", token, "list"), button("最近任务", token, "tasks")))
         return card(

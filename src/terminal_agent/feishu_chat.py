@@ -75,7 +75,7 @@ class FeishuChat:
             status = statuses.get(task["status"], "处理中")
             return (
                 f"任务 {task_id[:8]}（{status}）仍占用此窗口。"
-                "核对实际终端后，可点击「强制释放占用」解除任务预留；"
+                "核对实际终端后，可展开「终端管理」并点击「强制释放占用」解除任务预留；"
                 "终端空闲后再点击「查看状态」。"
             )
         if terminal.get("agent") == "unknown":
