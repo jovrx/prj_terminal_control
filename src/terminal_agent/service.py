@@ -9,7 +9,7 @@ from datetime import datetime
 
 import psutil
 
-from .agent_discovery import launch_command
+from .agent_discovery import AGENTS, launch_command
 from .command_catalog import DEVELOPMENT_RESET_COMMAND
 from .config import Settings
 from .detector import DRAFT_REASON, Detector
@@ -204,10 +204,10 @@ class Manager:
         agent=None,
         parallel=False,
     ):
-        if agent not in (None, "codex", "claude"):
+        if agent is not None and agent not in AGENTS:
             raise ValueError("不支持的 Agent 类型")
-        if parallel and (not project_id or agent not in {"codex", "claude"}):
-            raise Conflict("并行开发需要选择项目及 Codex 或 Claude。")
+        if parallel and (not project_id or not agent):
+            raise Conflict("并行开发需要选择项目及 Agent。")
         # Only launch starts serialize. Sampling does not wait for wt.exe to return.
         with self.launch_lock:
             with self.lock:
@@ -883,6 +883,21 @@ class Manager:
             self.store.tracking_summary(task_id, "agent execution observed")
             change(Status.RUNNING, "agent execution observed")
             return
+        deepseek = task["agent"] == Agent.DEEPSEEK
+        if deepseek and ready and desired and runtime.sent is not None:
+            outcome = self.detector.deepseek_outcome(runtime.baseline, observation.text)
+            if outcome == "failed":
+                self.store.transition(
+                    task_id,
+                    Status.FAILED,
+                    "DeepSeek Harness reported a failed turn",
+                    result_summary=self.detector.result_excerpt(
+                        runtime.baseline, observation.text, task["instruction"]
+                    ),
+                )
+                return
+        else:
+            outcome = None
         completed_marker = (
             ready
             and desired
@@ -905,6 +920,7 @@ class Manager:
                         runtime.baseline, observation.text, task["instruction"]
                     )
                 )
+                or (deepseek and not native_command and outcome == "completed")
             )
         )
         if (
@@ -923,7 +939,7 @@ class Manager:
         if (
             ready
             and desired
-            and (task["agent"] == Agent.CODEX or native_command)
+            and (task["agent"] == Agent.CODEX or deepseek or native_command)
             and runtime.sent is not None
         ):
             if not completed_marker:
@@ -951,6 +967,9 @@ class Manager:
                             "native command response, stable agent prompt, "
                             "and quiet output confirmed"
                             if native_command
+                            else "new DeepSeek turn marker, stable agent prompt, "
+                            "and quiet output confirmed"
+                            if deepseek
                             else "new Codex Worked for marker, stable agent prompt, "
                             "and quiet output confirmed"
                         ),
@@ -966,7 +985,7 @@ class Manager:
         if (
             ready
             and desired
-            and task["agent"] != Agent.CODEX
+            and task["agent"] == Agent.CLAUDE
             and not native_command
             and runtime.saw_running
             and observation.text != runtime.baseline

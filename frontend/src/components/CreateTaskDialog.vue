@@ -11,8 +11,8 @@ import {
   ElOption,
   ElSelect,
 } from 'element-plus'
-import { agentNames, canSend, message } from '../domain'
-import type { RequestApi, Task, TaskPoolItem, Terminal } from '../types'
+import { agentNames, canSend, isTaskAgent, message, taskAgents } from '../domain'
+import type { RequestApi, Task, TaskAgent, TaskPoolItem, Terminal } from '../types'
 const props = defineProps<{
   open: boolean
   terminals: Terminal[]
@@ -26,7 +26,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: []; created: [task: Task] }>()
 const form = reactive({
   terminal_id: '',
-  agent: 'codex' as 'codex' | 'claude',
+  agent: 'codex' as TaskAgent,
   instruction: '',
   minutes: 30,
   pool_id: '',
@@ -69,8 +69,8 @@ watch(
     form.pool_id = ''
     form.minutes = Math.max(1, Math.ceil(props.timeout / 60))
     error.value = ''
-    if (target.value?.agent === 'claude') form.agent = 'claude'
-    else form.agent = 'codex'
+    const agent = target.value?.agent
+    form.agent = isTaskAgent(agent) ? agent : 'codex'
     selectDefaultPool()
   },
 )
@@ -83,8 +83,8 @@ watch(
 watch(
   () => [form.terminal_id, target.value?.agent],
   () => {
-    if (target.value?.agent === 'codex' || target.value?.agent === 'claude')
-      form.agent = target.value.agent
+    const agent = target.value?.agent
+    if (isTaskAgent(agent)) form.agent = agent
   },
 )
 async function submit() {
@@ -159,9 +159,11 @@ function selectDefaultPool() {
             v-model="form.agent"
             aria-label="Agent"
             :disabled="busy || target?.agent !== 'shell'"
-            ><ElOption label="Codex" value="codex" /><ElOption
-              label="Claude Code"
-              value="claude" /></ElSelect
+            ><ElOption
+              v-for="agent in taskAgents"
+              :key="agent"
+              :label="agentNames[agent]"
+              :value="agent" /></ElSelect
         ></ElFormItem>
         <ElFormItem label="任务超时（分钟）"
           ><ElInputNumber

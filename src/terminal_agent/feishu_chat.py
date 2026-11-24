@@ -10,13 +10,14 @@ from datetime import datetime
 
 from pydantic import ValidationError
 
+from .agent_discovery import AGENTS as SUPPORTED_AGENTS
 from .detector import DRAFT_REASON
 from .feishu import EventError, FeishuBusy
 from .models import TaskRequest
 from .storage import Conflict, NotFound
 
 HELP = "发送「终端」查看列表，「选择 1」选中窗口，「任务：你的要求」提交，「状态」查看最近任务。"
-AGENTS = {"codex": "Codex", "claude": "Claude Code", "shell": "Shell", "unknown": "未识别"}
+AGENTS = {**SUPPORTED_AGENTS, "shell": "Shell", "unknown": "未识别"}
 
 
 @dataclass
@@ -79,11 +80,11 @@ class FeishuChat:
                 "终端空闲后再点击「查看状态」。"
             )
         if terminal.get("agent") == "unknown":
-            return "尚未识别终端中的 Agent，请确认 Codex 或 Claude Code 已启动且输入区可见。"
+            return "尚未识别终端中的 Agent，请确认受支持的 Agent 已启动且输入区可见。"
         if terminal.get("agent") != agent:
             return "终端中的 Agent 已变化，请重新选择终端。"
-        if agent not in {"codex", "claude"}:
-            return "此窗口尚未运行 Codex 或 Claude Code，请先在电脑上启动 Agent。"
+        if agent not in SUPPORTED_AGENTS:
+            return "此窗口尚未运行受支持的 Agent，请先在电脑上启动。"
         state = terminal.get("screen_state")
         if state == "busy":
             return "终端正在执行，请等待完成后点击「查看状态」。"

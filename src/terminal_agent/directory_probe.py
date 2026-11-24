@@ -66,6 +66,9 @@ def probe(window, backend, api, process=psutil.Process):
                 name = item.name().lower()
                 if name in {"codex.exe", "claude.exe", "codex", "claude"}:
                     agents.append(item)
+                elif name in {"python.exe", "python", "python3.exe", "python3"}:
+                    if "terminal_agent.deepseek" in item.cmdline():
+                        agents.append(item)
                 elif name in {"node.exe", "node"}:
                     command = " ".join(item.cmdline()).replace("\\", "/").lower()
                     if "@openai/codex/" in command or "@anthropic-ai/claude-code/" in command:

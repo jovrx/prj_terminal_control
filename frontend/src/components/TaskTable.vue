@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowUpRight, ClipboardList } from 'lucide-vue-next'
-import { elapsed, formatTime, statusNames, statusTone } from '../domain'
+import { agentNames, elapsed, formatTime, statusNames, statusTone } from '../domain'
 import type { Task } from '../types'
 import StatusBadge from './StatusBadge.vue'
 defineProps<{ tasks: Task[]; compact?: boolean }>()
@@ -31,9 +31,7 @@ defineEmits<{ inspect: [id: string] }>()
           </td>
           <td><StatusBadge :label="statusNames[task.status]" :tone="statusTone(task.status)" /></td>
           <td v-if="!compact">
-            <span class="agent-name-inline">{{
-              task.agent === 'codex' ? 'Codex' : 'Claude Code'
-            }}</span>
+            <span class="agent-name-inline">{{ agentNames[task.agent] }}</span>
           </td>
           <td class="time-cell">{{ formatTime(task.created_at) }}</td>
           <td class="time-cell">{{ elapsed(task) }}</td>

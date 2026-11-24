@@ -1,4 +1,5 @@
-export type Agent = 'codex' | 'claude' | 'shell' | 'unknown'
+export type TaskAgent = 'codex' | 'claude' | 'deepseek'
+export type Agent = TaskAgent | 'shell' | 'unknown'
 export type TaskStatus =
   | 'RECEIVED'
   | 'QUEUED'
@@ -56,7 +57,7 @@ export interface ProjectSuggestionResult {
   suggestions: ProjectSuggestion[]
 }
 export interface InstalledAgent {
-  agent: 'codex' | 'claude'
+  agent: TaskAgent
   name: string
   installed: boolean
   executable: string | null
@@ -107,7 +108,7 @@ export interface ProjectAgentStatus {
 export interface TerminalLaunch {
   request_id: string
   project_id: string
-  agent?: 'codex' | 'claude' | null
+  agent?: TaskAgent | null
   display_name: string
   status: 'pending' | 'opened' | 'unassociated' | 'failed'
   terminal_id: string | null
@@ -117,7 +118,7 @@ export interface TerminalLaunch {
 export interface Task {
   task_id: string
   terminal_id: string
-  agent: 'codex' | 'claude'
+  agent: TaskAgent
   instruction: string
   status: TaskStatus
   reserved: number
@@ -201,6 +202,7 @@ export interface EditableSettings {
   unknown_seconds: number
   codex_command: string
   claude_command: string
+  deepseek_command: string
   detector_rules: Record<string, string>
 }
 export type ShortcutAgent = 'codex' | 'claude'
@@ -251,7 +253,7 @@ export interface Preferences {
 }
 export interface TaskInput {
   terminal_id: string
-  agent: 'codex' | 'claude'
+  agent: TaskAgent
   instruction: string
   timeout_seconds: number
   pool_id?: string

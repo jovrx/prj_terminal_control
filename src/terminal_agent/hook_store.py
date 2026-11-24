@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .agent_discovery import AGENTS
 from .hook_reporter import digest, prompt_digest
 from .models import STOPPED, now_iso
 from .project_hooks import atomic_write, read_hook_config, session_command
@@ -93,7 +94,7 @@ class HookStore:
         return path
 
     def command(self, command, project_id, agent, *, terminal_id=None, launch_id=None):
-        if not project_id:
+        if not project_id or agent not in {"codex", "claude"}:
             return command
         project = self.store.get_project(project_id)
         if not read_hook_config(project)["enabled"]:
@@ -435,7 +436,7 @@ class HookStore:
                 state = "completed"
             elif task and task["status"] in {"FAILED", "TIMEOUT"}:
                 state = "failed"
-            elif terminal["screen_state"] == "ready" and terminal["agent"] in {"codex", "claude"}:
+            elif terminal["screen_state"] == "ready" and terminal["agent"] in AGENTS:
                 state = "ready"
             terminal["execution_state"] = state
             counts[state] += 1

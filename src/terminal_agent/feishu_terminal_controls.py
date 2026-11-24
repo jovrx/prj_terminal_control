@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from pathlib import Path
 
+from .agent_discovery import AGENTS
 from .projects import TerminalLaunchRequest
 from .service import raw_window
 from .storage import Conflict, NotFound
@@ -122,7 +123,7 @@ class TerminalControls:
             select(
                 "agent",
                 "Agent 类型",
-                [("codex", "Codex"), ("claude", "Claude")]
+                list(AGENTS.items())
                 + ([] if parallel else [("shell", "仅打开终端（不启动 Agent）")]),
                 "codex",
             ),
@@ -310,7 +311,7 @@ class TerminalControls:
                 raise ValueError("project outside form")
             parallel = context.get("parallel", False)
             agent = fields.get("agent", "codex" if parallel else "shell")
-            if parallel and agent not in {"codex", "claude"}:
+            if parallel and agent not in AGENTS:
                 raise ValueError("parallel development requires an agent")
             request = TerminalLaunchRequest(
                 request_id=token,
@@ -454,7 +455,7 @@ class TerminalControls:
                 title = "新建终端状态"
                 text = (
                     f"项目：{context['project_name']}\n工作目录：{result['directory']}\n"
-                    f"Agent：{(result.get('agent') or '').title() or '仅打开终端'}\n"
+                    f"Agent：{AGENTS.get(result.get('agent'), '仅打开终端')}\n"
                     f"终端：{result['display_name']}\n{description}"
                 )
                 if result.get("agent"):

@@ -27,7 +27,7 @@ HELP = (
     "终端控制命令：\n终端 / 选择 编号 / 任务：你的要求 / 状态 / 刷新\n"
     "截图 / 上 / 下 / ESC / 回车 / 置顶\n"
     "取消跟踪 / 强制释放 / 关闭终端（需确认）\n"
-    "项目 / 新建终端 项目ID codex或claude或shell [名称]\n"
+    "项目 / 新建终端 项目ID codex或claude或deepseek或shell [名称]\n"
     "重命名 名称 / 分配项目 项目ID（或 无）\n"
     "任务结果和截图会自动回传到提交任务的会话。"
 )
@@ -519,7 +519,8 @@ class ChannelService:
                 )
 
         match = re.fullmatch(
-            r"新建终端\s+(\S+)\s+(codex|claude|shell)(?:\s+(.{1,100}))?", message.text.strip()
+            r"新建终端\s+(\S+)\s+(codex|claude|deepseek|shell)(?:\s+(.{1,100}))?",
+            message.text.strip(),
         )
         try:
             if not match:
@@ -535,7 +536,7 @@ class ChannelService:
         except (ValueError, Conflict, NotFound):
             reply = (
                 "创建失败，请检查项目 ID 和 Agent 类型。"
-                "用法：新建终端 项目ID codex或claude或shell [名称]"
+                "用法：新建终端 项目ID codex或claude或deepseek或shell [名称]"
             )
         with self.lock, self.store.transaction():
             if guard():

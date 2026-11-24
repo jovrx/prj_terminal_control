@@ -137,6 +137,7 @@ class Settings(BaseModel):
     paste_settle_seconds: float = Field(default=0.5, ge=0.2, le=5)
     codex_command: str = "codex --no-alt-screen"
     claude_command: str = "claude"
+    deepseek_command: str = "dsh"
     development_target_branch: str = ""
     development_check_commands: list[list[str]] = Field(default_factory=list)
     development_check_timeout: int = Field(default=300, ge=1, le=3600)
@@ -163,7 +164,7 @@ class Settings(BaseModel):
         for argv in self.development_check_commands:
             if not argv or any(not part or "\0" in part for part in argv):
                 raise ValueError("development_check_commands 必须是非空命令参数数组")
-        for command in (self.codex_command, self.claude_command):
+        for command in (self.codex_command, self.claude_command, self.deepseek_command):
             if not command.strip() or any(ord(c) < 32 for c in command):
                 raise ValueError("CLI command must be a single nonempty line")
         for key, expression in self.detector_rules.items():
