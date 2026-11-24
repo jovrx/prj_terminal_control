@@ -69,12 +69,15 @@ def bootstrap(tmp_path, monkeypatch):
     return path
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude"])
+@pytest.mark.parametrize("agent", ["codex", "claude", "deepseek"])
 def test_parallel_launch_bootstraps_in_managed_worktree_and_never_replays(
     repository, bootstrap, agent
 ):
     store = Store(repository.parent / "parallel.db")
     config = Settings(codex_command="custom-codex --profile work", claude_command="custom-claude")
+    launcher = repository.parent / "DeepSeek Harness CLI.cmd"
+    launcher.touch()
+    config.deepseek_command = str(launcher)
     backend, starts = FakeWindows(), []
     backend.launch_terminal = lambda directory, marker, command=None: starts.append(
         (directory, command, marker)
@@ -100,7 +103,10 @@ def test_parallel_launch_bootstraps_in_managed_worktree_and_never_replays(
         assert store.get_terminal(associated["terminal_id"])["display_name"] == "并行终端 1"
         result = associated
         command = starts[0][1]
-        assert command.startswith("custom-" + agent)
+        if agent == "deepseek":
+            assert "terminal_agent.deepseek" in command and str(launcher) in command
+        else:
+            assert command.startswith("custom-" + agent)
         from terminal_agent.parallel_development import SESSION_MARKER
 
         assert SESSION_MARKER in command
@@ -213,7 +219,7 @@ def test_parallel_menu_and_card_default_to_bound_project_and_codex(cards_context
     controls = form["body"]["elements"][1]["elements"]
     selector = next(e for e in controls if e.get("name") == "agent")
     assert selector["initial_option"] == "codex"
-    assert {o["value"] for o in selector["options"]} == {"codex", "claude"}
+    assert {o["value"] for o in selector["options"]} == {"codex", "claude", "deepseek"}
     project_selector = next(e for e in controls if e.get("name") == "project_id")
     assert project_selector["initial_option"] == project["project_id"]
     assert len(project_selector["options"]) == 1

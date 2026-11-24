@@ -43,8 +43,13 @@ export function statusTone(status: TaskStatus): string {
 export const agentNames = {
   codex: 'Codex',
   claude: 'Claude Code',
+  deepseek: 'DeepSeek Harness',
   shell: 'Shell',
   unknown: '未知 Agent',
+}
+export const taskAgents = ['codex', 'claude', 'deepseek'] as const
+export function isTaskAgent(agent: Terminal['agent'] | undefined): agent is Task['agent'] {
+  return taskAgents.some((supported) => supported === agent)
 }
 export function terminalState(terminal: Terminal, tasks: Task[], minimumConfidence = 0.9) {
   if (terminal.current_task_id) {

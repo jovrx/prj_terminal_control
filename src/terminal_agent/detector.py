@@ -3,6 +3,9 @@ from collections import Counter
 from difflib import SequenceMatcher
 
 from .command_catalog import resets_context
+from .deepseek import PROMPT as DEEPSEEK_PROMPT
+from .deepseek import RUNNING as DEEPSEEK_RUNNING
+from .deepseek import TURN as DEEPSEEK_TURN
 from .models import Agent, Observation, Screen, ScreenState
 
 DEFAULT_RULES = {
@@ -191,6 +194,20 @@ class Detector:
         last = lines[-1]
         if self.rules["shell_ready"].fullmatch(last):
             return result(Agent.SHELL, ScreenState.READY, 0.97, "current shell prompt")
+        if last == DEEPSEEK_RUNNING:
+            return result(Agent.DEEPSEEK, ScreenState.BUSY, 0.97, "agent execution indicator")
+        if last.startswith(DEEPSEEK_PROMPT.rstrip()):
+            prompt_start = len(screen.text.rstrip()) - len(last)
+            if last == DEEPSEEK_PROMPT.rstrip() and (
+                screen.cursor_offset == prompt_start + len(DEEPSEEK_PROMPT)
+            ):
+                return result(
+                    Agent.DEEPSEEK, ScreenState.READY, 0.97, "DeepSeek empty input prompt"
+                )
+            return result(
+                Agent.DEEPSEEK, ScreenState.UNKNOWN, 0.5,
+                "DeepSeek input is not empty or cursor unavailable",
+            )
         if agent == Agent.UNKNOWN:
             return result(
                 agent, ScreenState.UNKNOWN, 0.1, "agent identity not established from UIA"
@@ -343,6 +360,15 @@ class Detector:
             count > before[marker] and marker not in echoed for marker, count in after.items()
         )
 
+    @staticmethod
+    def deepseek_outcome(baseline, current):
+        previous = {line.rstrip() for line in baseline.splitlines()}
+        for line in reversed(current.splitlines()):
+            marker = DEEPSEEK_TURN.fullmatch(line.rstrip())
+            if marker:
+                return marker[1] if line.rstrip() not in previous else None
+        return None
+
     def result_excerpt(self, baseline, current, instruction):
         instruction_lines = {line.strip() for line in instruction.splitlines()}
         ignored_rules = [
@@ -354,6 +380,9 @@ class Detector:
             for line in self.new_lines(baseline, current)
             if line.strip()
             and line.strip() not in instruction_lines
+            and not line.startswith(DEEPSEEK_PROMPT.rstrip())
+            and line != DEEPSEEK_RUNNING
+            and not DEEPSEEK_TURN.fullmatch(line.rstrip())
             and not any(rule.search(line) for rule in ignored_rules)
         ]
         return "\n".join(lines[-20:])[-2000:]

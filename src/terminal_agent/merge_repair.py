@@ -17,7 +17,10 @@ class AgentUnavailable(Conflict):
 
 
 def repair_with_agent(path, agent, files, guidance, settings, *, guard=None):
-    installations = sorted(discover_agents(settings), key=lambda item: item["agent"] != agent)
+    installations = sorted(
+        (item for item in discover_agents(settings) if item["agent"] in {"codex", "claude"}),
+        key=lambda item: item["agent"] != agent,
+    )
     preferred, alternate = installations
     if (
         preferred["agent"] == "codex" and alternate["installed"]

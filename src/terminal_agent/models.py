@@ -12,6 +12,7 @@ def now_iso() -> str:
 class Agent(StrEnum):
     CODEX = "codex"
     CLAUDE = "claude"
+    DEEPSEEK = "deepseek"
     SHELL = "shell"
     UNKNOWN = "unknown"
 
@@ -116,8 +117,8 @@ class TaskRequest(BaseModel):
     @field_validator("agent")
     @classmethod
     def supported_agent(cls, value):
-        if value not in (Agent.CODEX, Agent.CLAUDE):
-            raise ValueError("agent must be codex or claude")
+        if value not in (Agent.CODEX, Agent.CLAUDE, Agent.DEEPSEEK):
+            raise ValueError("agent must be codex, claude or deepseek")
         return value
 
     @field_validator("instruction")

@@ -664,7 +664,7 @@ class WindowsBackend:
 
             observation = Detector().detect(screen)
             if (
-                observation.agent not in {"codex", "claude"}
+                observation.agent not in {"codex", "claude", "deepseek"}
                 or (expected_agent is not None and observation.agent != expected_agent)
                 or observation.confidence < 0.9
             ):

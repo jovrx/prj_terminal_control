@@ -251,7 +251,7 @@ def test_create_ungrouped_rejects_forged_project_and_changed_directory(
     assert len(starts) == 1 and "目录" in json.dumps(sent, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude", "shell"])
+@pytest.mark.parametrize("agent", ["codex", "claude", "deepseek", "shell"])
 @pytest.mark.parametrize("grouped", [True, False])
 def test_create_selected_agent_uses_backend_command_after_project_directory(
     cards_context, tmp_path, monkeypatch, agent, grouped
@@ -262,7 +262,7 @@ def test_create_selected_agent_uses_backend_command_after_project_directory(
     form = click(cards, settings, panel(cards, settings, outgoing), "新建终端")["card"]["data"]
     controls = form["body"]["elements"][1]["elements"]
     selector = next(e for e in controls if e.get("name") == "agent")
-    assert {o["value"] for o in selector["options"]} == {"codex", "claude", "shell"}
+    assert {o["value"] for o in selector["options"]} == {"codex", "claude", "deepseek", "shell"}
     assert selector["initial_option"] == "codex"
     fields = {
         "project_id": project["project_id"] if grouped else "__ungrouped__",
@@ -283,19 +283,31 @@ def test_create_selected_agent_uses_backend_command_after_project_directory(
     )
     manager = Manager(config, store, backend)
     # A queued form carries the type, not a stale or client-supplied command.
-    if agent != "shell":
+    if agent == "deepseek":
+        launcher = tmp_path / "DeepSeek Harness CLI.cmd"
+        launcher.touch()
+        config.deepseek_command = str(launcher)
+    elif agent != "shell":
         setattr(config, f"{agent}_command", "latest-agent-command --configured")
     payload = outgoing[-1][2]
     sent = deliver(cards_context, payload, manager)
     deliver(cards_context, payload, manager)
     expected = None if agent == "shell" else "latest-agent-command --configured"
-    assert starts == [(str(tmp_path), expected)]
+    if agent == "deepseek":
+        assert len(starts) == 1 and starts[0][0] == str(tmp_path)
+        assert "terminal_agent.deepseek" in starts[0][1] and str(launcher) in starts[0][1]
+    else:
+        assert starts == [(str(tmp_path), expected)]
     launch = store.list_launches()[0]
     assert launch["project_id"] == (project["project_id"] if grouped else None)
     assert launch["agent"] == (None if agent == "shell" else agent)
-    assert ("仅打开终端" if agent == "shell" else agent.title()) in json.dumps(
-        sent, ensure_ascii=False
-    )
+    names = {
+        "codex": "Codex",
+        "claude": "Claude Code",
+        "deepseek": "DeepSeek Harness",
+        "shell": "仅打开终端",
+    }
+    assert names[agent] in json.dumps(sent, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("agent", ["arbitrary", "codex; malicious", {"value": "codex"}])

@@ -22,6 +22,7 @@ EDITABLE_KEYS = {
     "recovery_max_wait_hours",
     "codex_command",
     "claude_command",
+    "deepseek_command",
     "detector_rules",
 }
 
@@ -40,6 +41,7 @@ class SettingsPatch(BaseModel):
     recovery_max_wait_hours: int | None = None
     codex_command: str | None = None
     claude_command: str | None = None
+    deepseek_command: str | None = None
     detector_rules: dict[str, str] | None = None
 
 

@@ -10,8 +10,9 @@ from dataclasses import dataclass
 
 import psutil
 
+from .deepseek import INPUT_PREFIX, terminal_input
 from .detector import Detector
-from .models import RawWindow, ScreenState
+from .models import Agent, RawWindow, ScreenState
 from .windows import InputError, WindowsBackend
 
 
@@ -146,7 +147,6 @@ def inject(
             raise InputError("后台输入目标控制台身份已变化，未发送输入。")
         handle = api.open_input()
         mode = api.input_mode(handle)
-        events = input_records(text, vt_input=bool(mode & 0x200))
         screen = backend.capture(window)
         if (
             not safe_screen(screen)
@@ -156,8 +156,14 @@ def inject(
         ):
             raise InputError("终端状态或输入内容已变化，未发送后台输入。")
         detector = Detector(detector_rules)
+        observation = detector.detect(screen)
+        if observation.agent == Agent.DEEPSEEK and (
+            text.startswith(INPUT_PREFIX) or any(char in text for char in "\r\n\t")
+        ):
+            text = terminal_input(text)
+        events = input_records(text, vt_input=bool(mode & 0x200))
         draft = detector.draft(screen, include_placeholder=True)
-        if not draft and detector.detect(screen).state != ScreenState.READY:
+        if not draft and observation.state != ScreenState.READY:
             raise InputError("无法核验当前输入框，未清除或写入内容。")
         if draft:
             agent, value = draft

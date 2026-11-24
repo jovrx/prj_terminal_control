@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .command_catalog import DEVELOPMENT_RESET_COMMAND, input_kind
+from .agent_discovery import AGENTS
 from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
 
 FEISHU_CARD_NO_EXPIRY = -1
@@ -1063,8 +1064,8 @@ class Store:
             target = self.get_terminal(terminal_id)
             if not target["present"] or not target["visible"] or target["agent"] != agent:
                 raise Conflict("终端已关闭或身份已变化，请重新选择终端。")
-            if agent not in {"codex", "claude"}:
-                raise Conflict("请先将终端识别为 Codex 或 Claude Code，再固定到机器人。")
+            if agent not in AGENTS:
+                raise Conflict("请先将终端识别为受支持的 Agent，再固定到机器人。")
             self.db.execute(
                 "INSERT INTO feishu_terminal_targets VALUES(?,?,?) "
                 "ON CONFLICT(app_id) DO UPDATE SET terminal_id=excluded.terminal_id,"

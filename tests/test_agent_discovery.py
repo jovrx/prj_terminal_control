@@ -1,7 +1,43 @@
+import os
+from contextlib import nullcontext
+
+import pytest
+
 from terminal_agent.config import Settings
 
 from .test_api import AUTH
 from .test_api import client as client
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows desktop installation")
+def test_launch_deepseek_from_registered_desktop_installation(client, tmp_path, monkeypatch):
+    import winreg
+
+    session, _, manager = client
+    install = tmp_path / "DeepSeek Harness"
+    launcher = install / "resources/runtime/cli/bin/dsh.cmd"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("@exit /b 1")
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda key, name: (str(install), winreg.REG_SZ))
+    monkeypatch.setattr(winreg, "OpenKey", lambda *args: nullcontext())
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr("sys.executable", str(tmp_path / "pythonw.exe"))
+    commands = []
+    manager.backend.launch_terminal = lambda directory, marker, command=None: commands.append(
+        command
+    )
+    agents = session.get("/api/agents", headers=AUTH).json()
+    deepseek = next((item for item in agents if item["agent"] == "deepseek"), None)
+    assert deepseek is not None and deepseek["executable"] == str(launcher)
+    project = session.post("/api/projects", headers=AUTH, json={"directory": str(tmp_path)}).json()
+    launch = session.post(
+        f"/api/projects/{project['project_id']}/terminals",
+        headers=AUTH,
+        json={"request_id": "deepseek-desktop", "agent": "deepseek"},
+    )
+    assert launch.status_code == 202
+    assert str(tmp_path / "python.exe") in commands[0]
+    assert "terminal_agent.deepseek" in commands[0] and str(launcher) in commands[0]
 
 
 def test_discovery_finds_path_and_native_installs_without_executing(tmp_path, monkeypatch, client):

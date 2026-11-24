@@ -44,6 +44,27 @@ def ticks(manager, n=2):
         manager.tick()
 
 
+@pytest.mark.parametrize(("outcome", "status"), [("completed", "COMPLETED"), ("failed", "FAILED")])
+def test_deepseek_tracks_new_turn_even_when_busy_state_was_not_sampled(setup, outcome, status):
+    store, backend, _, manager, _ = setup
+
+    def show(text):
+        text += "DeepSeek Harness > "
+        backend.screen = Screen(text=text, cursor_offset=len(text))
+
+    previous = "DeepSeek Harness | completed 000000000001\n"
+    show(previous)
+    task_id = submit(setup, agent="deepseek")
+    ticks(manager, 4)
+    assert store.get_task(task_id)["status"] == "SENDING"
+    assert len(backend.sent) == 1
+    show(previous + f"│ New result\nDeepSeek Harness | {outcome} 000000000002\n")
+    ticks(manager)
+    task = store.get_task(task_id)
+    assert task["status"] == status
+    assert task["result_summary"] == "│ New result"
+
+
 def test_started_task_survives_unknown_output_until_confirmed_completion(setup):
     store, backend, clock, manager, _ = setup
     task_id = submit(setup)

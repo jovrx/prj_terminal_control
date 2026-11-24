@@ -24,6 +24,7 @@ paste_settle_seconds = 0.5
 # Single-line commands, using the same PATH as the target shell.
 codex_command = "codex --no-alt-screen"
 claude_command = "claude"
+deepseek_command = "dsh" # Or the absolute path to the DeepSeek Harness launcher.
 
 # Parallel development uses local master/main; no automatic fetch or push.
 development_target_branch = "" # Empty: choose master, then main.

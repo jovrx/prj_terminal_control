@@ -22,7 +22,15 @@ import {
   ElTimeline,
   ElTimelineItem,
 } from 'element-plus'
-import { elapsed, formatTime, message, statusNames, statusTone, stopped } from '../domain'
+import {
+  agentNames,
+  elapsed,
+  formatTime,
+  message,
+  statusNames,
+  statusTone,
+  stopped,
+} from '../domain'
 import type { Audit, History, RequestApi, Task } from '../types'
 import StatusBadge from './StatusBadge.vue'
 
@@ -200,9 +208,7 @@ async function release() {
       </div>
       <div v-else class="task-source-snapshot">来源：手动输入</div>
       <div class="drawer-target">
-        <TerminalSquare :size="17" /><span>{{
-          task.agent === 'codex' ? 'Codex' : 'Claude Code'
-        }}</span
+        <TerminalSquare :size="17" /><span>{{ agentNames[task.agent] }}</span
         ><code>{{ task.terminal_id }}</code>
       </div>
       <div class="task-time-grid">

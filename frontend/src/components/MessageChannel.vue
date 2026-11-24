@@ -339,8 +339,8 @@ async function copy() {
           支持「截图」「刷新」「上」「下」「ESC」「置顶」「回车」「关闭终端」「取消跟踪」「强制释放」。需要确认的操作会返回一次性确认码。
         </p>
         <p>
-          发送「项目」查看项目 ID；使用「新建终端 项目ID codex或claude或shell [名称]」「重命名
-          名称」「分配项目 项目ID」管理终端。
+          发送「项目」查看项目 ID；使用「新建终端 项目ID codex或claude或deepseek或shell
+          [名称]」「重命名 名称」「分配项目 项目ID」管理终端。
         </p>
       </details>
     </section>

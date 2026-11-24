@@ -32,6 +32,8 @@ def input_kind(agent, instruction):
     if agent == "codex" and text == "/resume":
         return "command"
     acknowledged = {item[0] for item in NATIVE.get(agent, []) if item[0] != "/review"}
+    if agent == "deepseek":
+        acknowledged.add("/clear")
     return "command" if text in acknowledged | {"/new"} else "task"
 
 

@@ -40,8 +40,7 @@ async function detect() {
 }
 function useDetected() {
   if (!selected.value?.installed) return
-  if (selected.value.agent === 'codex') form.codex_command = selected.value.command
-  else form.claude_command = selected.value.command
+  form[`${selected.value.agent}_command`] = selected.value.command
 }
 const rules = ref(JSON.stringify(props.data.editable.detector_rules, null, 2))
 const busy = ref(false),
@@ -243,7 +242,7 @@ async function save() {
             >
           </div>
           <span class="field-help"
-            >自动检测 Codex 和 Claude Code。选中后可填入启动命令并保存。</span
+            >自动检测 Codex、Claude Code 和 DeepSeek Harness。选中后可填入启动命令并保存。</span
           >
           <span v-if="selected?.executable" class="field-help">{{ selected.executable }}</span>
         </ElFormItem>
@@ -258,6 +257,10 @@ async function save() {
             >使用目标 Shell 中可执行的单行命令，保留 Agent 自身的权限确认机制。</span
           ></ElFormItem
         >
+        <ElFormItem label="DeepSeek Harness 启动器" for="deepseek-command">
+          <ElInput id="deepseek-command" v-model="form.deepseek_command" class="mono-input" />
+          <span class="field-help">填写 dsh 或指定启动器的绝对路径。</span>
+        </ElFormItem>
         <ElCollapse class="advanced-settings"
           ><ElCollapseItem title="高级：Agent 识别规则" name="rules"
             ><p class="muted">

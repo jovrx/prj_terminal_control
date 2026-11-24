@@ -6,7 +6,7 @@
 
 ## 主要功能
 
-- 按项目管理终端，创建窗口并启动 Codex / Claude Code。
+- 按项目管理终端，创建窗口并启动 Codex、Claude Code 或 DeepSeek Harness。
 - 后台发送任务，跟踪状态、历史记录与完成截图。
 - 支持飞书、钉钉、QQ、个人微信和企业微信渠道。
 - Web 与飞书共享任务池，支持项目局部 Agent Hook 和临时请求错误自动恢复。
@@ -48,7 +48,9 @@ $env:TERMINAL_AGENT_API_TOKEN
 
 ## 并行开发与合并
 
-在飞书项目卡片选择「并行开发」，系统会从最新本地 `master`（不存在时用 `main`）创建需求分支，在主仓库 `.worktrees/` 下建立工作区并打开 Agent 终端。多个终端各用自己的工作区，可以长期保留。入口沿用现有的 Superpowers 插件检查；首次使用时，项目需将 `.worktrees/` 加入 `.gitignore` 并提交。
+在飞书项目卡片选择「并行开发」，系统会从最新本地 `master`（不存在时用 `main`）创建需求分支，在主仓库 `.worktrees/` 下建立工作区并打开 Agent 终端。多个终端各用自己的工作区，可以长期保留。Codex 和 Claude Code 会检查 Superpowers 插件。首次使用时，项目需将 `.worktrees/` 加入 `.gitignore` 并提交。
+
+DeepSeek Harness 通过 `dsh headless` 处理每轮任务，终端会复用会话。TermLooper 会从 PATH 或 Windows 安装记录查找启动器，也可在设置中指定绝对路径。请在 DeepSeek Harness 的模型设置中配置凭据，或为 TermLooper 进程设置 `DEEPSEEK_API_KEY`。
 
 1. 在新终端发送需求，开发完成后打开「开发与合并」，点击「提交并申请合并」。这会提交工作区所有未忽略的改动；已经自行提交的代码也可申请合并。
 2. 系统在单独的集成工作区把本次提交合入最新本地主分支，并运行检查。检查通过后，由你点击「确认合入」，系统按仓库串行更新主分支。另一个终端无需先拉取或合并主分支；如果确认前主分支有新提交，点击「重新准备合并」，查看新检查结果后再确认。
