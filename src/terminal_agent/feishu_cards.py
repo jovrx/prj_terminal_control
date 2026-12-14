@@ -832,7 +832,7 @@ class FeishuCards:
         form_controls = [
             instruction_input(
                 "任务内容",
-                "当前任务完成且终端可输入后发送" if follow_up
+                "可现在提交追加需求，提交后立即排队" if follow_up
                 else "填写任务或原生命令；快捷项点击后立即发送",
                 default,
             ),
@@ -1656,7 +1656,7 @@ class FeishuCards:
                 follow_up_to=previous_id,
             )
         return response(
-            "追加需求已排队。",
+            "追加需求已提交，当前任务完成后将按顺序执行。",
             self.result_card(settings, user_id, chat_id, previous_id),
         )
 
@@ -1801,7 +1801,7 @@ class FeishuCards:
                 "name": "follow_up_form",
                 "vertical_spacing": "8px",
                 "elements": [
-                    instruction_input("补充需求", "当前任务完成且终端可输入后发送", draft),
+                    instruction_input("补充需求", "可现在提交追加需求，提交后立即排队", draft),
                     row(
                         form_button("追加需求", token, "follow_up", type="primary_filled"),
                         form_button("刷新状态", token, "status"),

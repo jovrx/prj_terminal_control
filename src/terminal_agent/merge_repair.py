@@ -72,8 +72,9 @@ def _repair(path, installation, files, guidance, settings, guard):
         "只编辑列出的冲突文件，移除冲突标记，保留两边需要的行为。"
         "已有的手工改动应予保留。不要暂存、提交、切换分支、推送或修改其他文件。"
         "TermLooper 会负责提交和检查。若需要用户做业务决定，保留尚未解决的冲突。\n"
-        "请用中文回复。最终回答第一行必须是 TERMLOOPER_REPAIRED 或 TERMLOOPER_NEEDS_INPUT，"
-        "后面简述修复结果或列出需要用户决定的问题。不要输出凭证或完整文件内容。\n"
+        "Write the final report in English. Start with TERMLOOPER_REPAIRED or "
+        "TERMLOOPER_NEEDS_INPUT on its own line, then summarize the changes or list "
+        "the decisions needed. Omit credentials and full file contents.\n"
         f"冲突文件：{json.dumps(files, ensure_ascii=False)}\n"
         f"用户补充要求：{guidance or '无'}\n"
     )
@@ -106,9 +107,9 @@ def _repair(path, installation, files, guidance, settings, guard):
     status, _, report = output.strip().partition("\n")
     report = report.strip()[:1800]
     if status.strip() == "TERMLOOPER_REPAIRED":
-        return report or "已解决集成目录中的冲突。"
+        return report or "Resolved the merge conflicts in the integration worktree."
     if status.strip() == "TERMLOOPER_NEEDS_INPUT":
-        raise Conflict(report or "Agent 需要进一步说明，请补充合并要求。")
+        raise Conflict(report or "The agent needs more information to resolve the merge conflicts.")
     raise Conflict(f"{installation['name']} 未返回修复结果，请补充要求后重试。")
 
 

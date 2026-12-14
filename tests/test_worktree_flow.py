@@ -62,14 +62,14 @@ def test_two_workspaces_merge_against_latest_and_reuse_directory(development):
     assert service.confirm(rb["request_id"])["status"] == "merged"
 
 
-def test_git_subjects_are_short_english_while_requirement_title_stays_original(development):
+def test_merge_request_title_and_git_subjects_use_english(development):
     service, project, root = development
     workspace = service.create(project, "english-subject", "codex")
     (Path(workspace["path"]) / "feature.txt").write_text("feature")
     title = "修复终端名称，并顺便调整后台配色和渠道页面结构"
     request = service.submit(workspace["workspace_id"], title)
     assert git(workspace["path"], "log", "-1", "--format=%s") == "Fix terminal naming"
-    assert service.request(request["request_id"])["title"] == title
+    assert service.request(request["request_id"])["title"] == "Fix terminal naming"
     assert service.prepare(request["request_id"])["status"] == "ready"
     integration = Path(service.request(request["request_id"])["integration_path"])
     assert git(integration, "log", "-1", "--format=%s") == "Merge: Fix terminal naming"

@@ -1026,12 +1026,19 @@ def test_running_card_queues_multiple_requirements_for_the_same_terminal(
     else:
         content = cards.result_card(settings, "ou_owner", "oc_private", task_id)
 
+    form = next(element for element in content["body"]["elements"] if element["tag"] == "form")
+    instruction = next(element for element in form["elements"] if element["tag"] == "input")
+    assert "现在提交" in instruction["placeholder"]["content"]
+    submit = next(button for button in buttons(form) if button["text"]["content"] == "追加需求")
+    assert not submit.get("disabled", False)
     denied = click(cards, settings, content, "追加需求", form="外部输入", user="ou_intruder")
     assert denied["toast"]["type"] == "error"
     command = click(cards, settings, content, "追加需求", form="/clear", event_id="command")
     assert command["toast"]["type"] == "error"
     first = click(cards, settings, content, "追加需求", form="补充第一条", event_id="first")
-    assert "排队" in first["toast"]["content"]
+    assert "已提交" in first["toast"]["content"]
+    assert "当前任务完成后" in first["toast"]["content"]
+    assert store.get_task(task_id)["status"] == Status.RUNNING
     click(cards, settings, content, "追加需求", form="补充第一条", event_id="retry")
     second = click(
         cards, settings, first["card"]["data"], "追加需求", form="补充第二条", event_id="second",

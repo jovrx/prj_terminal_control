@@ -165,8 +165,11 @@ class Manager:
             branch = directories[directory]
             if branch != target["git_branch"]:
                 self.store.set_terminal_branch(target, branch)
-            if branch and update_native and hasattr(self.backend, "set_terminal_title"):
-                self._sync_native_title(target, window, branch)
+            name = target["display_name"] if target["uses_creation_time"] else None
+            if not name and branch:
+                name = f"{target['project_name']} · {branch}"
+            if name and update_native and hasattr(self.backend, "set_terminal_title"):
+                self._sync_native_title(target, window, name)
 
     def _terminal_directory(self, window):
         try:
@@ -174,8 +177,7 @@ class Manager:
         except (InputError, OSError):
             return None
 
-    def _sync_native_title(self, target, window, branch):
-        name = f"{target['project_name']} · {branch}"
+    def _sync_native_title(self, target, window, name):
         key = target["terminal_id"]
         if window.title == name:
             self.title_attempts.pop(key, None)
@@ -292,10 +294,13 @@ class Manager:
         expected_attempt=None, repair_guidance="",
     ):
         """Keep Git off the sampling lock; reserve input while switching or committing."""
+        from .development import merge_request_title
         from .models import TaskRequest
 
         workspace = self.development.workspace(workspace_id)
         progress_id = operation_id if action in MERGE_ACTIONS else None
+        if action == "submit":
+            title = merge_request_title(title)
         with self.store.transaction():
             if guard is not None and not guard():
                 raise Conflict("开发操作已过期或授权已变化。")
@@ -332,8 +337,11 @@ class Manager:
                     "INSERT INTO development_operations(operation_id,workspace_id,action,status,"
                     "owner_pid,owner_created,request_id,branch,title) "
                     "VALUES(?,?,?,'running',?,?,?,?,?)",
-                    (operation_id, workspace_id, action, *owner, request_id,
-                     expected_branch if progress_id else None, title or "并行开发需求"),
+                    (
+                        operation_id, workspace_id, action, *owner, request_id,
+                        expected_branch if progress_id else None,
+                        title or "Parallel development request",
+                    ),
                 )
             if progress_id:
                 record(self.store, progress_id, {

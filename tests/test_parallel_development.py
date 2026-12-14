@@ -71,17 +71,21 @@ def bootstrap(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("agent", ["codex", "claude", "deepseek"])
 def test_parallel_launch_bootstraps_in_managed_worktree_and_never_replays(
-    repository, bootstrap, agent
+    repository, bootstrap, agent, monkeypatch
 ):
+    monkeypatch.setattr(
+        "terminal_agent.storage.now_iso", lambda: "2026-11-21T15:11:59.750+08:00"
+    )
     store = Store(repository.parent / "parallel.db")
     config = Settings(codex_command="custom-codex --profile work", claude_command="custom-claude")
     launcher = repository.parent / "DeepSeek Harness CLI.cmd"
     launcher.touch()
     config.deepseek_command = str(launcher)
-    backend, starts = FakeWindows(), []
-    backend.launch_terminal = lambda directory, marker, command=None: starts.append(
+    backend, starts, titles = FakeWindows(), [], []
+    backend.launch_terminal = lambda directory, marker, command=None, **kwargs: starts.append(
         (directory, command, marker)
     )
+    backend.set_terminal_title = lambda window, name: titles.append(name)
     project = store.create_project("Project", str(repository), str(repository))
     manager = Manager(config, store, backend)
     try:
@@ -90,7 +94,8 @@ def test_parallel_launch_bootstraps_in_managed_worktree_and_never_replays(
         )
         assert len(starts) == 1
         assert Path(starts[0][0]).parent == repository / ".worktrees"
-        assert result["display_name"] == "并行终端 1"
+        expected_name = "Project 202611211511"
+        assert result["display_name"] == expected_name
         assert starts[0][2].startswith("并行 ")
         assert starts[0][2] == result["marker"]
         from terminal_agent.models import RawWindow
@@ -100,7 +105,10 @@ def test_parallel_launch_bootstraps_in_managed_worktree_and_never_replays(
         )
         associated = store.get_launch("parallel")
         assert associated["status"] == "opened"
-        assert store.get_terminal(associated["terminal_id"])["display_name"] == "并行终端 1"
+        manager.refresh_terminal_names()
+        assert store.get_terminal(associated["terminal_id"])["display_name"] == expected_name
+        assert store.list_terminals()[0]["display_name"] == expected_name
+        assert titles == [expected_name]
         result = associated
         command = starts[0][1]
         if agent == "deepseek":
@@ -335,10 +343,9 @@ def test_parallel_project_pages_preserve_mode_and_reject_ungrouped(cards_context
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell literal argument boundary")
-def test_parallel_bootstrap_is_one_literal_argument(repository, bootstrap):
-    import base64
-
+def test_parallel_bootstrap_is_one_literal_argument(repository, bootstrap, monkeypatch):
     from terminal_agent.parallel_development import parallel_command
+    from terminal_agent.windows import WindowsBackend
 
     output = repository.parent / "prompt.json"
     escaped = str(output).replace("'", "''")
@@ -349,7 +356,11 @@ def test_parallel_bootstrap_is_one_literal_argument(repository, bootstrap):
         "}; Save-AgentArgument"
     )
     command = parallel_command(base, str(repository), "codex")
-    encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+    launches = []
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", lambda args, **kwargs: launches.append(args))
+        WindowsBackend(2, 0.2).launch_terminal(str(repository), "Parallel test", command)
+    encoded = launches[0][-1]
     subprocess.run(
         ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         check=True,
@@ -361,6 +372,9 @@ def test_parallel_bootstrap_is_one_literal_argument(repository, bootstrap):
     assert value["count"] == 1
     assert "TermLooper Worktree" in value["prompt"]
     assert "当前分支" in value["prompt"]
+    assert "Write Git commit messages and merge request titles and descriptions in English." in (
+        value["prompt"]
+    )
 
 
 def test_parallel_rejects_project_change_during_environment_check(

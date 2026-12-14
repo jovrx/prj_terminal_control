@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -47,13 +48,13 @@ _SUBJECT_ACTIONS = (
 )
 
 
-def commit_subject(title):
-    """Create a short English Git subject while retaining the original title in storage."""
+def merge_request_title(title):
+    """Normalize a submission title before it is displayed or stored."""
     text = re.sub(r"\s+", " ", str(title or "")).strip()
     if not text:
         return "Implement requested change"
-    if not re.search(r"[\u3400-\u9fff]", text):
-        return text.split("\n", 1)[0][:72].rstrip(" .")
+    if all(not char.isalpha() or "LATIN" in unicodedata.name(char, "") for char in text):
+        return text
     first = re.split(r"[,，。；;\n]|\s+·\s+", text, maxsplit=1)[0].strip()
     if text.startswith("并行终端") and "需求" in text:
         match = re.search(r"需求\s*(\d+)", text)
@@ -75,6 +76,10 @@ def commit_subject(title):
         if chinese in first:
             return f"Update {english}"
     return "Implement requested change"
+
+
+def commit_subject(title):
+    return merge_request_title(title)[:72].rstrip(" .") or "Implement requested change"
 
 
 def initialize(store):
@@ -563,6 +568,7 @@ class Development:
 
     def submit(self, workspace_id, title, *, expected_branch=None, guard=None, operation_id=None):
         w = self.workspace(workspace_id)
+        title = merge_request_title(title)
         with repository_lock(w["root"]):
             w = self.workspace(workspace_id)
             w = self._validate(w)
@@ -608,7 +614,7 @@ class Development:
                         w["target"],
                         w["branch"],
                         sha,
-                        title or "并行开发需求",
+                        title,
                         "pending",
                     ),
                 )
@@ -760,7 +766,7 @@ class Development:
                 git(path, *args)
             else:
                 git(path, "diff", "--cached", "--check")
-            git(path, "commit", "--no-edit")
+            git(path, "commit", "-m", f"Merge: {commit_subject(r['title'])}")
 
         record(self.store, operation_id, "rechecking", summary)
         return self.recheck(request_id, operation_id=operation_id, repair_summary=summary)
@@ -809,7 +815,7 @@ class Development:
                 git(path, "merge-base", "--is-ancestor", sha, "HEAD")
             ok, detail = self._checks(str(path), operation_id)
             if repair_summary:
-                detail = f"修复摘要：{repair_summary}\n{detail}"
+                detail = f"Repair summary: {repair_summary}\n{detail}"
             self._update(
                 "development_merges",
                 "request_id",

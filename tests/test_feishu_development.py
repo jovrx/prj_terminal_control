@@ -64,11 +64,11 @@ def title_input(panel):
     return next(e for e in form["elements"] if e["name"] == "development_title")
 
 
-@pytest.mark.parametrize("from_task", [False, True])
-def test_feishu_prefills_and_submits_requirement_title(cards_context, managed, from_task):
+@pytest.mark.parametrize("source", ["default", "task", "manual"])
+def test_feishu_prefills_and_submits_english_merge_title(cards_context, managed, source):
     manager, w, _ = managed
     store, terminal_id, settings, cards, outgoing = cards_context
-    if from_task:
+    if source == "task":
         task, _ = store.create_task(
             TaskRequest(
                 terminal_id=terminal_id, agent="codex", instruction="修复终端名称\n补充验证"
@@ -82,16 +82,20 @@ def test_feishu_prefills_and_submits_requirement_title(cards_context, managed, f
         store.release(task["task_id"], "done")
     (Path(w["path"]) / "feature.txt").write_text("feature")
     panel = development_panel(cards_context)
-    assert "终端：并行终端 1" in json.dumps(panel, ensure_ascii=False)
-    title = "修复终端名称" if from_task else "并行终端 1 · 需求 1"
+    terminal_name = store.get_launch("managed")["display_name"]
+    assert f"终端：{terminal_name}" in json.dumps(panel, ensure_ascii=False)
+    title = "Fix terminal naming" if source == "task" else "Implement requirement 1"
     assert title_input(panel)["default_value"] == title
-    click(cards, settings, panel, "提交并申请合并")
+    fields = {"development_title": "调整后台配色"} if source == "manual" else None
+    if fields:
+        title = "Update admin colors"
+    click(cards, settings, panel, "提交并申请合并", fields=fields)
+    queued = project_merges(store, w["project_id"])[0]
+    assert queued["title"] == title
     notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert manager.development.requests(w["workspace_id"])[0]["title"] == title
-    assert git(w["path"], "log", "-1", "--format=%s") == (
-        "Fix terminal naming" if from_task else "Implement requirement 1"
-    )
+    assert git(w["path"], "log", "-1", "--format=%s") == title
 
 
 def test_completed_parallel_task_result_offers_merge_request_entry(cards_context, managed):
@@ -165,7 +169,8 @@ def test_feishu_next_requirement_does_not_inherit_prefilled_title(cards_context,
     notifier = SimpleNamespace(send_card=lambda *args, **kwargs: None)
     cards.development.deliver(settings, outgoing[-1][2], notifier, manager)
     assert manager.development.workspace(w["workspace_id"])["title"] == ""
-    assert title_input(development_panel(cards_context))["default_value"] == "并行终端 1 · 需求 2"
+    panel = development_panel(cards_context)
+    assert title_input(panel)["default_value"] == "Implement requirement 2"
 
 
 def test_feishu_commit_prepare_confirm_and_replay(cards_context, managed):
@@ -310,6 +315,10 @@ def test_feishu_repairs_conflicts_and_checks_without_merging(
     merge, = manager.development.requests(w["workspace_id"])
     integration = Path(merge["integration_path"])
     assert merge["status"] == "conflict"
+    merge_message = Path(
+        git(integration, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_MSG")
+    )
+    merge_message.write_text("合并：并行开发需求\n", encoding="utf-8")
     assert "一键修复冲突" in {b["text"]["content"] for b in buttons(sent[-1])}
 
     calls = []
@@ -321,7 +330,7 @@ def test_feishu_repairs_conflicts_and_checks_without_merging(
         if first_result == "keeps_markers" and not guidance:
             return "Agent reported success without resolving the markers"
         (path / "base.txt").write_text("combined\n")
-        return "合并了两边的内容"
+        return "Combined the changes from both branches."
 
     monkeypatch.setattr("terminal_agent.development.repair_with_agent", run_agent)
     click(cards, settings, sent[-1], "一键修复冲突")
@@ -342,7 +351,8 @@ def test_feishu_repairs_conflicts_and_checks_without_merging(
         assert calls[-1] == (integration, "codex", ["base.txt"], "保留两边内容")
     ready = project_merges(store, w["project_id"], merge["request_id"])
     assert ready["status"] == "ready"
-    assert "合并了两边的内容" in json.dumps(sent[-1], ensure_ascii=False)
+    assert "Combined the changes from both branches." in json.dumps(sent[-1], ensure_ascii=False)
+    assert git(integration, "log", "-1", "--format=%B") == "Merge: Implement requirement 1"
     assert "确认合入" in {b["text"]["content"] for b in buttons(sent[-1])}
     assert git(integration, "status", "--porcelain") == ""
     assert (integration / "base.txt").read_text() == "combined\n"

@@ -11,6 +11,15 @@ from .agent_discovery import AGENTS
 from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
 
 FEISHU_CARD_NO_EXPIRY = -1
+# Only workspaces launched with the creation-time default use a fixed title.
+_CREATION_TIME_TITLE = (
+    "EXISTS(SELECT 1 FROM terminal_launches l "
+    "JOIN development_workspaces w ON w.launch_id=l.request_id "
+    "WHERE l.terminal_id=t.terminal_id AND l.project_id=t.project_id "
+    "AND l.status='opened' "
+    "AND (substr(l.display_name,-13)=' '||strftime('%Y%m%d%H%M',substr(l.created_at,1,16)) "
+    "OR l.display_name=replace(substr(l.created_at,1,19),'T',' '))) AS uses_creation_time"
+)
 
 
 def accepts_follow_ups(task):
@@ -357,7 +366,8 @@ class Store:
 
     def list_terminals(self, include_closed=False):
         rows = self._rows(
-            "SELECT t.*,p.name AS title_project_name,k.task_id AS current_task_id "
+            "SELECT t.*,p.name AS title_project_name,k.task_id AS current_task_id,"
+            f"{_CREATION_TIME_TITLE} "
             "FROM terminals t LEFT JOIN projects p ON p.project_id=t.project_id "
             "LEFT JOIN tasks k ON k.terminal_id=t.terminal_id AND k.reserved=1 "
             + ("" if include_closed else "WHERE t.present=1 ")
@@ -369,13 +379,14 @@ class Store:
     def _with_terminal_display_name(row):
         project_name = row.pop("title_project_name")
         branch = row.pop("git_branch")
-        if project_name and branch:
+        uses_creation_time = row.pop("uses_creation_time")
+        if project_name and branch and not uses_creation_time:
             row["display_name"] = f"{project_name} · {branch}"
         return row
 
     def get_terminal(self, terminal_id):
         rows = self._rows(
-            "SELECT t.*,p.name AS title_project_name FROM terminals t "
+            f"SELECT t.*,p.name AS title_project_name,{_CREATION_TIME_TITLE} FROM terminals t "
             "LEFT JOIN projects p ON p.project_id=t.project_id WHERE t.terminal_id=?",
             (terminal_id,),
         )
@@ -385,7 +396,8 @@ class Store:
 
     def terminal_title_targets(self, terminal_id=None):
         return self._rows(
-            "SELECT t.*,p.name AS project_name,l.directory AS launch_directory "
+            "SELECT t.*,p.name AS project_name,l.directory AS launch_directory,"
+            f"{_CREATION_TIME_TITLE} "
             "FROM terminals t JOIN projects p ON p.project_id=t.project_id "
             "LEFT JOIN terminal_launches l ON l.terminal_id=t.terminal_id "
             "AND l.project_id=t.project_id AND l.status='opened' "
@@ -681,12 +693,16 @@ class Store:
                 directory = self.get_project(project_id)["directory"] if project_id else directory
             if not directory:
                 raise ValueError("未分组终端需要工作目录")
-            sequence = (
-                self.db.execute(
+            created_at = now_iso()
+            if not display_name and parallel:
+                project = self.get_project(project_id)
+                stamp = datetime.fromisoformat(created_at).strftime("%Y%m%d%H%M")
+                display_name = f"{project['name']} {stamp}"
+            elif not display_name:
+                count = self.db.execute(
                     "SELECT COUNT(*) FROM terminal_launches WHERE project_id IS ?", (project_id,)
                 ).fetchone()[0]
-                + 1
-            )
+                display_name = f"终端 {count + 1}"
             self.db.execute(
                 "INSERT INTO terminal_launches(request_id,project_id,directory,display_name,"
                 "marker,created_at,agent,startup_command) VALUES(?,?,?,?,?,?,?,?)",
@@ -694,9 +710,9 @@ class Store:
                     request_id,
                     project_id,
                     directory,
-                    display_name or f"{'并行' if parallel else ''}终端 {sequence}",
+                    display_name,
                     f"{'并行 ' if parallel else ''}tam-{uuid.uuid4().hex}",
-                    now_iso(),
+                    created_at,
                     agent,
                     startup_command,
                 ),

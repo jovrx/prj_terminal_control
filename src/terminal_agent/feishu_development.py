@@ -8,7 +8,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import psutil
 
 from .command_catalog import DEVELOPMENT_RESET_COMMAND
-from .development import Development
+from .development import Development, merge_request_title
 from .development_history import MERGE_ACTIONS, project_merges, record, stop_queued
 from .models import STOPPED
 from .storage import Conflict, NotFound
@@ -131,7 +131,7 @@ class DevelopmentControls:
         name = self.cards._terminal_name(self.store.get_terminal(terminal_id))
         default_title = ""
         if prefill:
-            default_title = self._default_title(workspace, name, settings.app_id, user, chat)
+            default_title = self._default_title(workspace, settings.app_id, user, chat)
         token = self._token(
             settings, user, chat, terminal_id, workspace, default_title=default_title
         )
@@ -263,9 +263,9 @@ class DevelopmentControls:
             f"{entry['title']} · {label}", token, "development_show", focus=entry["id"]
         ))
 
-    def _default_title(self, workspace, terminal_name, app_id, user_id, chat_id):
+    def _default_title(self, workspace, app_id, user_id, chat_id):
         if workspace["title"]:
-            return workspace["title"]
+            return merge_request_title(workspace["title"])
         tasks = self.store._rows(
             "SELECT t.pool_title,t.instruction FROM tasks t "
             "JOIN feishu_task_routes r ON r.task_id=t.task_id "
@@ -277,11 +277,10 @@ class DevelopmentControls:
         if tasks:
             task = tasks[0]
             first_line = (task["pool_title"] or task["instruction"]).strip().partition("\n")[0]
-            title = "".join(c if ord(c) >= 32 else " " for c in first_line).strip()
-            if title:
+            if first_line:
+                title = merge_request_title(first_line)
                 return title if len(title) <= 60 else title[:59] + "…"
-        name = "".join(c if ord(c) >= 32 else " " for c in terminal_name).strip()
-        return f"{name[:100]} · 需求 {workspace['generation']}"
+        return f"Implement requirement {workspace['generation']}"
 
     def _request_elements(self, settings, user, chat, terminal_id, w, entry):
         from .feishu_cards import button, collapsed, form_button, plain, row, text_block
@@ -437,8 +436,8 @@ class DevelopmentControls:
         if len(title) > 200 or any(ord(c) < 32 for c in title):
             raise ValueError("需求名称最多 200 字，不能含控制字符")
         default_title = context.get("default_title", "")
-        if action == "submit" and not title:
-            title = default_title
+        if action == "submit":
+            title = merge_request_title(title or default_title)
         elif action == "next" and title == default_title:
             title = ""
         operation_key = f"{token}:{action}"
@@ -483,7 +482,7 @@ class DevelopmentControls:
                     "VALUES(?,?,?,'queued',?,?,?,?,?) ON CONFLICT(operation_id) DO NOTHING",
                     (operation_id, context["workspace_id"], action, os.getpid(),
                      psutil.Process().create_time(), context.get("request_id"), context["branch"],
-                     title or "并行开发需求"),
+                     title or "Parallel development request"),
                 ).rowcount
                 if inserted:
                     record(self.store, operation_id, "queued")
