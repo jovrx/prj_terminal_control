@@ -93,6 +93,12 @@ class Manager:
         from .recovery import AutomaticRecovery
 
         self.recovery = AutomaticRecovery(self, wall_clock)
+        from .autonomous import AutonomousDevelopment
+
+        self.autonomous = AutonomousDevelopment(store)
+        from .roadmap import RoadmapAutomation
+
+        self.roadmap = RoadmapAutomation(store, self.autonomous)
         for task in store.active_tasks():
             if task["sent_at"] and (saved := store.monitoring(task["task_id"])) is not None:
                 now = self.clock()
@@ -672,6 +678,14 @@ class Manager:
                 if task := tasks.get(terminal_id):
                     self._advance_safely(task, observations)
             self.recovery.tick(observations)
+            try:
+                self.autonomous.reconcile()
+            except Exception:
+                log.exception("Autonomous development reconciliation failed")
+            try:
+                self.roadmap.reconcile()
+            except Exception:
+                log.exception("Roadmap automation reconciliation failed")
             active = {task["task_id"] for task in self.store.active_tasks()}
             self.runtimes = {key: value for key, value in self.runtimes.items() if key in active}
             from .models import now_iso

@@ -278,6 +278,9 @@ class Store:
         from .development import initialize
 
         initialize(self)
+        from .autonomous import initialize as initialize_autonomous
+
+        initialize_autonomous(self)
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
         for name in ("development_workspace", "development_branch"):
             if name not in columns:
@@ -843,6 +846,7 @@ class Store:
         event_namespace=None,
         development_operation_id=None,
         follow_up_to=None,
+        source=None,
     ):
         if event_namespace and event_id is not None:
             event_id = json.dumps([event_namespace, event_id], separators=(",", ":"))
@@ -934,7 +938,7 @@ class Store:
                     raise Conflict("终端 Agent 或可见状态已变化，请刷新后重试")
                 if pool["project_id"] != terminal["project_id"] and pool["project_id"] is not None:
                     raise Conflict("任务池模板不属于当前终端项目，请刷新后重试")
-            source = "task_pool" if pool else "manual"
+            source = source or ("task_pool" if pool else "manual")
             task_id = request.task_id or uuid.uuid4().hex
             timestamp = now_iso()
             status = Status.QUEUED if follow_up_to is not None else Status.RECEIVED

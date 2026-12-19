@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -71,7 +73,9 @@ def test_project_cleanup_requires_review_and_preserves_merge_history(client, tmp
     result = session.post(endpoint, headers=AUTH, json={"items": [*reviewed, manual]})
     assert result.status_code == 200, result.text
     assert {entry["branch"]: entry["status"] for entry in result.json()} == {
-        integration_branch: "skipped", workspace["branch"]: "removed", "parallel/manual": "skipped",
+        integration_branch: "skipped",
+        workspace["branch"]: "removed",
+        "parallel/manual": "skipped",
     }, result.json()
     assert (integration / "keep.local").read_text() == "local changes"
     assert workspace["branch"] not in git(root, "branch", "--list", "parallel/*")
@@ -258,3 +262,94 @@ def test_startup_recovery_keeps_reservation_and_never_sends(client):
         manager.tick()
         assert store.get_task(task_id)["status"] == "NEEDS_MANUAL_CHECK"
         assert manager.backend.sent == []
+
+
+def test_autonomous_run_api_starts_and_controls_sequential_development(client, tmp_path):
+    session, store, manager = client
+    project = store.create_project("Autonomous", str(tmp_path), str(tmp_path))
+    terminal_id = store.list_terminals()[0]["terminal_id"]
+    store.assign_project(terminal_id, project["project_id"])
+    endpoint = f"/api/projects/{project['project_id']}/autonomous-runs"
+    response = session.post(
+        endpoint,
+        headers=AUTH,
+        json={
+            "terminal_id": terminal_id,
+            "agent": "codex",
+            "steps": [
+                {"title": "V1", "instruction": "实现第一版并测试"},
+                {"title": "V2", "instruction": "实现第二版并回归测试"},
+            ],
+        },
+    )
+    assert response.status_code == 201, response.text
+    run = response.json()
+    assert run["status"] == "RUNNING" and run["steps"][0]["task_id"]
+    run_id = run["run_id"]
+    assert (
+        session.post(f"/api/autonomous-runs/{run_id}/pause", headers=AUTH).json()["status"]
+        == "PAUSED"
+    )
+    assert (
+        session.post(f"/api/autonomous-runs/{run_id}/resume", headers=AUTH).json()["status"]
+        == "RUNNING"
+    )
+    assert session.get(endpoint, headers=AUTH).json()[0]["run_id"] == run_id
+
+
+def test_roadmap_api_plans_and_imports_versions(client, tmp_path):
+    session, store, manager = client
+    root = Path(tmp_path) / "roadmap-project"
+    root.mkdir()
+    (root / "ROADMAP.md").write_text(
+        "## V1 连接优化\n状态：待开发\n\n### 开发内容\n- 实现重连\n### 验收标准\n- 测试通过\n\n"
+        "## V2 已完成\n状态：已完成\n\n无需执行\n",
+        encoding="utf-8",
+    )
+    project = store.create_project("Roadmap", str(root), str(root))
+    terminal_id = store.list_terminals()[0]["terminal_id"]
+    store.assign_project(terminal_id, project["project_id"])
+    prefix = f"/api/projects/{project['project_id']}"
+
+    snapshot = session.get(f"{prefix}/roadmap", headers=AUTH)
+    assert snapshot.status_code == 200
+    assert [step["title"] for step in snapshot.json()["steps"]] == ["V1 连接优化"]
+
+    planned = session.post(
+        f"{prefix}/roadmap/plan",
+        headers=AUTH,
+        json={"terminal_id": terminal_id, "agent": "codex", "version_count": 3},
+    )
+    assert planned.status_code == 201, planned.text
+    planning_task_id = planned.json()["task_id"]
+    assert store.get_task(planning_task_id)["source"] == "roadmap"
+    with store.transaction():
+        store.db.execute(
+            "UPDATE tasks SET status='COMPLETED', reserved=0, "
+            "completed_at=updated_at WHERE task_id=?",
+            (planning_task_id,),
+        )
+    manager.tick()
+    plan = session.get(f"/api/roadmap-plans/{planned.json()['plan_id']}", headers=AUTH)
+    assert plan.status_code == 200
+    assert plan.json()["status"] == "RUNNING"
+    assert plan.json()["run_id"]
+
+    cancelled = session.post(
+        f"/api/autonomous-runs/{plan.json()['run_id']}/cancel", headers=AUTH
+    )
+    assert cancelled.status_code == 200
+    with store.transaction():
+        store.db.execute(
+            "UPDATE tasks SET reserved=0 WHERE terminal_id=? AND reserved=1", (terminal_id,)
+        )
+
+    created = session.post(
+        f"{prefix}/autonomous-runs/from-roadmap",
+        headers=AUTH,
+        json={"terminal_id": terminal_id, "agent": "codex"},
+    )
+    assert created.status_code == 201, created.text
+    run = created.json()
+    assert [step["title"] for step in run["steps"]] == ["V1 连接优化"]
+    assert run["steps"][0]["task_id"]

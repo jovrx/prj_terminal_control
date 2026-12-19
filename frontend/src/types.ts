@@ -150,12 +150,61 @@ export interface Task {
   screenshot_at: string | null
   screenshot_error: string
   error: string
-  source: 'manual' | 'task_pool'
+  source: 'manual' | 'task_pool' | 'autonomous' | 'roadmap'
   pool_id: string | null
   pool_title: string | null
   pool_project_id: string | null
   pool_project_name: string | null
   pool_snapshot?: { instruction: string; title: string; project_name: string; at: string } | null
+}
+export interface AutonomousStep {
+  run_id: string
+  step_no: number
+  title: string
+  instruction: string
+  status: 'PENDING' | 'RUNNING' | 'COMPLETED'
+  task_id: string | null
+  result_summary: string
+  updated_at: string
+}
+export interface AutonomousRun {
+  run_id: string
+  project_id: string
+  terminal_id: string
+  agent: TaskAgent
+  status: 'RUNNING' | 'PAUSED' | 'WAITING_MANUAL' | 'FAILED' | 'COMPLETED' | 'CANCELLED'
+  current_step: number
+  last_error: string
+  created_at: string
+  updated_at: string
+  steps: AutonomousStep[]
+}
+export interface RoadmapStep {
+  title: string
+  instruction: string
+  status: 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'SKIPPED'
+}
+export interface RoadmapSnapshot {
+  path: string
+  exists: boolean
+  updated_at: string | null
+  steps: RoadmapStep[]
+}
+export interface RoadmapPlan {
+  plan_id: string
+  project_id: string
+  terminal_id: string
+  agent: TaskAgent
+  task_id: string
+  version_count: number
+  timeout_seconds: number | null
+  status: 'PLANNING' | 'RUNNING' | 'WAITING_MANUAL' | 'FAILED' | 'COMPLETED' | 'CANCELLED'
+  run_id: string | null
+  last_error: string
+  created_at: string
+  updated_at: string
+  task?: Task
+  run?: AutonomousRun | null
 }
 export interface TaskPoolItem {
   pool_id: string

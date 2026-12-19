@@ -47,6 +47,7 @@ import TerminalCard from './components/TerminalCard.vue'
 import ProjectTerminals from './components/ProjectTerminals.vue'
 import ThemePicker from './components/ThemePicker.vue'
 import TaskPoolPanel from './components/TaskPoolPanel.vue'
+import AutonomousDevelopmentPanel from './components/AutonomousDevelopmentPanel.vue'
 import HookHistory from './components/HookHistory.vue'
 
 const {
@@ -68,13 +69,14 @@ const {
   login,
   logout,
 } = useConsole()
-type View = 'overview' | 'terminals' | 'tasks' | 'task-pool' | 'hooks' | 'channels' | 'settings'
+type View = 'overview' | 'terminals' | 'tasks' | 'task-pool' | 'autonomous' | 'hooks' | 'channels' | 'settings'
 const navigation = [
   { key: 'overview' as View, label: '工作台总览', short: '总览', icon: LayoutDashboard },
   { key: 'terminals' as View, label: '终端管理', short: '终端', icon: TerminalSquare },
   { key: 'tasks' as View, label: '任务记录', short: '记录', icon: ClipboardList },
   { key: 'hooks' as View, label: 'Hook 事件历史', short: '事件', icon: Activity },
   { key: 'task-pool' as View, label: '任务池', short: '任务池', icon: Layers },
+  { key: 'autonomous' as View, label: '自动开发', short: '自动', icon: Activity },
   { key: 'channels' as View, label: '渠道', short: '渠道', icon: Plug },
   { key: 'settings' as View, label: '设置', short: '设置', icon: Settings2 },
 ]
@@ -88,6 +90,7 @@ const titles = {
   tasks: '任务记录',
   hooks: 'Hook 事件历史',
   'task-pool': '任务池',
+  autonomous: '自动开发',
   channels: '渠道',
   settings: '设置',
 }
@@ -96,6 +99,7 @@ const subtitles = {
   tasks: '每个任务的执行过程，都有迹可循。',
   hooks: '按终端查看 Hook 事件与关联任务。',
   'task-pool': '维护可重复使用的一次性任务模板。',
+  autonomous: '按版本顺序连续开发，完成后自动进入下一版本。',
   channels: '管理消息渠道、任务接收与状态通知。',
   settings: '按你的工作方式，配置本地控制台。',
 }
@@ -146,7 +150,7 @@ const completedTasks = computed(() => tasks.value.filter((task) => task.status =
 const filteredTasks = computed(() =>
   tasks.value.filter(
     (task) =>
-      `${task.instruction} ${task.pool_title || ''} ${task.source === 'task_pool' ? '任务池' : '手动输入'} ${task.task_id} ${task.terminal_id}`
+      `${task.instruction} ${task.pool_title || ''} ${task.source === 'task_pool' ? '任务池' : task.source === 'autonomous' ? '自动开发' : task.source === 'roadmap' ? '路线图规划' : '手动输入'} ${task.task_id} ${task.terminal_id}`
         .toLowerCase()
         .includes(query.value.toLowerCase()) &&
       (filter.value === 'all' || task.status === filter.value),
@@ -431,6 +435,13 @@ function retry() {
                 />
               </div></section
           ></template>
+          <AutonomousDevelopmentPanel
+            v-else-if="view === 'autonomous'"
+            :projects="projects"
+            :terminals="terminals"
+            :online="online"
+            :request="request"
+          />
           <TaskPoolPanel
             v-else-if="view === 'task-pool'"
             :items="taskPool"

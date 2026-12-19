@@ -37,6 +37,7 @@ from .projects import (
     TerminalProjectRequest,
     normalize_directory,
 )
+from .roadmap import RoadmapError, read_roadmap
 from .scheduler import run_worker
 from .service import Manager
 from .storage import Conflict, NotFound, Store
@@ -75,6 +76,31 @@ class TaskPoolPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=120)
     instruction: str | None = Field(default=None, min_length=1, max_length=1000)
     project_id: str | None = Field(default=None, max_length=80)
+
+
+class AutonomousStepCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    instruction: str = Field(min_length=1, max_length=850)
+
+
+class AutonomousRunCreate(BaseModel):
+    terminal_id: str = Field(min_length=1, max_length=80)
+    agent: Literal["codex", "claude", "deepseek"]
+    steps: list[AutonomousStepCreate] = Field(min_length=1, max_length=100)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+
+
+class RoadmapPlanCreate(BaseModel):
+    terminal_id: str = Field(min_length=1, max_length=80)
+    agent: Literal["codex", "claude", "deepseek"]
+    version_count: int = Field(default=10, ge=1, le=100)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+
+
+class RoadmapRunCreate(BaseModel):
+    terminal_id: str = Field(min_length=1, max_length=80)
+    agent: Literal["codex", "claude", "deepseek"]
+    timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
 
 
 def create_app(settings: Settings, *, store=None, manager=None, background=True):
@@ -297,8 +323,12 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             "feishu_connection": {
                 key: connections[0][key]
                 for key in (
-                    "state", "last_event", "paired_count", "reply_failed",
-                    "route", "network_failure",
+                    "state",
+                    "last_event",
+                    "paired_count",
+                    "reply_failed",
+                    "route",
+                    "network_failure",
                 )
                 if key in connections[0]
             },
@@ -316,6 +346,93 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.get("/api/projects", dependencies=protected)
     def projects():
         return store.list_projects()
+
+    @app.get("/api/projects/{project_id}/roadmap", dependencies=protected)
+    def project_roadmap(project_id: str):
+        project = store.get_project(project_id)
+        try:
+            return read_roadmap(project["directory"])
+        except RoadmapError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/roadmap/plan", status_code=201, dependencies=protected)
+    def plan_project_roadmap(project_id: str, body: RoadmapPlanCreate):
+        try:
+            with manager.lock:
+                return manager.roadmap.create(
+                    project_id,
+                    body.terminal_id,
+                    body.agent,
+                    body.version_count,
+                    body.timeout_seconds,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/roadmap-plans/{plan_id}", dependencies=protected)
+    def roadmap_plan(plan_id: str):
+        return manager.roadmap.detail(plan_id)
+
+    @app.post(
+        "/api/projects/{project_id}/autonomous-runs/from-roadmap",
+        status_code=201,
+        dependencies=protected,
+    )
+    def create_autonomous_run_from_roadmap(project_id: str, body: RoadmapRunCreate):
+        project = store.get_project(project_id)
+        try:
+            roadmap = read_roadmap(project["directory"])
+        except RoadmapError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            with manager.lock:
+                return manager.autonomous.create(
+                    project_id,
+                    body.terminal_id,
+                    body.agent,
+                    roadmap["steps"],
+                    body.timeout_seconds,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/autonomous-runs", dependencies=protected)
+    def autonomous_runs(project_id: str):
+        store.get_project(project_id)
+        return manager.autonomous.list(project_id)
+
+    @app.post("/api/projects/{project_id}/autonomous-runs", status_code=201, dependencies=protected)
+    def create_autonomous_run(project_id: str, body: AutonomousRunCreate):
+        try:
+            with manager.lock:
+                return manager.autonomous.create(
+                    project_id,
+                    body.terminal_id,
+                    body.agent,
+                    [step.model_dump() for step in body.steps],
+                    body.timeout_seconds,
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/autonomous-runs/{run_id}", dependencies=protected)
+    def autonomous_run(run_id: str):
+        return manager.autonomous.detail(run_id)
+
+    @app.post("/api/autonomous-runs/{run_id}/pause", dependencies=protected)
+    def pause_autonomous_run(run_id: str):
+        with manager.lock:
+            return manager.autonomous.pause(run_id)
+
+    @app.post("/api/autonomous-runs/{run_id}/resume", dependencies=protected)
+    def resume_autonomous_run(run_id: str):
+        with manager.lock:
+            return manager.autonomous.resume(run_id)
+
+    @app.post("/api/autonomous-runs/{run_id}/cancel", dependencies=protected)
+    def cancel_autonomous_run(run_id: str):
+        with manager.lock:
+            return manager.autonomous.cancel(run_id)
 
     @app.get("/api/projects/{project_id}/development/merges", dependencies=protected)
     def development_merges(project_id: str):
@@ -341,9 +458,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         with manager.launch_lock:
             project = store.get_project(project_id)
             manager.refresh()
-            return cleanup(manager.development, project, {
-                item.branch: item.revision for item in body.items
-            })
+            return cleanup(
+                manager.development, project, {item.branch: item.revision for item in body.items}
+            )
 
     @app.post("/api/terminals/project-suggestions", dependencies=protected)
     def detect_project_suggestions():
