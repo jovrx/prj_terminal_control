@@ -12,7 +12,9 @@ Item {
     readonly property color accent: stateData.trayAccent || stateData.accent || "#8ab4f8"
     readonly property color warning: stateData.dark ? "#f2c477" : "#9a6100"
     readonly property color panel: stateData.dark ? Qt.rgba(0.10, 0.11, 0.13, .97) : Qt.rgba(0.99, 0.99, 1.0, .97)
-    readonly property color panelTop: stateData.dark ? Qt.rgba(0.18, 0.19, 0.22, .98) : Qt.rgba(1.0, 1.0, 1.0, .99)
+    readonly property color panelTop: stateData.dark ? Qt.rgba(0.18, 0.19, 0.22, .94) : Qt.rgba(1.0, 1.0, 1.0, .95)
+    // The tray surface is intentionally translucent, but not so much that text loses contrast.
+    readonly property real panelOpacity: .92
     readonly property color hairline: stateData.dark ? Qt.rgba(1, 1, 1, .12) : Qt.rgba(0.12, 0.13, 0.16, .12)
     readonly property color subtle: stateData.dark ? Qt.rgba(1, 1, 1, .055) : Qt.rgba(0.10, 0.12, 0.16, .045)
     readonly property bool notice: !!(stateData.attention || stateData.error)
@@ -22,6 +24,7 @@ Item {
     component Label: Text {
         color: root.ink
         font.family: "Segoe UI Variable"
+        font.weight: Font.Medium
         font.pixelSize: 13
         verticalAlignment: Text.AlignVCenter
         textFormat: Text.PlainText
@@ -99,9 +102,9 @@ Item {
         anchors.margins: 11
         radius: 19
         gradient: Gradient {
-            GradientStop { position: 0; color: root.panelTop }
-            GradientStop { position: .14; color: root.panel }
-            GradientStop { position: 1; color: root.panel }
+            GradientStop { position: 0; color: Qt.alpha(root.panelTop, root.panelOpacity) }
+            GradientStop { position: .14; color: Qt.alpha(root.panel, root.panelOpacity) }
+            GradientStop { position: 1; color: Qt.alpha(root.panel, root.panelOpacity) }
         }
         border.color: root.hairline
         border.width: 1
