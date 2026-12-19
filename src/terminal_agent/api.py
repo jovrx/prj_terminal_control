@@ -20,7 +20,7 @@ from .appearance import Appearance, public_appearance
 from .channel_api import channel_router
 from .channel_runtime import ChannelService
 from .config import Settings
-from .console import SettingsPatch, apply_overrides, public_settings, update_settings
+from .console import SettingsPatch, apply_overrides, public_settings, tray_counts, update_settings
 from .development_cleanup import cleanup
 from .development_history import project_merges
 from .feishu import EventError
@@ -286,9 +286,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         return {"revoked": True}
 
     @app.get("/api/status", dependencies=protected)
-    def status():
+    def status(tray: bool = False):
         connections = fleet.status()
-        return {
+        result = {
             "appearance": public_appearance(store),
             "last_tick_at": manager.last_tick_at,
             "last_error": manager.last_error,
@@ -305,6 +305,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             "feishu_connections": connections,
             "channels": channels.status(),
         }
+        if tray:
+            result["tray"] = tray_counts(store, manager.settings.minimum_confidence)
+        return result
 
     @app.get("/api/terminals", dependencies=protected)
     def terminals(include_closed: bool = False):

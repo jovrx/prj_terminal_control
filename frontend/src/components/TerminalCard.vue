@@ -46,12 +46,17 @@ const hint = computed(() => {
       <span class="agent-icon" :class="terminal.agent"
         ><Code2 v-if="terminal.agent === 'claude'" :size="23" /><TerminalSquare v-else :size="23"
       /></span>
-      <StatusBadge :label="state.name" :tone="state.tone" />
+      <div class="terminal-identity">
+        <h3 :title="terminal.title">
+          {{ terminal.display_name || terminal.title || '未命名终端' }}
+        </h3>
+        <div class="terminal-agent">
+          {{ agentNames[terminal.agent] }}<span>·</span
+          ><code :title="terminal.terminal_id">{{ terminal.terminal_id }}</code>
+        </div>
+      </div>
     </div>
-    <h3 :title="terminal.title">{{ terminal.display_name || terminal.title || '未命名终端' }}</h3>
-    <div class="terminal-agent">
-      {{ agentNames[terminal.agent] }}<span>·</span><code>{{ terminal.terminal_id }}</code>
-    </div>
+    <StatusBadge :label="state.name" :tone="state.tone" />
     <div class="terminal-meta">
       <span :title="directory"
         ><Folder :size="14" />{{
@@ -59,18 +64,20 @@ const hint = computed(() => {
         }}</span
       ><span>PID {{ terminal.pid }}</span>
     </div>
-    <div class="confidence-row">
-      <span
-        >识别置信度
-        <ElTooltip :content="terminal.reason" placement="top"
-          ><CircleHelp :size="13" /></ElTooltip></span
-      ><strong>{{ Math.round(terminal.confidence * 100) }}%</strong>
-    </div>
-    <div class="confidence-track">
-      <span
-        :style="{ width: `${Math.round(terminal.confidence * 100)}%` }"
-        :class="state.tone"
-      ></span>
+    <div class="confidence">
+      <div class="confidence-row">
+        <span
+          >识别置信度
+          <ElTooltip :content="terminal.reason" placement="top"
+            ><CircleHelp :size="13" /></ElTooltip></span
+        ><strong>{{ Math.round(terminal.confidence * 100) }}%</strong>
+      </div>
+      <div class="confidence-track">
+        <span
+          :style="{ width: `${Math.round(terminal.confidence * 100)}%` }"
+          :class="state.tone"
+        ></span>
+      </div>
     </div>
     <p class="terminal-hint">{{ hint }}</p>
     <div class="terminal-card-bottom">

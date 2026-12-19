@@ -463,16 +463,29 @@ async function remove() {
       <div class="panel project-detail-heading">
         <div class="project-detail-title">
           <h2>{{ project?.name || '未分组终端' }}</h2>
-          <p v-if="project">{{ project.directory }}</p>
-          <p v-if="project">排序值：{{ project.sort_order ?? 0 }}（越小越靠前）</p>
+          <p v-if="project" class="project-path">
+            <code>{{ project.directory }}</code
+            ><span title="越小越靠前">排序值：{{ project.sort_order ?? 0 }}</span>
+          </p>
           <p v-else>将已有窗口归入项目，便于统一管理。</p>
-          <p v-if="agentStatus" aria-label="项目 Agent 状态">
-            空闲 {{ agentStatus.counts.ready }} · 执行中 {{ agentStatus.counts.running }} · 等待确认
-            {{ agentStatus.counts.waiting_approval }} · 等待恢复
-            {{ agentStatus.counts.waiting_recovery || 0 }} · 验证恢复
-            {{ agentStatus.counts.recovering || 0 }} · 已完成 {{ agentStatus.counts.completed }} ·
-            失败/超时 {{ agentStatus.counts.failed }} · 未知 {{ agentStatus.counts.unknown }} · 离线
-            {{ agentStatus.counts.offline }}
+          <p v-if="agentStatus" class="project-counts" aria-label="项目 Agent 状态">
+            <span>空闲 {{ agentStatus.counts.ready }}</span>
+            <span>执行中 {{ agentStatus.counts.running }}</span>
+            <span v-if="agentStatus.counts.waiting_approval"
+              >等待确认 {{ agentStatus.counts.waiting_approval }}</span
+            >
+            <span v-if="agentStatus.counts.waiting_recovery"
+              >等待恢复 {{ agentStatus.counts.waiting_recovery }}</span
+            >
+            <span v-if="agentStatus.counts.recovering"
+              >验证恢复 {{ agentStatus.counts.recovering }}</span
+            >
+            <span v-if="agentStatus.counts.completed"
+              >已完成 {{ agentStatus.counts.completed }}</span
+            >
+            <span v-if="agentStatus.counts.failed">失败/超时 {{ agentStatus.counts.failed }}</span>
+            <span v-if="agentStatus.counts.unknown">未知 {{ agentStatus.counts.unknown }}</span>
+            <span v-if="agentStatus.counts.offline">离线 {{ agentStatus.counts.offline }}</span>
           </p>
           <p v-if="agentStatus?.hook.enabled">
             {{
@@ -483,20 +496,7 @@ async function remove() {
           </p>
           <p v-else-if="project">尚未启用项目 Hook，使用终端状态检测</p>
         </div>
-        <div v-if="project" class="project-actions">
-          <ElButton
-            :aria-expanded="mergeHistoryOpen"
-            aria-controls="project-merge-history"
-            @click="mergeHistoryOpen = !mergeHistoryOpen"
-            >开发与合并</ElButton
-          >
-          <ElButton :disabled="!online" @click="cleanupOpen = true">清理预览</ElButton>
-          <ElButton :disabled="!online || busy" :loading="hookBusy" @click="enableHooks">{{
-            agentStatus?.hook.enabled ? '更新项目 Hook' : '启用项目 Hook'
-          }}</ElButton>
-          <ElButton :disabled="!online || busy" aria-label="配置项目" @click="configure(project)"
-            ><Settings2 :size="15" />配置项目</ElButton
-          >
+        <div v-if="project" class="project-actions project-launch">
           <ElSelect
             v-model="launchAgent"
             aria-label="新终端 Agent"
@@ -516,7 +516,27 @@ async function remove() {
             ><Plus :size="15" />{{
               requests[project.project_id] && !starting ? '重试创建请求' : '新建终端'
             }}</ElButton
-          ><ElButton :disabled="!online || busy" aria-label="删除项目" @click="remove"
+          >
+        </div>
+        <div v-if="project" class="project-actions project-tools">
+          <ElButton
+            :aria-expanded="mergeHistoryOpen"
+            aria-controls="project-merge-history"
+            @click="mergeHistoryOpen = !mergeHistoryOpen"
+            >开发与合并</ElButton
+          >
+          <ElButton :disabled="!online" @click="cleanupOpen = true">清理预览</ElButton>
+          <ElButton :disabled="!online || busy" :loading="hookBusy" @click="enableHooks">{{
+            agentStatus?.hook.enabled ? '更新项目 Hook' : '启用项目 Hook'
+          }}</ElButton>
+          <ElButton :disabled="!online || busy" aria-label="配置项目" @click="configure(project)"
+            ><Settings2 :size="15" />配置项目</ElButton
+          >
+          <ElButton
+            :disabled="!online || busy"
+            aria-label="删除项目"
+            title="删除项目"
+            @click="remove"
             ><Trash2 :size="15"
           /></ElButton>
         </div>

@@ -1,8 +1,8 @@
 {
   "termlooper": {
-    "label": "深空青", "hue": 195, "dark": true,
-    "canvas": "#08111b", "background": "#101f2c", "text": "#e7f6fc", "muted": "#a9c0cf",
-    "accent": "#52e0ed", "hover": "#183143", "primary": "#00677a", "danger": "#ff9da7"
+    "label": "深空青", "hue": 211, "dark": true,
+    "canvas": "#0b1019", "background": "#131c29", "text": "#ecf2fa", "muted": "#a1b1c6",
+    "accent": "#53d6ea", "hover": "#1d3043", "primary": "#00677a", "danger": "#ff9da7"
   },
   "light": {
     "label": "钛白", "hue": 215, "dark": false,

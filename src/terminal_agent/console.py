@@ -1,12 +1,15 @@
 """Public console assets and authenticated, non-secret operator settings."""
 
+from datetime import datetime
+
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .agent_discovery import discover_agents
 from .config import Settings
-from .detector import Detector
+from .detector import DRAFT_REASON, Detector
 from .feishu_settings import public_feishu
+from .models import STOPPED, Status
 from .storage import Conflict
 
 EDITABLE_KEYS = {
@@ -50,6 +53,37 @@ def apply_overrides(settings, overrides):
     candidate = Settings.model_validate(settings.model_dump() | safe)
     for key in EDITABLE_KEYS:
         setattr(settings, key, getattr(candidate, key))
+
+
+def tray_counts(store, minimum_confidence):
+    """Mirror the console overview without selecting task prompts, results or screenshots."""
+    inactive = STOPPED | {Status.WAITING_APPROVAL, Status.WAITING_RECOVERY}
+    attention = {Status.WAITING_APPROVAL, Status.NEEDS_MANUAL_CHECK, Status.FAILED, Status.TIMEOUT}
+    with store.lock:
+        terminals = store.list_terminals()
+        tasks = store._rows("SELECT status FROM tasks WHERE reserved=1")
+    now = datetime.now().astimezone()
+
+    def available(t):
+        try:
+            age = (now - datetime.fromisoformat(t["updated_at"])).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        return bool(
+            t["visible"]
+            and not t["current_task_id"]
+            and t["agent"] != "unknown"
+            and t["confidence"] >= minimum_confidence
+            and (t["screen_state"] == "ready" or t["reason"] == DRAFT_REASON)
+            and -5 <= age < 45
+        )
+
+    return {
+        "terminals": len(terminals),
+        "available": sum(available(t) for t in terminals),
+        "running": sum(t["status"] not in inactive for t in tasks),
+        "attention": sum(t["status"] in attention for t in tasks),
+    }
 
 
 def public_settings(settings):

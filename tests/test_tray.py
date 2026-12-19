@@ -367,3 +367,41 @@ def test_native_setup_failure_closes_controller_and_preserves_original_error(mon
         icon.run()
     assert closed == [True]
     assert not win32gui.IsWindow(icon.hwnd)
+
+
+def test_summary_updates_and_clears_on_disconnect_or_monitor_error():
+    from terminal_agent.models import now_iso
+
+    payload = dict(terminals=5, available=3, running=1, attention=0)
+    response = {
+        "last_tick_at": now_iso(),
+        "last_error": "",
+        "feishu_connection": {},
+        "tray": payload,
+    }
+
+    def handle(request):
+        assert request.url.params.get("tray") == "true"
+        running(request)
+        return httpx.Response(200 if response else 503, json=response)
+
+    tray = controller(handle)
+    tray.connect()
+    assert tray.snapshot().counts.available == 3
+    assert tray.snapshot().signal == "busy"
+    payload["attention"] = 1
+    tray.refresh()
+    assert tray.snapshot().signal == "attention"
+    response["last_tick_at"] = "2000-01-01T00:00:00Z"
+    tray.refresh()
+    assert tray.snapshot().counts is None and tray.snapshot().signal == "error"
+    response["last_tick_at"] = now_iso()
+    response["last_error"] = "private details"
+    tray.refresh()
+    assert tray.snapshot().counts is None and tray.snapshot().signal == "error"
+    assert "private details" not in repr(tray.snapshot())
+    response.clear()
+    tray.refresh()
+    assert tray.snapshot().counts is None and tray.snapshot().state == "error"
+    tray.close()
+    assert tray.snapshot().signal == "offline"

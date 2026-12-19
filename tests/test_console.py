@@ -194,3 +194,29 @@ def test_appearance_can_change_during_active_task_without_changing_runtime_setti
         client.patch("/api/settings", headers=AUTH, json={"timeout_seconds": 120}).status_code
         == 409
     )
+
+
+def test_tray_summary_is_opt_in_authenticated_and_counts_only_available_windows(console):
+    from terminal_agent.models import Agent, Observation, ScreenState, Status
+
+    client, store, manager = console
+    assert client.get("/api/status?tray=true").status_code == 401
+    assert "tray" not in client.get("/api/status", headers=AUTH).json()
+
+    def counts():
+        return client.get("/api/status?tray=true", headers=AUTH).json()["tray"]
+
+    terminal = store.list_terminals()[0]["terminal_id"]
+    store.observation(terminal, Observation(Agent.CODEX, ScreenState.READY, 0.95, "ready"))
+    assert counts() == dict(terminals=1, available=1, running=0, attention=0)
+    manager.settings.minimum_confidence = 0.99
+    assert counts()["available"] == 0
+    manager.settings.minimum_confidence = 0.9
+    store.db.execute("UPDATE terminals SET updated_at='2000-01-01T00:00:00Z'")
+    assert counts()["available"] == 0
+    store.observation(terminal, Observation(Agent.CODEX, ScreenState.READY, 1, "ready"))
+    store.create_task(TaskRequest(agent="codex", terminal_id=terminal, instruction="private"))
+    assert counts() == dict(terminals=1, available=0, running=1, attention=0)
+    task = store.active_tasks()[0]
+    store.transition(task["task_id"], Status.NEEDS_MANUAL_CHECK, "check")
+    assert counts() == dict(terminals=1, available=0, running=0, attention=1)

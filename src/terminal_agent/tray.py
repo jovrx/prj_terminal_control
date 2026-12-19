@@ -6,9 +6,11 @@ import os
 import sys
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import httpx
+from pydantic import BaseModel, ConfigDict, NonNegativeInt
 
 from .appearance import Appearance
 from .config import load_settings
@@ -16,11 +18,54 @@ from .config import load_settings
 log = logging.getLogger(__name__)
 
 
+class TrayCounts(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+    terminals: NonNegativeInt
+    available: NonNegativeInt
+    running: NonNegativeInt
+    attention: NonNegativeInt
+
+
 @dataclass(frozen=True)
 class TrayStatus:
     state: str
     owned: bool
     detail: str = ""
+    counts: TrayCounts | None = None
+
+    @property
+    def label(self):
+        if self.state == "running":
+            return "监控异常" if self.detail else "服务在线"
+        return {
+            "starting": "连接中",
+            "error": "连接异常",
+            "stopping": "正在退出",
+            "stopped": "已停止",
+        }[self.state]
+
+    @property
+    def tooltip(self):
+        title = f"TermLooper · {self.label}"
+        counts = self.counts
+        if not counts:
+            return title
+        return (
+            f"{title}\n终端 {counts.terminals} · 执行中 {counts.running} · "
+            f"空闲 {counts.available} · 待处理 {counts.attention}"
+        )
+
+    @property
+    def signal(self):
+        if self.state == "error" or (self.state == "running" and self.detail):
+            return "error"
+        if self.state != "running":
+            return "offline"
+        if self.counts and self.counts.attention:
+            return "attention"
+        if self.counts and self.counts.running:
+            return "busy"
+        return "online"
 
 
 def make_server(settings):
@@ -60,13 +105,16 @@ class TrayController:
         with self.lock:
             return self._status
 
-    def _set(self, state, owned=None, detail=""):
+    def _set(self, state, owned=None, detail="", counts=None):
         with self.lock:
-            self._status = TrayStatus(state, self._status.owned if owned is None else owned, detail)
+            self._status = TrayStatus(
+                state, self._status.owned if owned is None else owned, detail, counts
+            )
 
     def _probe(self):
         response = self.client.get(
             self.url + "api/status",
+            params={"tray": "true"},
             headers={"Authorization": f"Bearer {self.settings.api_token}"},
         )
         response.raise_for_status()
@@ -77,9 +125,32 @@ class TrayController:
         ):
             raise ValueError("unexpected service")
         appearance = Appearance.model_validate(status.get("appearance", {}))
+        # Older services have no tray counters. Never mistake missing data for zero.
+        counts = TrayCounts.model_validate(status["tray"]) if "tray" in status else None
+        detail = ""
+        if status["last_error"]:
+            detail = "监控异常，请打开控制台检查。"
+        elif counts is not None:
+            tick = status["last_tick_at"]
+            if not tick:
+                detail = "终端监控尚未就绪。"
+            else:
+                try:
+                    age = (
+                        datetime.now().astimezone() - datetime.fromisoformat(tick)
+                    ).total_seconds()
+                except (TypeError, ValueError):
+                    age = float("inf")
+                if not -5 <= age < max(45, self.settings.poll_seconds * 4):
+                    detail = "终端监控已超时，请打开控制台检查。"
         with self.lock:
             self._theme = appearance.theme
-        return status
+            self._set(
+                "running",
+                bool(self.thread and self.thread.is_alive()),
+                detail,
+                None if detail else counts,
+            )
 
     def theme(self):
         with self.lock:
@@ -107,7 +178,6 @@ class TrayController:
             except (httpx.HTTPError, ValueError):
                 self._set("error", detail="无法验证管理服务，请核对地址、API token 或日志。")
                 return
-            self._set("running", bool(self.thread and self.thread.is_alive()))
 
     def _serve(self):
         try:
@@ -130,12 +200,7 @@ class TrayController:
             if self.closing:
                 return
             try:
-                status = self._probe()
-                self._set(
-                    "running",
-                    bool(self.thread and self.thread.is_alive()),
-                    "监控有错误，请打开管理界面查看。" if status["last_error"] else "",
-                )
+                self._probe()
             except (httpx.HTTPError, ValueError):
                 starting = self.thread and self.thread.is_alive() and not self.server.started
                 self._set(

@@ -9,8 +9,8 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
-from .appearance import resolved_theme, tray_palette
-from .tray_ui import TrayMenu, dpi_aware, show_dialog
+from .appearance import TRAY_PALETTES, resolved_theme, tray_palette
+from .tray_ui import dpi_aware, show_dialog, status_icon
 
 log = logging.getLogger(__name__)
 TRAY_MUTEX = "Local\\TerminalAgentManager.ResidentTray"
@@ -44,7 +44,8 @@ class TrayInstance:
 
 
 class WindowsTray:
-    OPEN, STATUS, RETRY, LOGS, EXIT = range(1001, 1006)
+    OPEN, STATUS, RETRY, LOGS, EXIT, TASKS = range(1001, 1007)
+    CLICK_TIMER = 2
 
     def __init__(self, controller, *, browser_open=webbrowser.open, confirm=None):
         import win32gui
@@ -52,12 +53,15 @@ class WindowsTray:
         self.controller, self.browser_open = controller, browser_open
         self.confirm = confirm or self._confirm
         self.hwnd, self.icon = 0, None
-        self.icon_theme = None
+        self.icon_theme = self.icon_signal = None
         self.quitting = False
         self.network_worker = None
         self.close_worker = None
         self.last_refresh = 0
         self.menu_style = None
+        self.menu_popup = None
+        self.app = self.panel = self.click_anchor = None
+        self.click_pending = self.double_clicked = False
         self.taskbar_created = win32gui.RegisterWindowMessage("TaskbarCreated")
         self.tray_message = 0x0400 + 20
         self.timer = ctypes.WinDLL("user32", use_last_error=True)
@@ -70,29 +74,19 @@ class WindowsTray:
         self.timer.SetTimer.restype = ctypes.c_size_t
         self.timer.KillTimer.argtypes = (wintypes.HWND, ctypes.c_size_t)
 
-    def menu_items(self):
-        state = self.controller.snapshot()
-        label = {
-            "starting": "正在启动/连接",
-            "running": "运行中（托盘托管）" if state.owned else "运行中（连接已有服务）",
-            "error": "服务连接异常",
-            "stopping": "正在退出，请稍候",
-            "stopped": "已停止",
-        }[state.state]
+    def menu_items(self, state=None):
+        state = state or self.controller.snapshot()
         exit_label = (
-            "退出程序（停止管理服务）"
+            "退出程序\t停止管理服务"
             if state.owned
-            else "退出托盘（服务继续运行）"
+            else "退出托盘\t服务继续运行"
             if state.state == "running"
             else "退出托盘"
         )
-        return [
-            (self.OPEN, "打开管理界面"),
-            (self.STATUS, label),
-            (self.RETRY, "重试连接 / 启动服务"),
-            (self.LOGS, "打开日志目录"),
-            (self.EXIT, exit_label),
-        ]
+        items = [(self.OPEN, "打开控制台"), (self.STATUS, f"服务状态\t{state.label}")]
+        if state.state in ("error", "stopped"):
+            items.append((self.RETRY, "重新连接或启动服务"))
+        return [*items, (self.LOGS, "打开日志文件夹"), (self.EXIT, exit_label)]
 
     def theme(self):
         return resolved_theme(getattr(self.controller, "theme", lambda: "termlooper")())
@@ -116,10 +110,11 @@ class WindowsTray:
     def command(self, command):
         if self.quitting:
             return
-        if command == self.OPEN:
+        if command in (self.OPEN, self.TASKS):
+            url = self.controller.url + ("#tasks" if command == self.TASKS else "")
 
             def open_browser():
-                if self.browser_open(self.controller.url) is False:
+                if self.browser_open(url) is False:
                     raise RuntimeError("browser rejected URL")
 
             self._background(open_browser)
@@ -132,19 +127,51 @@ class WindowsTray:
             show_dialog(
                 self.hwnd,
                 "TermLooper 状态",
-                dict(self.menu_items())[self.STATUS],
-                state.detail or "管理服务已连接，可打开管理界面查看终端、任务和飞书连接。",
+                state.label + (" · 托盘托管" if state.owned else " · 已连接现有服务")
+                if state.state == "running"
+                else state.label,
+                state.detail
+                or {
+                    "running": "管理服务已连接。打开控制台可查看终端、任务和飞书连接。",
+                    "starting": "正在启动或连接本地管理服务，请稍候。",
+                    "stopping": "正在关闭管理服务，请稍候。",
+                }.get(state.state, "请重试连接，或打开日志文件夹查看详情。"),
                 palette=tray_palette(self.theme()),
             )
         elif command == self.EXIT:
             state = self.controller.snapshot()
             if (state.owned or state.state == "starting") and not self.confirm(
-                "退出后，管理服务、任务监控和飞书连接将停止。\n\n"
-                "终端窗口和进程继续运行，未完成任务的结果需要稍后重新检查。"
+                "退出后，管理服务、任务监控和飞书连接将停止。\n终端窗口和进程会继续运行，请稍后检查未完成的任务。"
             ):
                 return
+            self._cancel_click()
             self.quitting = True
             self.close_worker = self._background(self.controller.close)
+
+    def show_panel(self):
+        from .tray_panel import TrayPanel
+
+        if self.panel is None:
+            actions = {
+                "open": self.OPEN,
+                "tasks": self.TASKS,
+                "logs": self.LOGS,
+                "status": self.STATUS,
+                "retry": self.RETRY,
+            }
+            self.panel = TrayPanel(lambda action: self.command(actions[action]))
+        self.panel.present(self.controller.snapshot(), self.theme(), self.click_anchor)
+        self._network(self.controller.refresh)
+
+    def _cancel_click(self):
+        if self.click_pending:
+            self.timer.KillTimer(self.hwnd, self.CLICK_TIMER)
+            self.click_pending = False
+        if self.panel:
+            self.panel.hide()
+        if self.menu_popup:
+            self.menu_popup.hide()
+        self.menu_style = None
 
     def _confirm(self, message):
         return show_dialog(
@@ -157,23 +184,16 @@ class WindowsTray:
         )
 
     def show_icon(self, add=False):
-        import win32con
         import win32gui
 
+        state = self.controller.snapshot()
         selected_theme = self.theme()
         previous = None
-        if self.icon_theme != selected_theme:
-            icon = win32gui.LoadImage(
-                0,
-                str(Path(__file__).parent / f"assets/tray-{selected_theme}.ico"),
-                win32con.IMAGE_ICON,
-                0,
-                0,
-                win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
-            )
+        if (self.icon_theme, self.icon_signal) != (selected_theme, state.signal):
+            icon = status_icon(selected_theme, state.signal)
             previous, self.icon = self.icon, icon
-            self.icon_theme = selected_theme
-        tooltip = "TermLooper · " + dict(self.menu_items())[self.STATUS]
+            self.icon_theme, self.icon_signal = selected_theme, state.signal
+        tooltip = state.tooltip
         flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
         try:
             win32gui.Shell_NotifyIcon(
@@ -185,63 +205,19 @@ class WindowsTray:
                 win32gui.DestroyIcon(previous)
 
     def popup(self):
-        import win32con
-        import win32gui
-        import win32gui_struct
+        from PySide6.QtGui import QCursor
 
-        with dpi_aware():
-            x, y = win32gui.GetCursorPos()
-            # Keep the invisible owner on the tray's monitor so native menu/dialog
-            # metrics use that monitor's DPI instead of a stretched 96-DPI surface.
-            win32gui.SetWindowPos(
-                self.hwnd,
-                0,
-                x,
-                y,
-                0,
-                0,
-                win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
-            )
-            menu = win32gui.CreatePopupMenu()
-            palette = tray_palette(self.theme())
-            background = win32gui.CreateSolidBrush(palette["background"])
-            try:
-                self.menu_style = TrayMenu(
-                    self.menu_items(), self.STATUS, self.EXIT, palette=palette
-                )
-                win32gui.SetMenuInfo(menu, win32gui_struct.PackMENUINFO(hbrBack=int(background)))
-                extras = []  # MENUITEMINFO text buffers must outlive TrackPopupMenu.
-                order = (self.STATUS, self.OPEN, self.RETRY, self.LOGS, self.EXIT)
-                for command in order:
-                    if command in (self.OPEN, self.EXIT):
-                        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-                    info, buffers = win32gui_struct.PackMENUITEMINFO(
-                        fType=win32con.MFT_OWNERDRAW,
-                        wID=command,
-                        text=self.menu_style.labels[command],
-                        fState=win32con.MFS_DISABLED if self.quitting else 0,
-                    )
-                    extras.extend(buffers)
-                    win32gui.InsertMenuItem(menu, win32gui.GetMenuItemCount(menu), True, info)
-                win32gui.SetForegroundWindow(self.hwnd)
-                selected = win32gui.TrackPopupMenu(
-                    menu,
-                    win32con.TPM_LEFTALIGN | win32con.TPM_RIGHTBUTTON | win32con.TPM_RETURNCMD,
-                    x,
-                    y,
-                    0,
-                    self.hwnd,
-                    None,
-                )
-                win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
-            finally:
-                win32gui.DestroyMenu(menu)
-                win32gui.DeleteObject(background)
-                if self.menu_style:
-                    self.menu_style.close()
-                    self.menu_style = None
-        if selected:
-            self.command(selected)
+        from .tray_menu import TrayMenuPopup
+
+        state = self.controller.snapshot()
+        if self.menu_popup is None:
+            self.menu_popup = TrayMenuPopup(self.command)
+        self.menu_style = self.menu_popup
+        self.menu_popup.present(
+            self.menu_items(state),
+            TRAY_PALETTES.get(self.theme(), TRAY_PALETTES["termlooper"]),
+            QCursor.pos(),
+        )
 
     def message(self, hwnd, message, wparam, lparam):
         import win32con
@@ -256,19 +232,48 @@ class WindowsTray:
                 self.show_icon(add=True)
                 return 0
             if message == self.tray_message:
-                if lparam == win32con.WM_LBUTTONDBLCLK:
+                if self.quitting:
+                    return 0
+                if lparam == win32con.WM_LBUTTONDOWN:
+                    self.double_clicked = False
+                elif lparam == win32con.WM_LBUTTONDBLCLK:
+                    self._cancel_click()
+                    self.double_clicked = True
                     self.command(self.OPEN)
+                elif lparam == win32con.WM_LBUTTONUP:
+                    if self.double_clicked:
+                        self.double_clicked = False
+                        return 0
+                    # Wait for Windows' double-click interval; do not flash the panel first.
+                    from PySide6.QtGui import QCursor
+
+                    self.click_anchor = QCursor.pos() if self.app else None
+                    self.click_pending = bool(
+                        self.timer.SetTimer(
+                            hwnd, self.CLICK_TIMER, win32gui.GetDoubleClickTime(), None
+                        )
+                    )
+                    if not self.click_pending:
+                        self.show_panel()
                 elif lparam in (win32con.WM_RBUTTONUP, win32con.WM_CONTEXTMENU):
+                    self._cancel_click()
                     self.popup()
                 return 0
             if message == win32con.WM_COMMAND:
                 self.command(wparam & 0xFFFF)
                 return 0
             if message == win32con.WM_TIMER:
+                if wparam == self.CLICK_TIMER:
+                    if self.click_pending and not self.quitting:
+                        self._cancel_click()
+                        self.show_panel()
+                    return 0
                 if self.quitting and self.controller.snapshot().state == "stopped":
                     win32gui.DestroyWindow(hwnd)
                 else:
                     self.show_icon()
+                    if self.panel and self.panel.isVisible():
+                        self.panel.refresh(self.controller.snapshot(), self.theme())
                     if time.monotonic() - self.last_refresh >= 3:
                         self.last_refresh = time.monotonic()
                         self._network(self.controller.refresh)
@@ -277,7 +282,10 @@ class WindowsTray:
                 self.command(self.EXIT)
                 return 0
             if message == win32con.WM_DESTROY:
-                win32gui.PostQuitMessage(0)
+                if self.app:
+                    self.app.quit()
+                else:
+                    win32gui.PostQuitMessage(0)
                 return 0
         except Exception as exc:
             log.error("Tray message failed (%s)", type(exc).__name__)
@@ -309,10 +317,17 @@ class WindowsTray:
                 self.show_icon(add=True)
                 if not self.timer.SetTimer(self.hwnd, 1, 1000, None):
                     raise ctypes.WinError(ctypes.get_last_error())
-                self._network(self.controller.connect)
-                win32gui.PumpMessages()
+                # Qt dispatches both native HWND messages and Quick events on this thread.
+                from PySide6.QtGui import QGuiApplication
+
+                with dpi_aware():
+                    self.app = QGuiApplication.instance() or QGuiApplication(["TermLooper"])
+                    self.app.setQuitOnLastWindowClosed(False)
+                    self._network(self.controller.connect)
+                    self.app.exec()
             finally:
                 cleanup = [
+                    self._cancel_click,
                     self.controller.close,
                     lambda: self.timer.KillTimer(self.hwnd, 1),
                     lambda: win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (self.hwnd, 1)),

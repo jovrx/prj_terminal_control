@@ -9,7 +9,8 @@ import {
   CircleAlert,
   CircleHelp,
   ClipboardList,
-  Command,
+  Layers,
+  Monitor,
   ExternalLink,
   LayoutDashboard,
   LogOut,
@@ -20,7 +21,6 @@ import {
   Settings2,
   ShieldCheck,
   TerminalSquare,
-  Wifi,
   WifiOff,
   X,
 } from 'lucide-vue-next'
@@ -70,13 +70,13 @@ const {
 } = useConsole()
 type View = 'overview' | 'terminals' | 'tasks' | 'task-pool' | 'hooks' | 'channels' | 'settings'
 const navigation = [
-  { key: 'overview' as View, label: '工作台总览', icon: LayoutDashboard },
-  { key: 'terminals' as View, label: '终端管理', icon: TerminalSquare },
-  { key: 'tasks' as View, label: '任务记录', icon: ClipboardList },
-  { key: 'hooks' as View, label: 'Hook 事件历史', icon: Activity },
-  { key: 'task-pool' as View, label: '任务池', icon: ClipboardList },
-  { key: 'channels' as View, label: '渠道', icon: Plug },
-  { key: 'settings' as View, label: '设置', icon: Settings2 },
+  { key: 'overview' as View, label: '工作台总览', short: '总览', icon: LayoutDashboard },
+  { key: 'terminals' as View, label: '终端管理', short: '终端', icon: TerminalSquare },
+  { key: 'tasks' as View, label: '任务记录', short: '记录', icon: ClipboardList },
+  { key: 'hooks' as View, label: 'Hook 事件历史', short: '事件', icon: Activity },
+  { key: 'task-pool' as View, label: '任务池', short: '任务池', icon: Layers },
+  { key: 'channels' as View, label: '渠道', short: '渠道', icon: Plug },
+  { key: 'settings' as View, label: '设置', short: '设置', icon: Settings2 },
 ]
 const initial = (
   window.location.hash === '#feishu-configuration' ? 'channels' : window.location.hash.slice(1)
@@ -92,7 +92,6 @@ const titles = {
   settings: '设置',
 }
 const subtitles = {
-  overview: '所有终端与任务，一目了然。',
   terminals: '按项目组织终端，在项目目录开启独立窗口。',
   tasks: '每个任务的执行过程，都有迹可循。',
   hooks: '按终端查看 Hook 事件与关联任务。',
@@ -197,17 +196,15 @@ function retry() {
           ><img class="brand-icon" src="/assets/termlooper-logo.png" alt="TermLooper Logo" />
           <span>Term<span class="brand-light">Looper</span></span></a
         >
-        <div class="workspace-label">
-          <span class="workspace-initial">L</span>
-          <div><strong>本地工作空间</strong><span>PERSONAL WORKSPACE</span></div>
-          <ChevronRight :size="14" />
-        </div>
         <span class="nav-label">工作空间</span>
         <nav aria-label="主导航">
           <button
             v-for="item in navigation"
             :key="item.key"
             :aria-label="item.label"
+            :title="item.label"
+            :data-short="item.short"
+            :aria-current="view === item.key ? 'page' : undefined"
             :class="{ active: view === item.key }"
             @click="view = item.key"
           >
@@ -219,18 +216,15 @@ function retry() {
           </button>
         </nav>
         <div class="sidebar-bottom">
-          <div class="local-note">
-            <ShieldCheck :size="19" /><strong>运行于你的电脑</strong>
-            <p>终端由你掌控，<br />每一步操作都可追踪。</p>
-          </div>
           <a class="sidebar-link" href="/docs" target="_blank" rel="noopener"
             ><CircleHelp :size="16" />API 文档<ExternalLink :size="13"
           /></a>
           <div class="sidebar-footer">
-            <span class="avatar">L</span>
-            <div><strong>本地操作者</strong><span>Local operator</span></div>
+            <span class="avatar"><Monitor :size="17" /></span>
+            <div><strong>本地操作者</strong><span>本地工作空间</span></div>
             <button
               class="icon-button logout-button"
+              data-short="退出"
               aria-label="退出登录"
               title="退出登录"
               @click="logout()"
@@ -243,27 +237,29 @@ function retry() {
       <div class="main-region">
         <header class="topbar">
           <div class="breadcrumb">
-            工作空间<ChevronRight :size="13" /><span>{{ titles[view] }}</span>
+            <Monitor :size="16" />本地工作空间<ChevronRight :size="13" /><span>{{
+              titles[view]
+            }}</span>
           </div>
           <div class="topbar-right">
-            <ThemePicker :request="request" />
+            <span class="last-sync"
+              ><RefreshCw :size="13" />{{ formatTime(refreshedAt) }} 同步</span
+            >
             <span class="live-connection" :class="{ disconnected: !online }"
               ><span class="live-dot"></span>{{ online ? '服务在线' : '连接异常' }}</span
-            ><span class="topbar-separator"></span
-            ><span class="local-pill"><Command :size="13" />LOCAL</span>
+            >
+            <span class="topbar-separator"></span>
+            <ThemePicker :request="request" />
           </div>
         </header>
         <main class="main-content">
           <div class="page-heading">
             <div>
-              <div class="page-eyebrow">YOUR AGENT WORKSPACE</div>
               <h1>{{ titles[view] }}</h1>
-              <p>{{ subtitles[view] }}</p>
+              <p v-if="view !== 'overview'">{{ subtitles[view] }}</p>
             </div>
             <div class="page-actions">
-              <span class="last-sync"
-                ><RefreshCw :size="12" />{{ formatTime(refreshedAt) }} 同步</span
-              ><ElButton
+              <ElButton
                 v-if="view === 'terminals'"
                 :loading="discovering"
                 :disabled="!online"
@@ -289,47 +285,21 @@ function retry() {
           <template v-if="view === 'overview'">
             <section class="metrics-grid" aria-label="工作台统计">
               <article class="metric-card">
-                <span class="metric-name"
-                  >已发现终端<span class="metric-icon mint"
-                    ><TerminalSquare :size="18" /></span></span
-                ><strong>{{ terminals.length }}<small>个</small></strong>
-                <p><span class="mini-dot green"></span>{{ available.length }} 个空闲可用</p>
+                <span class="metric-icon"><TerminalSquare :size="21" /></span>
+                <span>已发现终端</span><strong>{{ terminals.length }}</strong>
               </article>
               <article class="metric-card">
-                <span class="metric-name"
-                  >正在执行<span class="metric-icon blue"><Activity :size="18" /></span></span
-                ><strong>{{ runningTasks.length }}<small>项</small></strong>
-                <p>最近任务中的活动任务</p>
+                <span class="metric-icon blue"><Activity :size="21" /></span>
+                <span>正在执行</span><strong>{{ runningTasks.length }}</strong>
               </article>
               <article class="metric-card">
-                <span class="metric-name"
-                  >待人工处理<span class="metric-icon sand"><CircleAlert :size="18" /></span></span
-                ><strong>{{ attentionTasks.length }}<small>项</small></strong>
-                <p>{{ attentionTasks.length ? '检查对应窗口以继续' : '当前没有任务需要处理' }}</p>
+                <span class="metric-icon amber"><CircleAlert :size="21" /></span>
+                <span>待人工处理</span><strong>{{ attentionTasks.length }}</strong>
               </article>
               <article class="metric-card">
-                <span class="metric-name"
-                  >已完成任务<span class="metric-icon lilac"><CheckCheck :size="18" /></span></span
-                ><strong>{{ completedTasks.length }}<small>项</small></strong>
-                <p>最近 {{ tasks.length }} 条任务记录</p>
+                <span class="metric-icon green"><CheckCheck :size="21" /></span>
+                <span>已完成任务</span><strong>{{ completedTasks.length }}</strong>
               </article>
-            </section>
-            <section class="workspace-welcome">
-              <div class="welcome-copy">
-                <span class="eyebrow">READY WHEN YOU ARE</span>
-                <h2>你的 Agent，准备好协作。</h2>
-                <p>选择一个已就绪的终端，下发任务并持续追踪执行进展。</p>
-                <button class="text-action" @click="view = 'terminals'">
-                  管理所有终端 <ArrowRight :size="15" />
-                </button>
-              </div>
-              <div class="welcome-terminal" aria-hidden="true">
-                <div class="welcome-terminal-bar">
-                  <i></i><i></i><i></i><span>workspace</span><TerminalSquare :size="12" />
-                </div>
-                <p><span>❯</span> connect your agents<span class="terminal-cursor"></span></p>
-                <small><ShieldCheck :size="12" /> 本地执行，始终由你掌控</small>
-              </div>
             </section>
             <div v-if="attentionTasks.length" class="attention-strip">
               <CircleAlert :size="18" /><span
@@ -339,16 +309,16 @@ function retry() {
                 查看任务 <ArrowUpRight :size="14" />
               </button>
             </div>
-            <section class="terminal-section">
+            <section class="panel terminal-section">
               <div class="section-heading">
-                <div>
-                  <h2>
-                    终端窗口 <span class="count-pill">{{ terminals.length }}</span>
-                  </h2>
-                  <p>每个窗口，一个独立的 Agent 工作空间</p>
-                </div>
-                <button class="text-action muted-action" @click="view = 'terminals'">
-                  查看全部 <ArrowRight :size="14" />
+                <h2>
+                  终端窗口
+                  <span v-if="terminals.length && online" class="section-meta"
+                    >{{ available.length }} / {{ terminals.length }} 空闲可用</span
+                  >
+                </h2>
+                <button class="text-action" @click="view = 'terminals'">
+                  管理所有终端 <ArrowRight :size="15" />
                 </button>
               </div>
               <div v-if="terminals.length" class="terminal-grid">
@@ -363,7 +333,7 @@ function retry() {
                   @inspect="inspect"
                 />
               </div>
-              <div v-else class="panel empty-state">
+              <div v-else class="empty-state">
                 <span class="empty-icon"><TerminalSquare :size="30" /></span>
                 <h3>还没有发现终端窗口</h3>
                 <p>打开独立的 Windows Terminal 窗口，控制台会自动发现。</p>
@@ -374,11 +344,10 @@ function retry() {
             </section>
             <section class="panel recent-tasks">
               <div class="section-heading">
-                <div>
-                  <h2>最近任务</h2>
-                  <p>从接收到完成，跟踪每一步进展</p>
-                </div>
-                <button class="text-action muted-action" @click="view = 'tasks'">
+                <h2>
+                  最近任务 <span class="section-meta">{{ tasks.length }} 条记录</span>
+                </h2>
+                <button class="text-action" @click="view = 'tasks'">
                   全部记录 <ArrowRight :size="14" />
                 </button>
               </div>

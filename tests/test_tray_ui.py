@@ -79,49 +79,129 @@ def test_dpi_context_restores_the_calling_thread_even_after_failure():
 @pytest.mark.parametrize(
     "theme", ["termlooper", "light", "dark", "blue", "purple", "sand", "system"]
 )
-def test_native_popup_draws_and_dismisses_without_running_a_command(caplog, monkeypatch, theme):
-    import uuid
+def test_rounded_popup_draws_and_dismisses_without_running_a_command(caplog, theme):
     from types import SimpleNamespace
 
-    import win32api
-    import win32gui
+    from PySide6.QtGui import QGuiApplication
 
     from terminal_agent.tray import TrayStatus
     from terminal_agent.tray_windows import WindowsTray
 
+    app = QGuiApplication.instance() or QGuiApplication([])
     controller = SimpleNamespace(snapshot=lambda: TrayStatus("running", True), theme=lambda: theme)
     icon = WindowsTray(controller)
-    # Windows only grants foreground activation after user input (absent in this test).
-    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda _: None)
-    name = "TrayMenuTest" + uuid.uuid4().hex
-    window_class = win32gui.WNDCLASS()
-    window_class.hInstance = win32api.GetModuleHandle(None)
-    window_class.lpszClassName = name
-    window_class.lpfnWndProc = icon.message
-    win32gui.RegisterClass(window_class)
-    icon.hwnd = win32gui.CreateWindow(name, name, 0, 0, 0, 0, 0, 0, 0, window_class.hInstance, None)
-    script = """
-import sys, time, win32con, win32gui
-deadline = time.monotonic() + 20
-while time.monotonic() < deadline:
-    menu = win32gui.FindWindow("#32768", None)
-    if menu:
-        time.sleep(0.3)
-        win32gui.PostMessage(int(sys.argv[1]), win32con.WM_CANCELMODE, 0, 0)
-        break
-    time.sleep(0.02)
-"""
-    worker = subprocess.Popen(
-        [sys.executable, "-c", script, str(icon.hwnd)], creationflags=subprocess.CREATE_NO_WINDOW
-    )
     try:
         icon.popup()
-        worker.wait(timeout=5)
-        assert icon.menu_style is None
+        app.processEvents()
+        assert icon.menu_popup is not None
+        assert icon.menu_popup.isVisible()
+        assert icon.menu_popup.width() == 304
+        assert icon.menu_popup.height() >= 200
+        icon.menu_popup.hide()
+        app.processEvents()
+        assert not icon.menu_popup.isVisible()
         assert "Tray message failed" not in caplog.text
     finally:
-        if worker.poll() is None:
-            worker.kill()
-            worker.wait(timeout=5)
-        win32gui.DestroyWindow(icon.hwnd)
-        win32gui.UnregisterClass(name, window_class.hInstance)
+        if icon.menu_popup:
+            icon.menu_popup.hide()
+
+
+def test_tray_menu_and_badge_reflect_status(monkeypatch):
+    from types import SimpleNamespace
+
+    import win32gui
+
+    from terminal_agent.tray import TrayCounts, TrayStatus
+    from terminal_agent.tray_windows import WindowsTray
+
+    state = TrayStatus(
+        "running", True, counts=TrayCounts(terminals=6, available=4, running=2, attention=0)
+    )
+    tray = WindowsTray(SimpleNamespace(snapshot=lambda: state))
+    notes = []
+    monkeypatch.setattr(win32gui, "Shell_NotifyIcon", lambda _, data: notes.append(data))
+    try:
+        tray.show_icon(add=True)
+        assert "执行中 2" in notes[-1][-1]
+        assert tray.RETRY not in dict(tray.menu_items())
+        state = TrayStatus("error", True)
+        tray.show_icon()
+        assert notes[-1][-2] != notes[0][-2]
+        assert "执行中" not in notes[-1][-1]
+        assert tray.RETRY in dict(tray.menu_items())
+    finally:
+        if tray.icon:
+            win32gui.DestroyIcon(tray.icon)
+
+
+def test_double_click_cancels_panel_and_consumes_trailing_mouse_up():
+    from types import SimpleNamespace
+
+    import win32con
+
+    from terminal_agent.tray_windows import WindowsTray
+
+    actions = []
+    tray = WindowsTray(None)
+    tray.timer = SimpleNamespace(SetTimer=lambda *_: 1, KillTimer=lambda *_: True)
+    tray.show_panel = lambda: actions.append("panel")
+    tray.command = actions.append
+    for event in (
+        win32con.WM_LBUTTONDOWN,
+        win32con.WM_LBUTTONUP,
+        win32con.WM_LBUTTONDBLCLK,
+        win32con.WM_LBUTTONUP,
+    ):
+        tray.message(0, tray.tray_message, 0, event)
+    tray.message(0, win32con.WM_TIMER, tray.CLICK_TIMER, 0)
+    assert actions == [tray.OPEN]
+    tray.message(0, tray.tray_message, 0, win32con.WM_LBUTTONDOWN)
+    tray.message(0, tray.tray_message, 0, win32con.WM_LBUTTONUP)
+    tray.message(0, win32con.WM_TIMER, tray.CLICK_TIMER, 0)
+    assert actions == [tray.OPEN, "panel"]
+
+
+def test_panel_renders_live_data_actions_and_escape_in_own_ui_loop():
+    # Keep the Qt application and native tray event loop isolated from other UI tests.
+    script = """
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
+from terminal_agent.tray import TrayCounts, TrayStatus
+from terminal_agent.tray_panel import TrayPanel
+app = QGuiApplication([])
+app.setQuitOnLastWindowClosed(False)
+commands = []
+panel = TrayPanel(commands.append)
+counts = TrayCounts(terminals=3, available=1, running=1, attention=1)
+state = TrayStatus('running', True, counts=counts)
+anchor = app.primaryScreen().availableGeometry().bottomRight()
+panel.present(state, 'termlooper', anchor)
+QTest.qWait(180)
+assert panel.isVisible() and not panel.grabWindow().isNull()
+assert panel.screen().availableGeometry().contains(panel.geometry())
+QTest.mouseClick(panel, Qt.LeftButton, pos=QPoint(130, 170))
+assert commands == ['tasks'] and not panel.isVisible(), commands
+panel.present(state, 'light', anchor)
+panel.refresh(TrayStatus('error', False), 'light')
+QTest.qWait(80)
+assert panel.rootObject().property('stateData')['running'] == '—'
+QTest.keyClick(panel, Qt.Key_Escape)
+assert not panel.isVisible()
+for action, point in [('open', (130, 225)), ('logs', (55, 270)), ('status', (275, 270))]:
+    panel.present(state, 'termlooper', anchor)
+    QTest.qWait(50)
+    QTest.mouseClick(panel, Qt.LeftButton, pos=QPoint(*point))
+    assert commands[-1] == action and not panel.isVisible(), commands
+panel.present(TrayStatus('error', False), 'dark', anchor)
+QTest.qWait(50)
+QTest.mouseClick(panel, Qt.LeftButton, pos=QPoint(130, 170))
+assert commands[-1] == 'retry' and not panel.isVisible()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        timeout=30,
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")

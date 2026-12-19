@@ -11,6 +11,7 @@ dependencies = [
   "fastapi>=0.116,<0.117", "uvicorn>=0.35,<1", "httpx>=0.28,<1",
   "pydantic>=2.9,<3",
   "psutil>=7,<8", "cryptography>=44",
+  "PySide6-Essentials>=6.8,<7; sys_platform == 'win32'",
   "pywin32>=308; sys_platform == 'win32'",
   "pywinauto>=0.6.9,<0.7; sys_platform == 'win32'",
   "Pillow>=11,<13",
@@ -35,7 +36,7 @@ terminal-agent-tray = "terminal_agent.tray:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-terminal_agent = ["web/*", "web/assets/*", "assets/*.ico", "assets/*.json"]
+terminal_agent = ["web/*", "web/assets/*", "assets/*.ico", "assets/*.json", "assets/*.qml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
