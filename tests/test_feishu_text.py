@@ -28,6 +28,23 @@ def recorder():
     ), texts, cards
 
 
+def output_cards(sent):
+    return [item for item in sent if item[2].startswith("terminal-text:")]
+
+
+def card_markdown(content):
+    return next(
+        element["content"]
+        for element in content["body"]["elements"]
+        if element.get("tag") == "markdown"
+    )
+
+
+def unbox(markdown):
+    lines = markdown.splitlines()
+    return "\n".join(lines[1:-1])
+
+
 def test_text_callback_only_enqueues_without_creating_task(cards_context):
     store, _, _, _, outgoing = cards_context
     payload = request_text(cards_context)
@@ -53,11 +70,14 @@ def test_text_delivery_preserves_long_unicode_output_and_query_links(cards_conte
 
     cards.deliver_terminal_text(settings, payload, notifier, SimpleNamespace(capture=capture))
     assert len(captures) == 1
-    assert texts[0][1].startswith("当前终端文字")
-    assert "".join(item[1] for item in texts[1:]) == text
-    assert all(len(item[1]) <= 4000 for item in texts)
-    assert len({item[2] for item in texts}) == len(texts)
-    links = [b["behaviors"][0] for b in buttons(sent[0][1])]
+    cards_sent = output_cards(sent)
+    assert not texts
+    assert "终端文字" in cards_sent[0][1]["header"]["title"]["content"]
+    assert "".join(unbox(card_markdown(item[1])) for item in cards_sent) == text
+    assert all(card_markdown(item[1]).startswith("```text\n") for item in cards_sent)
+    assert len({item[2] for item in cards_sent}) == len(cards_sent)
+    link_card = next(item for item in sent if item[2].startswith("terminal-text-links:"))
+    links = [b["behaviors"][0] for b in buttons(link_card[1])]
     assert links == [
         {"type": "open_url", "default_url": url},
         {"type": "open_url", "default_url": nested},
@@ -131,9 +151,9 @@ def test_completed_result_offers_current_text_without_changing_task(cards_contex
         settings, outgoing[-1][2], notifier,
         SimpleNamespace(capture=lambda _: Screen(text="current output")),
     )
-    assert texts[-1][1] == "current output"
-    assert "当前" in texts[0][1]
-    assert not sent
+    assert not texts
+    assert unbox(card_markdown(output_cards(sent)[0][1])) == "current output"
+    assert "当前" in output_cards(sent)[0][1]["body"]["elements"][0]["text"]["content"]
     assert store.get_task(task["task_id"])["status"] == "COMPLETED"
 
 
@@ -182,8 +202,10 @@ def test_link_card_limits_buttons_and_keeps_all_urls_in_text(cards_context):
         settings, payload, notifier,
         SimpleNamespace(capture=lambda _: Screen(text="\n".join(urls))),
     )
-    assert texts[-1][1] == "\n".join(urls)
-    assert len(buttons(sent[0][1])) == 10
+    assert not texts
+    assert unbox(card_markdown(output_cards(sent)[0][1])) == "\n".join(urls)
+    link_card = next(item for item in sent if item[2].startswith("terminal-text-links:"))
+    assert len(buttons(link_card[1])) == 10
 
 
 def test_legacy_native_command_can_read_text_after_recognition_reset(cards_context):
@@ -197,12 +219,13 @@ def test_legacy_native_command_can_read_text_after_recognition_reset(cards_conte
     content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"])
     store.observation(target, Observation(Agent.UNKNOWN, ScreenState.UNKNOWN, 0, "reset"))
     click(cards, settings, content, "查看文字")
-    notifier, texts, _ = recorder()
+    notifier, texts, sent = recorder()
     cards.deliver_terminal_text(
         settings, outgoing[-1][2], notifier,
         SimpleNamespace(capture=lambda _: Screen(text="native command output")),
     )
-    assert texts[-1][1] == "native command output"
+    assert not texts
+    assert unbox(card_markdown(output_cards(sent)[0][1])) == "native command output"
     assert store.get_task(task["task_id"])["status"] == "COMMAND_SENT"
 
 

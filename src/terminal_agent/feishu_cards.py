@@ -100,6 +100,10 @@ def text_block(text, *, muted=False):
     return {"tag": "div", "text": content}
 
 
+def markdown_block(content):
+    return {"tag": "markdown", "content": content}
+
+
 def card(title, elements, color="blue"):
     return {
         "schema": "2.0",
@@ -130,6 +134,16 @@ def terminal_links(text):
         except ValueError:
             continue
     return links
+
+
+def _markdown_code_block(text, language="text"):
+    longest_fence = max((len(match.group()) for match in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(3, longest_fence + 1)
+    return f"{fence}{language}\n{text}\n{fence}"
+
+
+def _terminal_text_chunks(text, limit=4000):
+    return [text[index:index + limit] for index in range(0, len(text), limit)] or [""]
 
 
 def collapsed(title, elements, *, expanded=False):
@@ -2239,18 +2253,28 @@ class FeishuCards:
             if not text.strip():
                 raise Conflict("当前未读到终端文字，请使用「查看截图」。")
             request_id = payload["request_id"]
-            notifier.send_text(
-                context["chat_id"],
-                "当前终端文字（终端当前保留的内容，非历史任务快照）\n"
-                + self._terminal_project_text(context["terminal_id"]),
-                uuid="terminal-text:" + request_id + ":header",
-            )
-            # Keep even four-byte Unicode comfortably within Feishu's text message limit.
-            for index, start in enumerate(range(0, len(text), 4000)):
+            chunks = _terminal_text_chunks(text)
+            terminal_name = self._terminal_name(target)
+            agent_name = AGENTS.get(context.get("agent"), "未识别")
+            for index, chunk in enumerate(chunks, 1):
                 if not authorized():
                     return
-                notifier.send_text(
-                    context["chat_id"], text[start:start + 4000],
+                segment = f"{index}/{len(chunks)}" if len(chunks) > 1 else "当前结果"
+                notifier.send_card(
+                    context["chat_id"],
+                    card(
+                        f"终端文字 · {segment}",
+                        [
+                            text_block(
+                                "当前终端保留的内容（非历史任务快照）\n"
+                                f"{self._terminal_project_text(context['terminal_id'])}\n"
+                                f"终端：{terminal_name} · Agent：{agent_name}",
+                                muted=True,
+                            ),
+                            markdown_block(_markdown_code_block(chunk)),
+                        ],
+                        "green",
+                    ),
                     uuid=f"terminal-text:{request_id}:{index}",
                 )
             links = terminal_links(text)

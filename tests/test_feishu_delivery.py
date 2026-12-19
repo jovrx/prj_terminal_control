@@ -455,7 +455,7 @@ def test_terminal_text_uses_worker_and_coalesces_separately_from_screenshots(
         return Screen(text="queued text")
 
     runtime.manager.backend = SimpleNamespace(capture=capture)
-    monkeypatch.setattr(runtime.notifier, "send_text", lambda *a, **kw: sent.append(a))
+    monkeypatch.setattr(runtime.notifier, "send_card", lambda *a, **kw: sent.append(a))
     monkeypatch.setattr(runtime.cards, "deliver_screenshot", lambda *a: screenshots.append(a))
     monkeypatch.setattr(runtime.cards, "flush_results", lambda *args: None)
     for index in range(3):
@@ -468,7 +468,11 @@ def test_terminal_text_uses_worker_and_coalesces_separately_from_screenshots(
     assert runtime.replies.qsize() == 2
     runtime.flush()
     assert len(captured) == 1
-    assert sent[-1] == ("oc_private", "queued text")
+    assert sent[-1][0] == "oc_private"
+    assert any(
+        element.get("tag") == "markdown" and element["content"] == "```text\nqueued text\n```"
+        for element in sent[-1][1]["body"]["elements"]
+    )
     assert not screenshots
     runtime.flush()
     assert len(screenshots) == 1
