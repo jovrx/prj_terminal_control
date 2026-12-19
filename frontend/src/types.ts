@@ -135,8 +135,18 @@ export interface Task {
   recovery_attempts?: number
   summary: string
   result_summary: string
+  result_text?: {
+    text: string
+    source: 'terminal_diff' | 'legacy_summary'
+    truncated: boolean | null
+  } | null
+  result_display?: {
+    language: 'text' | 'json'
+    formatted: string | null
+    preview: string
+  }
   completion_source?: 'hook' | 'keyword' | 'manual' | ''
-  screenshot_status: 'not_captured' | 'captured' | 'failed'
+  screenshot_status: 'not_captured' | 'captured' | 'failed' | 'pruned'
   screenshot_at: string | null
   screenshot_error: string
   error: string

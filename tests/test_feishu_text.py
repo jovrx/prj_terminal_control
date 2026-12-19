@@ -3,10 +3,14 @@
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
-from terminal_agent.feishu_cards import terminal_links
+from terminal_agent.api import create_app
+from terminal_agent.config import Settings
+from terminal_agent.feishu_cards import FeishuCards, terminal_links
+from terminal_agent.feishu_chat import FeishuChat
 from terminal_agent.models import Agent, Observation, Screen, ScreenState, Status, TaskRequest
-from terminal_agent.storage import Conflict
+from terminal_agent.storage import TASK_RESULT_TEXT_LIMIT, Conflict, Store
 
 from .test_feishu_cards import buttons, click
 from .test_feishu_cards import cards_context as cards_context
@@ -15,7 +19,7 @@ from .test_feishu_cards import cards_context as cards_context
 def request_text(fixture):
     store, target, settings, cards, outgoing = fixture
     workspace = cards._workspace(settings, "ou_owner", "oc_private", store.get_terminal(target))
-    result = click(cards, settings, workspace, "查看文字", form="")
+    result = click(cards, settings, workspace, "查看当前终端文字", form="")
     assert result["toast"]["type"] == "success"
     return outgoing[-1][2]
 
@@ -135,26 +139,103 @@ def test_text_read_rejects_changed_terminal_without_capture(cards_context):
     assert "身份已变化" in texts[0][1]
 
 
-@pytest.mark.parametrize("image_key", ["", "img_saved"])
-def test_completed_result_offers_current_text_without_changing_task(cards_context, image_key):
+@pytest.mark.parametrize(("image_key", "is_json"), [("", False), ("img_saved", True)])
+def test_completed_result_uses_same_saved_text_in_feishu_and_web_after_restart(
+    cards_context, image_key, is_json, tmp_path,
+):
+    store, target, settings, cards, outgoing = cards_context
+    origin = {"app_id": settings.app_id, "user_id": "ou_owner", "chat_id": "oc_private"}
+    task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="first task"),
+        feishu_origin=origin,
+    )
+    for status in (Status.LOCATING, Status.READY, Status.SENDING):
+        store.transition(task["task_id"], status, "fixture")
+    result = (
+        '{"passed":32,"detail":"**全部通过**"}'
+        if is_json
+        else "首个任务结果\n    保留缩进\n" * 950 + "首个任务完成"
+    )
+    store.transition(task["task_id"], Status.COMPLETED, "fixture", result_text=result)
+    content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"], image_key)
+    next_task, _ = store.create_task(
+        TaskRequest(agent="codex", terminal_id=target, instruction="second task"),
+        feishu_origin=origin,
+    )
+    for status in (Status.LOCATING, Status.READY, Status.SENDING):
+        store.transition(next_task["task_id"], status, "fixture")
+    store.transition(
+        next_task["task_id"], Status.COMPLETED, "fixture", result_text="第二个任务结果",
+    )
+    store.sync_windows([])
+
+    runtime = Settings(database_path=str(tmp_path / "cards.db"), api_token="local-test-token")
+    reopened = Store(runtime.database_path)
+    try:
+        chat = FeishuChat(reopened, lambda *args: outgoing.append(args), lambda: 0.9)
+        restarted_cards = FeishuCards(chat, lambda *args: outgoing.append(args))
+        assert click(
+            restarted_cards, settings, content, "查看任务结果",
+        )["toast"]["type"] == "success"
+        notifier, texts, sent = recorder()
+        restarted_cards.deliver_terminal_text(settings, outgoing[-1][2], notifier, object())
+        assert not texts
+        with TestClient(create_app(runtime, store=reopened, background=False)) as client:
+            url = f"/api/tasks/{task['task_id']}"
+            assert client.get(url).status_code == 401
+            response = client.get(url, headers={"Authorization": "Bearer local-test-token"})
+        assert response.status_code == 200
+        assert response.json()["result_text"] == {
+            "text": result[-TASK_RESULT_TEXT_LIMIT:],
+            "source": "terminal_diff",
+            "truncated": not is_json,
+        }
+        display = response.json()["result_display"]
+        if is_json:
+            assert display["language"] == "json"
+            assert not display["preview"]
+            markdown = card_markdown(sent[0][1])
+            assert markdown.startswith("```json\n")
+            assert unbox(markdown) == display["formatted"]
+            assert '  "detail": "**全部通过**"' in display["formatted"]
+        else:
+            assert "已保存最后" in sent[0][1]["body"]["elements"][0]["text"]["content"]
+            assert unbox(card_markdown(sent[0][1])) == display["preview"]
+            panels = [item[1]["body"]["elements"][-1] for item in output_cards(sent)]
+            assert len(panels) > 1
+            assert all(panel["tag"] == "collapsible_panel" and not panel["expanded"]
+                       for panel in panels)
+            assert "".join(unbox(panel["elements"][0]["content"]) for panel in panels) == (
+                response.json()["result_text"]["text"]
+            )
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("summary", ["", "旧任务摘要"])
+def test_old_result_button_reads_summary_or_reports_missing_snapshot(cards_context, summary):
     store, target, settings, cards, outgoing = cards_context
     task, _ = store.create_task(
         TaskRequest(agent="codex", terminal_id=target, instruction="test"),
         feishu_origin={"app_id": settings.app_id, "user_id": "ou_owner", "chat_id": "oc_private"},
     )
-    for status in (Status.LOCATING, Status.READY, Status.SENDING, Status.COMPLETED):
+    for status in (Status.LOCATING, Status.READY, Status.SENDING):
         store.transition(task["task_id"], status, "fixture")
-    content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"], image_key)
+    store.transition(task["task_id"], Status.COMPLETED, "fixture", result_summary=summary)
+    content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"])
+    old_button = next(b for b in buttons(content) if b["text"]["content"] == "查看任务结果")
+    old_button["text"]["content"] = "查看文字"
     click(cards, settings, content, "查看文字")
     notifier, texts, sent = recorder()
-    cards.deliver_terminal_text(
-        settings, outgoing[-1][2], notifier,
-        SimpleNamespace(capture=lambda _: Screen(text="current output")),
-    )
-    assert not texts
-    assert unbox(card_markdown(output_cards(sent)[0][1])) == "current output"
-    assert "当前" in output_cards(sent)[0][1]["body"]["elements"][0]["text"]["content"]
-    assert store.get_task(task["task_id"])["status"] == "COMPLETED"
+    if summary:
+        cards.deliver_terminal_text(settings, outgoing[-1][2], notifier, object())
+        assert not texts
+        assert unbox(card_markdown(sent[0][1])) == summary
+        assert "历史记录仅保存了文字摘要" in sent[0][1]["body"]["elements"][0]["text"]["content"]
+    else:
+        with pytest.raises(Conflict, match="没有已保存的文字结果"):
+            cards.deliver_terminal_text(settings, outgoing[-1][2], notifier, object())
+        assert texts and not sent
 
 
 def test_text_checks_task_route_before_capture(cards_context):
@@ -218,7 +299,7 @@ def test_legacy_native_command_can_read_text_after_recognition_reset(cards_conte
         store.transition(task["task_id"], status, "legacy fixture")
     content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"])
     store.observation(target, Observation(Agent.UNKNOWN, ScreenState.UNKNOWN, 0, "reset"))
-    click(cards, settings, content, "查看文字")
+    click(cards, settings, content, "查看当前终端文字")
     notifier, texts, sent = recorder()
     cards.deliver_terminal_text(
         settings, outgoing[-1][2], notifier,

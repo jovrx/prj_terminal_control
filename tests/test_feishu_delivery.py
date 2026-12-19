@@ -460,7 +460,7 @@ def test_terminal_text_uses_worker_and_coalesces_separately_from_screenshots(
     monkeypatch.setattr(runtime.cards, "flush_results", lambda *args: None)
     for index in range(3):
         response = click(
-            runtime.cards, runtime.settings, workspace, "查看文字", event_id=f"text-{index}"
+            runtime.cards, runtime.settings, workspace, "查看当前终端文字", event_id=f"text-{index}"
         )
         assert response["toast"]["type"] == "success"
     click(runtime.cards, runtime.settings, workspace, "查看截图", event_id="shot")
@@ -477,5 +477,5 @@ def test_terminal_text_uses_worker_and_coalesces_separately_from_screenshots(
     runtime.flush()
     assert len(screenshots) == 1
     assert not runtime.pending_reads
-    click(runtime.cards, runtime.settings, workspace, "查看文字", event_id="text-again")
+    click(runtime.cards, runtime.settings, workspace, "查看当前终端文字", event_id="text-again")
     assert runtime.replies.qsize() == 1

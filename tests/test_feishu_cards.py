@@ -1106,7 +1106,7 @@ def test_completed_result_card_displays_screenshot_and_followup_actions(
         "preview": True, "scale_type": "fit_horizontal",
     }
     assert [b["text"]["content"] for b in buttons(content)] == [
-        "截取最近3屏", "新任务", "查看文字",
+        "截取最近3屏", "新任务", "查看任务结果",
     ]
     assert "完成四项优化" not in json.dumps(content, ensure_ascii=False)
     assert store.get_task(task_id)["result_summary"] == "完成四项优化\n168 项测试通过"

@@ -100,6 +100,8 @@ def input_screen_safe(screen):
 
 
 class WindowsBackend:
+    supports_parallel_capture = True
+
     def __init__(self, uia_timeout=10, paste_settle=0.5):
         self.uia_timeout = uia_timeout
         self.paste_settle = paste_settle
@@ -289,6 +291,7 @@ class WindowsBackend:
                 title=window.title,
                 readable=False,
                 capture_error=f"UIA capture timed out after {self.uia_timeout:g}s",
+                capture_timed_out=True,
             )
         except (subprocess.SubprocessError, ValueError, TypeError):
             return Screen(title=window.title, readable=False, capture_error="UIA probe failed")

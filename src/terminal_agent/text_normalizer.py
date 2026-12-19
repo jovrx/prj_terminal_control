@@ -8,6 +8,7 @@ and produces plain text suitable for result summaries and chat channels.
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -28,6 +29,13 @@ class NormalizedText:
     control_characters: int = 0
 
 
+@dataclass(frozen=True)
+class ResultPresentation:
+    text: str
+    language: str = "text"
+    preview: str = ""
+
+
 _PROTOCOL_TAG = re.compile(
     r"^\s*</?(?:analysis|thinking|tool_call|tool_result|function_call|function_result)\s*>\s*$",
     re.IGNORECASE,
@@ -40,6 +48,8 @@ _CODE_FENCE = re.compile(r"^\s*```(?:[A-Za-z0-9_+.-]+)?\s*$")
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
 _ITALIC = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.IGNORECASE | re.DOTALL)
+_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s{}\[\],:"]+')
 
 
 def _finish_line(lines, line):
@@ -171,10 +181,68 @@ def normalize_terminal_text(value: str) -> NormalizedText:
     return NormalizedText("\n".join(lines), ansi_sequences, control_characters)
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-JSON constant: {value}")
+
+
+def _is_json_document(text: str) -> bool:
+    if not text.lstrip().startswith(("{", "[")):
+        return False
+    try:
+        json.loads(text, parse_int=str, parse_float=str, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _indent_json(text: str) -> str:
+    """Change whitespace between tokens without rewriting keys, strings or numbers."""
+    parts = []
+    depth = length = 0
+    limit = max(16000, len(text))
+    previous = ""
+    for match in _JSON_TOKEN.finditer(text):
+        token = match[0]
+        prefix = ""
+        if token in ("}", "]"):
+            depth -= 1
+            if previous not in ("{", "["):
+                prefix = "\n" + "  " * depth
+        elif previous in ("{", "[", ","):
+            prefix = "\n" + "  " * depth
+        elif previous == ":":
+            prefix = " "
+        length += len(prefix) + len(token)
+        if length > limit:
+            return text
+        parts.extend((prefix, token))
+        if token in ("{", "["):
+            depth += 1
+        previous = token
+    return "".join(parts)
+
+
+def present_result_text(text: str, *, truncated: bool | None = False) -> ResultPresentation:
+    language = "text"
+    if not truncated and _is_json_document(text):
+        text = _indent_json(text)
+        language = "json"
+    lines = text.split("\n", 8)
+    preview = "\n".join(lines[:8])[:600].rstrip() if len(lines) > 8 or len(text) > 600 else ""
+    return ResultPresentation(text, language, preview)
+
+
 def clean_result_text(value: str) -> str:
     """Return readable plain text for task summaries and chat messages."""
 
-    normalized = _PROTOCOL_BLOCK.sub("", normalize_terminal_text(value).text)
+    normalized = normalize_terminal_text(value).text
+    candidate = normalized.strip()
+    if fence := _JSON_FENCE.fullmatch(candidate):
+        candidate = fence[1].strip()
+    if _is_json_document(candidate):
+        return candidate
+
+    normalized = _PROTOCOL_BLOCK.sub("", normalized)
     output: list[str] = []
     for line in normalized.splitlines():
         if _PROTOCOL_TAG.fullmatch(line):

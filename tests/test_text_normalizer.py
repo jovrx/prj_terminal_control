@@ -1,4 +1,9 @@
-from terminal_agent.text_normalizer import clean_result_text, decode_bytes, normalize_terminal_text
+from terminal_agent.text_normalizer import (
+    clean_result_text,
+    decode_bytes,
+    normalize_terminal_text,
+    present_result_text,
+)
 
 
 def test_normalize_removes_vt_color_and_osc_hyperlink_sequences():
@@ -28,3 +33,33 @@ def test_decode_bytes_prefers_valid_utf8_and_supports_gb18030():
     assert decoded.text == "中文"
     assert decoded.encoding == "gb18030"
     assert decoded.replacement_chars == 0
+
+
+def test_complete_json_keeps_literal_markup_numbers_duplicate_keys_and_escapes():
+    raw = (
+        r'{"value":9007199254740993,"value":1e+400,'
+        r'"text":"**[file](path)** <analysis>x</analysis> \u4e2d","items":[[],{}]}'
+    )
+    assert clean_result_text(f"```json\n{raw}\n```") == raw
+    display = present_result_text(raw)
+    assert display.language == "json"
+    assert display.text == "\n".join([
+        "{",
+        '  "value": 9007199254740993,',
+        '  "value": 1e+400,',
+        r'  "text": "**[file](path)** <analysis>x</analysis> \u4e2d",',
+        '  "items": [',
+        "    [],",
+        "    {}",
+        "  ]",
+        "}",
+    ])
+
+
+def test_result_preview_keeps_logs_literal_and_omits_remaining_lines():
+    raw = "开始\n" + "\n".join(f"    步骤 {number}" for number in range(12))
+    display = present_result_text(raw)
+    assert display.text == raw and display.language == "text"
+    assert display.preview == "\n".join(raw.splitlines()[:8])
+    assert present_result_text('{"value":NaN}').language == "text"
+    assert present_result_text('{"value":1}', truncated=True).language == "text"

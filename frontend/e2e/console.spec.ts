@@ -994,7 +994,7 @@ test('unknown terminal cannot receive a task', async ({ page }) => {
 })
 
 for (const scenario of [
-  { status: 'RUNNING', result: '', message: '任务尚未完成，确认完成后将在这里显示结果摘要。' },
+  { status: 'RUNNING', result: '', message: '任务结束后，可在这里查看已保存的文字结果。' },
   {
     status: 'COMMAND_SENT',
     result: '',
@@ -1003,18 +1003,40 @@ for (const scenario of [
   {
     status: 'NEEDS_MANUAL_CHECK',
     result: '',
-    message: '任务已停止跟踪，未保存执行结果摘要。请到对应终端查看实际输出。',
+    message: '此任务没有已保存的文字结果。',
   },
   {
     status: 'COMPLETED',
     result: '',
-    message: '任务已完成，但未提取到可展示的结果摘要。请到对应终端查看完整输出。',
+    message: '此任务没有已保存的文字结果。',
   },
-  { status: 'COMPLETED', result: '已修复登录问题，回归测试通过。', message: '' },
+  { status: 'COMPLETED', result: '已修复登录问题，回归测试通过。', legacy: true, message: '' },
+  {
+    status: 'COMPLETED',
+    result: '运行测试\n    32 项通过',
+    preview: '运行测试',
+    truncated: true,
+    message: '',
+  },
+  {
+    status: 'COMPLETED',
+    result: '{"passed":32}',
+    formatted: '{\n  "passed": 32\n}',
+    message: '',
+  },
 ]) {
-  test(`task result section explains missing output: ${scenario.status} ${!!scenario.result}`, async ({
+  test(`task result section: ${scenario.status} ${scenario.result || 'missing'}`, async ({
     page,
   }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async (text: string) => {
+            document.body.dataset.copiedResult = text
+          },
+        },
+      })
+    })
     const api = await backend(page)
     api.tasks.push({
       task_id: 'task-test',
@@ -1032,7 +1054,21 @@ for (const scenario of [
       duration_seconds: scenario.status === 'RUNNING' ? null : 60,
       time_basis: 'observed_running',
       summary: '',
-      result_summary: scenario.result,
+      result_summary: scenario.legacy ? scenario.result : '',
+      result_text: scenario.result
+        ? {
+            text: scenario.result,
+            source: scenario.legacy ? 'legacy_summary' : 'terminal_diff',
+            truncated: scenario.legacy ? null : Boolean(scenario.truncated),
+          }
+        : null,
+      result_display: scenario.result
+        ? {
+            language: scenario.formatted ? 'json' : 'text',
+            formatted: scenario.formatted ?? null,
+            preview: scenario.preview ?? '',
+          }
+        : undefined,
       error: '',
     })
     await login(page)
@@ -1040,8 +1076,23 @@ for (const scenario of [
     const drawer = page.getByRole('dialog', { name: '任务详情' })
     await expect(drawer.getByRole('heading', { name: '完成时的终端截图' })).toBeVisible()
     if (scenario.result) {
-      await drawer.getByText('文字摘要（补充）', { exact: true }).click()
-      await expect(drawer.locator('.result-text')).toHaveText(scenario.result)
+      await expect(
+        drawer.getByRole('heading', { name: scenario.legacy ? '历史文字摘要' : '任务文字结果' }),
+      ).toBeVisible()
+      const result = drawer.locator('.result-text:not(.result-preview)')
+      if (scenario.preview) {
+        await expect(drawer.locator('.result-preview')).toHaveText(scenario.preview)
+        await expect(result).not.toBeVisible()
+        await drawer.getByText('展开已保存的文字').click()
+      }
+      await expect(result).toBeVisible()
+      expect(await result.textContent()).toBe(scenario.formatted ?? scenario.result)
+      if (scenario.formatted) {
+        await drawer.getByRole('button', { name: '复制文字' }).click()
+        await expect(page.locator('body')).toHaveAttribute('data-copied-result', scenario.result)
+      }
+      if (scenario.truncated)
+        await expect(drawer.getByText('已保存最后 12,000 个字符')).toBeVisible()
     } else {
       await expect(drawer.getByText(scenario.message, { exact: true })).toBeVisible()
       await expect(drawer.locator('.result-text')).toHaveCount(0)
@@ -1204,6 +1255,78 @@ test('channels menu separates Feishu from runtime settings and survives reload',
   await expect(page.getByRole('heading', { name: '渠道', exact: true })).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(page.getByRole('tab', { name: '飞书', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+})
+
+test('settings shows sampling and lets users back up and review screenshot cleanup', async ({
+  page,
+}) => {
+  await backend(page)
+  let screenshotCount = 2
+  const cutoff = '2026-11-19T08:00:00+00:00'
+  const elapsed = { count: 2, last_ms: 760, average_ms: 751, max_ms: 760 }
+  await page.route('**/api/settings/sampling', (route) =>
+    route.fulfill({
+      json: {
+        rounds: { ...elapsed, last_ms: 1160 },
+        captures: 2,
+        timeouts: 1,
+        windows: [{ ...elapsed, terminal_id: terminal.terminal_id, timeouts: 1 }],
+      },
+    }),
+  )
+  await page.route('**/api/settings/storage', (route) =>
+    route.fulfill({
+      json: {
+        database_bytes: 8192,
+        wal_bytes: 4096,
+        shm_bytes: 0,
+        reusable_bytes: 0,
+        task_count: 2,
+        instruction_bytes: 512,
+        result_text_bytes: 1024,
+        result_summary_bytes: 512,
+        screenshot_count: screenshotCount,
+        screenshot_bytes: screenshotCount * 1024,
+      },
+    }),
+  )
+  await page.route('**/api/settings/storage/screenshots*', (route) => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({ cutoff })
+      screenshotCount--
+      return route.fulfill({ json: { count: 1, bytes: 1024 } })
+    }
+    expect(new URL(route.request().url()).searchParams.get('retention_days')).toBe('45')
+    return route.fulfill({ json: { cutoff, count: 1, bytes: 1024 } })
+  })
+  await page.route('**/api/settings/storage/backup', (route) =>
+    route.fulfill({
+      body: 'fixture backup',
+      contentType: 'application/vnd.sqlite3',
+    }),
+  )
+
+  await login(page)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const sampling = page.getByRole('region', { name: '终端采样' })
+  await expect(sampling.getByText('50.0%（1/2）', { exact: true })).toBeVisible()
+  await sampling.getByText('分终端耗时').click()
+  await expect(sampling.getByText('Login API · Codex · 2 次')).toBeVisible()
+
+  const sqlite = page.getByRole('region', { name: 'SQLite 数据管理' })
+  await expect(sqlite.getByText('PNG 截图（2 张）')).toBeVisible()
+  const download = page.waitForEvent('download')
+  await sqlite.getByRole('button', { name: '下载数据库备份' }).click()
+  expect((await download).suggestedFilename()).toMatch(/^termlooper-.+-utc\.db$/)
+  await sqlite.getByLabel('截图保留天数（1～3650）').fill('45')
+  await expect(sqlite.getByRole('button', { name: '确认删除截图' })).toHaveCount(0)
+  await sqlite.getByRole('button', { name: '预览清理' }).click()
+  await expect(sqlite.getByText('预计清理 1 张截图，释放 1 KiB。')).toBeVisible()
+  await sqlite.getByRole('button', { name: '确认删除截图' }).click()
+  await expect(sqlite.getByText('已清理 1 张截图，共 1 KiB。')).toBeVisible()
+  await expect(sqlite.getByText('PNG 截图（1 张）')).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 

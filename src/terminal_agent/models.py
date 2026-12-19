@@ -94,6 +94,7 @@ class Screen:
     blocked: bool = False
     cursor_offset: int | None = None
     capture_error: str = ""
+    capture_timed_out: bool = False
 
 
 @dataclass(frozen=True)

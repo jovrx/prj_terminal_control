@@ -1,8 +1,11 @@
 import hmac
 import logging
+import sqlite3
 import threading
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -10,7 +13,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
+from starlette.background import BackgroundTask
 
 from .appearance import Appearance, public_appearance
 from .channel_api import channel_router
@@ -36,6 +40,8 @@ from .projects import (
 from .scheduler import run_worker
 from .service import Manager
 from .storage import Conflict, NotFound, Store
+from .storage_maintenance import backup, prune_screenshots, screenshot_preview, usage
+from .text_normalizer import present_result_text
 from .windows import WindowsBackend
 
 log = logging.getLogger(__name__)
@@ -53,6 +59,10 @@ class CleanupRequest(BaseModel):
 class ReleaseRequest(BaseModel):
     confirmed_idle: Literal[True]
     reason: str = Field(min_length=1, max_length=500)
+
+
+class ScreenshotPruneRequest(BaseModel):
+    cutoff: AwareDatetime
 
 
 class TaskPoolCreate(BaseModel):
@@ -161,6 +171,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         return {"status": "ok"}
 
     protected = [Depends(authorize)]
+    backup_lock = threading.Lock()
     app.include_router(channel_router(channels, protected))
 
     @app.exception_handler(RequestValidationError)
@@ -188,6 +199,47 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.patch("/api/settings", dependencies=protected)
     def patch_settings(body: SettingsPatch):
         return update_settings(settings, manager, store, body)
+
+    @app.get("/api/settings/sampling", dependencies=protected)
+    def sampling():
+        return manager.sampling.snapshot()
+
+    @app.get("/api/settings/storage", dependencies=protected)
+    def storage_usage():
+        return usage(store.path)
+
+    @app.get("/api/settings/storage/screenshots", dependencies=protected)
+    def preview_screenshots(retention_days: Annotated[int, Query(ge=1, le=3650)]):
+        return screenshot_preview(store.path, retention_days)
+
+    @app.post("/api/settings/storage/screenshots", dependencies=protected)
+    def cleanup_screenshots(body: ScreenshotPruneRequest):
+        return prune_screenshots(store, body.cutoff)
+
+    @app.post("/api/settings/storage/backup", dependencies=protected)
+    def storage_backup():
+        if not backup_lock.acquire(blocking=False):
+            raise Conflict("数据库备份正在生成，请稍后重试。")
+        directory = None
+        try:
+            directory = TemporaryDirectory(prefix="termlooper-backup-")
+            destination = Path(directory.name) / "backup.db"
+            backup(store.path, destination)
+            filename = f"termlooper-{datetime.now(UTC):%Y%m%d-%H%M%S}-utc.db"
+            return FileResponse(
+                destination,
+                filename=filename,
+                media_type="application/vnd.sqlite3",
+                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+                background=BackgroundTask(directory.cleanup),
+            )
+        except (OSError, sqlite3.Error) as exc:
+            if directory is not None:
+                directory.cleanup()
+            log.warning("SQLite backup failed: %s", type(exc).__name__)
+            raise HTTPException(500, "无法生成或校验数据库备份。") from exc
+        finally:
+            backup_lock.release()
 
     @app.patch("/api/settings/feishu", dependencies=protected)
     def patch_feishu(body: FeishuPatch):
@@ -490,8 +542,19 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         return store.create_task(task, pool_id=task.pool_id)[0]
 
     @app.get("/api/tasks/{task_id}", dependencies=protected)
-    def task(task_id: str):
-        return store.get_task(task_id)
+    def task(task_id: str, response: Response):
+        detail = store.get_task(task_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        saved = store.task_result_text(detail)
+        detail["result_text"] = saved
+        if saved is not None:
+            display = present_result_text(saved["text"], truncated=saved["truncated"])
+            detail["result_display"] = {
+                "language": display.language,
+                "formatted": display.text if display.text != saved["text"] else None,
+                "preview": display.preview,
+            }
+        return detail
 
     @app.get("/api/tasks/{task_id}/history", dependencies=protected)
     def history(task_id: str):

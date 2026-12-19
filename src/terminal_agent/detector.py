@@ -370,22 +370,26 @@ class Detector:
                 return marker[1] if line.rstrip() not in previous else None
         return None
 
-    def result_excerpt(self, baseline, current, instruction):
+    def result_text(self, baseline, current, instruction):
         baseline = normalize_terminal_text(baseline).text
         current = normalize_terminal_text(current).text
         instruction_lines = {line.strip() for line in instruction.splitlines()}
         ignored_rules = [
             self.rules[name]
-            for name in ("codex_identity", "claude_identity", "codex_ready", "claude_ready", "busy")
+            for name in (
+                "codex_identity", "claude_identity", "codex_ready", "claude_ready",
+                "codex_complete", "busy",
+            )
         ]
         lines = [
             line
             for line in self.new_lines(baseline, current)
-            if line.strip()
-            and line.strip() not in instruction_lines
+            if line.strip() not in instruction_lines
             and not line.startswith(DEEPSEEK_PROMPT.rstrip())
             and line != DEEPSEEK_RUNNING
             and not DEEPSEEK_TURN.fullmatch(line.rstrip())
+            and not CODEX_MODEL_STATUS.fullmatch(line.strip())
+            and not CODEX_SHORTCUTS.fullmatch(line.strip())
             and not any(rule.search(line) for rule in ignored_rules)
         ]
-        return clean_result_text("\n".join(lines[-20:])[-2000:])
+        return clean_result_text("\n".join(lines))

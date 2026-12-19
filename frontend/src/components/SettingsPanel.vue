@@ -13,13 +13,15 @@ import {
   ElSwitch,
 } from 'element-plus'
 import { message } from '../domain'
-import type { InstalledAgent, Preferences, RequestApi } from '../types'
+import type { InstalledAgent, Preferences, RequestApi, Terminal } from '../types'
+import MaintenancePanel from './MaintenancePanel.vue'
 
 const props = defineProps<{
   data: Preferences
   online: boolean
   hasActiveTasks: boolean
   request: RequestApi
+  terminals: Terminal[]
 }>()
 const emit = defineEmits<{ saved: [] }>()
 const form = reactive({ ...props.data.editable })
@@ -301,6 +303,7 @@ async function save() {
         </dl>
         <a href="/docs" target="_blank" rel="noopener">打开 API 文档 <ExternalLink :size="13" /></a>
       </section>
+      <MaintenancePanel :request="request" :online="online" :terminals="terminals" />
     </div>
   </div>
 </template>

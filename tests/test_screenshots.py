@@ -1,4 +1,5 @@
 import subprocess
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,6 +31,69 @@ def screenshot_app(tmp_path):
 
 
 AUTH = {"Authorization": "Bearer screenshot-test-token"}
+
+
+def test_database_usage_backup_restore_and_reviewed_screenshot_cleanup(screenshot_app, tmp_path):
+    client, manager, store, backend, _ = screenshot_app
+    old = finish(manager, store, backend)
+    backend.screen = Screen(text="OpenAI Codex v1\n›")
+    recent = finish(manager, store, backend)
+    assert old["screenshot_status"] == recent["screenshot_status"] == "captured"
+    with store.transaction():
+        store.db.execute(
+            "UPDATE tasks SET screenshot_at=? WHERE task_id=?",
+            ((datetime.now(UTC) - timedelta(days=45)).isoformat(), old["task_id"]),
+        )
+
+    base = "/api/settings/storage"
+    screenshots = f"{base}/screenshots"
+    assert client.get(base).status_code == 401
+    assert client.post(f"{base}/backup").status_code == 401
+    assert client.post(screenshots, json={}).status_code == 401
+    assert client.get(screenshots, headers=AUTH, params={"retention_days": 0}).status_code == 422
+    too_recent = {"cutoff": datetime.now(UTC).isoformat()}
+    assert client.post(screenshots, headers=AUTH, json=too_recent).status_code == 409
+    usage = client.get(base, headers=AUTH).json()
+    assert usage["task_count"] == 2
+    assert usage["instruction_bytes"] == 2 * len("修复测试".encode())
+    assert usage["result_text_bytes"] > 0
+    assert usage["screenshot_bytes"] == 2 * len(TEST_PNG)
+    assert usage["wal_bytes"] > 0
+
+    preview = client.get(screenshots, headers=AUTH, params={"retention_days": 30}).json()
+    assert preview["count"] == 1
+    assert preview["bytes"] == len(TEST_PNG)
+    assert store.task_screenshot(old["task_id"]) == TEST_PNG
+    backup = client.post(f"{base}/backup", headers=AUTH)
+    assert backup.status_code == 200, backup.text
+    assert "attachment" in backup.headers["content-disposition"]
+    assert "no-store" in backup.headers["cache-control"]
+    snapshot = tmp_path / "restored.db"
+    snapshot.write_bytes(backup.content)
+
+    cleanup = client.post(screenshots, headers=AUTH, json={"cutoff": preview["cutoff"]})
+    assert cleanup.json() == {"count": 1, "bytes": len(TEST_PNG)}
+    assert client.post(screenshots, headers=AUTH, json={"cutoff": preview["cutoff"]}).json() == {
+        "count": 0,
+        "bytes": 0,
+    }
+    task_url = f"/api/tasks/{old['task_id']}"
+    assert client.get(f"{task_url}/screenshot", headers=AUTH).status_code == 404
+    detail = client.get(task_url, headers=AUTH).json()
+    assert detail["screenshot_status"] == "pruned"
+    assert detail["status"] == "COMPLETED"
+    assert detail["result_text"]["text"]
+    assert detail["result_summary"]
+    assert store.task_screenshot(recent["task_id"]) == TEST_PNG
+
+    restored = Store(snapshot)
+    try:
+        saved = restored.get_task(old["task_id"])
+        assert saved["screenshot_status"] == "captured"
+        assert restored.task_result_text(saved) == detail["result_text"]
+        assert restored.task_screenshot(old["task_id"]) == TEST_PNG
+    finally:
+        restored.close()
 
 
 def finish(manager, store, backend):

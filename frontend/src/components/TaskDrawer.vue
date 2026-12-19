@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Check,
   Clock3,
@@ -15,6 +15,7 @@ import {
   ElDrawer,
   ElInput,
   ElImage,
+  ElMessage,
   ElMessageBox,
   ElSkeleton,
   ElTabPane,
@@ -39,6 +40,19 @@ const emit = defineEmits<{ close: []; changed: [] }>()
 const task = ref<Task | null>(null),
   history = ref<History[]>([]),
   logs = ref<Audit[]>([])
+const visibleResultText = computed(
+  () => task.value?.result_display?.formatted ?? task.value?.result_text?.text ?? '',
+)
+async function copyResultText() {
+  const saved = task.value?.result_text
+  if (!saved) return
+  try {
+    await navigator.clipboard.writeText(saved.text)
+    ElMessage.success('已复制保存的文字')
+  } catch {
+    ElMessage.error('无法访问剪贴板，可选中文字手动复制。')
+  }
+}
 const loading = ref(false),
   busy = ref(false),
   error = ref(''),
@@ -281,6 +295,38 @@ async function release() {
                   : '终端关键字与状态检测'
             }}
           </p>
+          <section v-if="task.result_text">
+            <div class="result-text-heading">
+              <h4 class="detail-label">
+                {{ task.result_text.source === 'legacy_summary' ? '历史文字摘要' : '任务文字结果' }}
+                <span v-if="task.result_display?.language === 'json'">（JSON）</span>
+              </h4>
+              <ElButton text @click="copyResultText">复制文字</ElButton>
+            </div>
+            <p v-if="task.result_text.source === 'terminal_diff'" class="detail-reason">
+              从本轮任务结束时可读取的终端输出中提取。
+              <template v-if="task.result_text.truncated"
+                >内容过长，已保存最后 12,000 个字符。</template
+              >
+            </p>
+            <template v-if="task.result_display?.preview">
+              <pre class="result-text result-preview">{{ task.result_display.preview }}</pre>
+              <details class="result-text-details">
+                <summary>展开已保存的文字</summary>
+                <pre class="result-text">{{ visibleResultText }}</pre>
+              </details>
+            </template>
+            <pre v-else class="result-text">{{ visibleResultText }}</pre>
+          </section>
+          <p v-else class="detail-reason">
+            {{
+              task.status === 'COMMAND_SENT'
+                ? '原生命令输入已发送。请在对应终端核对反馈；此状态不表示命令执行成功。'
+                : stopped.has(task.status)
+                  ? '此任务没有已保存的文字结果。'
+                  : '任务结束后，可在这里查看已保存的文字结果。'
+            }}
+          </p>
           <h4 class="detail-label">完成时的终端截图</h4>
           <div v-if="task.screenshot_status === 'captured'" class="result-screenshot">
             <ElSkeleton v-if="imageLoading && !screenshotUrl" :rows="4" animated />
@@ -304,26 +350,14 @@ async function release() {
           <p v-else-if="task.screenshot_status === 'failed'" class="detail-reason">
             终端截图未能保存，请到对应终端查看实际输出。
           </p>
+          <p v-else-if="task.screenshot_status === 'pruned'" class="detail-reason">
+            此截图已按保留天数清理，任务文字仍可查看。
+          </p>
           <p v-else class="detail-reason">
             {{
               stopped.has(task.status)
                 ? '此任务未保存完成时的截图。'
                 : '任务完成后会自动截取对应终端窗口。'
-            }}
-          </p>
-          <details v-if="task.result_summary" class="result-text-details">
-            <summary>文字摘要（补充）</summary>
-            <pre class="result-text">{{ task.result_summary }}</pre>
-          </details>
-          <p v-else-if="task.screenshot_status !== 'captured'" class="detail-reason">
-            {{
-              task.status === 'COMMAND_SENT'
-                ? '原生命令输入已发送。请在对应终端核对反馈；此状态不表示命令执行成功。'
-                : task.status === 'COMPLETED'
-                  ? '任务已完成，但未提取到可展示的结果摘要。请到对应终端查看完整输出。'
-                  : stopped.has(task.status)
-                    ? '任务已停止跟踪，未保存执行结果摘要。请到对应终端查看实际输出。'
-                    : '任务尚未完成，确认完成后将在这里显示结果摘要。'
             }}
           </p>
           <template v-if="task.summary"

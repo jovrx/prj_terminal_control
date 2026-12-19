@@ -1357,7 +1357,10 @@ button svg,
   margin: 0;
 }
 .result-text {
+  font-family: ui-monospace, Consolas, monospace;
   background: var(--tone-f1f7ec, #f1f7ec);
+  max-height: 28rem;
+  overflow: auto;
 }
 .detail-reason {
   font-size: 12px;
@@ -1602,6 +1605,28 @@ button svg,
   font-size: 11px;
   border-top: 1px solid var(--tone-eaf0e2, #eaf0e2);
   padding-top: 17px;
+}
+.maintenance-panel details {
+  margin-bottom: 16px;
+  font-size: 12px;
+}
+.maintenance-panel summary {
+  cursor: pointer;
+}
+.maintenance-panel .field-help {
+  display: block;
+}
+.maintenance-panel .maintenance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.maintenance-actions .el-button + .el-button {
+  margin-left: 0;
+}
+.maintenance-actions .el-input {
+  width: 100px;
 }
 .login-shell {
   min-height: 100vh;
@@ -2420,12 +2445,18 @@ button svg,
   font-weight: 600;
 }
 .result-text-details {
-  margin-top: 18px;
+  margin-top: 8px;
 }
 .result-text-details summary {
   cursor: pointer;
   font-size: 13px;
   color: var(--tone-617466, #617466);
+  margin-bottom: 8px;
+}
+.result-text-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
 }
 
 .feishu-config-panel {

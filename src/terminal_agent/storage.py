@@ -6,11 +6,12 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .command_catalog import DEVELOPMENT_RESET_COMMAND, input_kind
 from .agent_discovery import AGENTS
+from .command_catalog import DEVELOPMENT_RESET_COMMAND, input_kind
 from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
 
 FEISHU_CARD_NO_EXPIRY = -1
+TASK_RESULT_TEXT_LIMIT = 12000
 # Only workspaces launched with the creation-time default use a fixed title.
 _CREATION_TIME_TITLE = (
     "EXISTS(SELECT 1 FROM terminal_launches l "
@@ -37,6 +38,7 @@ class NotFound(Exception):
 class Store:
     def __init__(self, path: str | Path):
         path = Path(path)
+        self.path = path.absolute()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.capturing_windows = set()
@@ -115,6 +117,10 @@ class Store:
             );
             CREATE TABLE IF NOT EXISTS task_screenshots (
                 task_id TEXT PRIMARY KEY REFERENCES tasks, png BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS task_result_texts (
+                task_id TEXT PRIMARY KEY REFERENCES tasks ON DELETE CASCADE,
+                text TEXT NOT NULL, truncated INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS feishu_settings (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), encrypted BLOB NOT NULL
@@ -1014,6 +1020,19 @@ class Store:
             task["pool_snapshot"] = snapshots[0] if snapshots else None
         return task
 
+    def task_result_text(self, task):
+        rows = self._rows(
+            "SELECT text,truncated FROM task_result_texts WHERE task_id=?", (task["task_id"],)
+        )
+        if rows:
+            return {
+                "text": rows[0]["text"], "source": "terminal_diff",
+                "truncated": bool(rows[0]["truncated"]),
+            }
+        if task["result_summary"]:
+            return {"text": task["result_summary"], "source": "legacy_summary", "truncated": None}
+        return None
+
     def feishu_task(self, event_id, message_id, *, event_namespace=None):
         if event_namespace:
             event_id = json.dumps([event_namespace, event_id], separators=(",", ":"))
@@ -1311,6 +1330,7 @@ class Store:
         reason: str,
         *,
         result_summary=None,
+        result_text=None,
         screenshot=None,
         screenshot_error="",
         completion_source="keyword",
@@ -1361,6 +1381,15 @@ class Store:
                     "UPDATE tasks SET started_at=?,time_basis='observed_running' WHERE task_id=?",
                     (timestamp, task_id),
                 )
+            if result_text:
+                self.db.execute(
+                    "INSERT INTO task_result_texts(task_id,text,truncated) VALUES(?,?,?)",
+                    (
+                        task_id, result_text[-TASK_RESULT_TEXT_LIMIT:],
+                        len(result_text) > TASK_RESULT_TEXT_LIMIT,
+                    ),
+                )
+                result_summary = "\n".join(result_text.splitlines()[-20:])[-2000:]
             if result_summary is not None:
                 self.db.execute(
                     "UPDATE tasks SET result_summary=? WHERE task_id=?",
@@ -1414,11 +1443,18 @@ class Store:
             return self.get_task(task_id)
 
     def task_screenshot(self, task_id):
-        self.get_task(task_id)
-        rows = self._rows("SELECT png FROM task_screenshots WHERE task_id=?", (task_id,))
+        rows = self._rows(
+            "SELECT t.screenshot_status,s.png FROM tasks t "
+            "LEFT JOIN task_screenshots s USING(task_id) WHERE t.task_id=?", (task_id,),
+        )
         if not rows:
+            raise NotFound("task not found")
+        task = rows[0]
+        if task["screenshot_status"] == "pruned":
+            raise NotFound("结果截图已按保留天数清理。")
+        if task["png"] is None:
             raise NotFound("task screenshot not available")
-        return rows[0]["png"]
+        return task["png"]
 
     def mark_sent(self, task_id):
         with self.transaction():

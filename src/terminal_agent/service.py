@@ -4,6 +4,7 @@ import os
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -18,12 +19,14 @@ from .hook_store import HookStore
 from .models import STOPPED, Agent, Observation, RawWindow, ScreenState, Status
 from .parallel_development import SESSION_MARKER, parallel_command
 from .projects import normalize_directory
+from .sampling import SamplingMetrics
 from .storage import Conflict, Store
 from .terminal_names import git_branch
 from .windows import CloseUncertain, InputError, ScreenshotProbeError, same_window
 
 log = logging.getLogger(__name__)
 UNCERTAIN_TRACKING = "execution state uncertain; monitoring continues"
+MAX_CONCURRENT_WINDOW_READS = 3
 
 
 @dataclass
@@ -73,6 +76,7 @@ class Manager:
         self.settings, self.store, self.backend, self.clock = settings, store, backend, clock
         self.wall_clock = wall_clock
         self.detector = Detector(settings.detector_rules)
+        self.sampling = SamplingMetrics()
         self.lock = threading.RLock()
         self.launch_lock = threading.Lock()
         self.runtimes = {}
@@ -614,7 +618,7 @@ class Manager:
                     self.backend.send_key(raw_window(terminal), key)
 
     def tick(self):
-        with self.lock:
+        with self.lock, self.sampling.round():
             try:
                 terminals = self.refresh()
             except Exception as exc:
@@ -649,19 +653,23 @@ class Manager:
                 self.passive_cursor = index + 1
                 passive = [passive[index]]
             observations = {}
-            for terminal in priority + passive:
-                timed_out = timeouts.get(terminal["terminal_id"])
+            for terminal, screen in self._poll_captures(priority + passive):
+                terminal_id = terminal["terminal_id"]
+                timed_out = timeouts.get(terminal_id)
                 try:
-                    observation = self.detector.detect(self.backend.capture(raw_window(terminal)))
-                    self.store.observation(terminal["terminal_id"], observation)
-                    observations[terminal["terminal_id"]] = observation
-                    if timed_out:
-                        self._release_idle_timeout(timed_out, terminal, observation)
+                    if screen is not None:
+                        observation = self.detector.detect(screen)
+                        self.store.observation(terminal_id, observation)
+                        observations[terminal_id] = observation
+                        if timed_out:
+                            self._release_idle_timeout(timed_out, terminal, observation)
+                    elif timed_out:
+                        self.timeout_idle_samples.pop(timed_out["task_id"], None)
                 except Exception:
                     if timed_out:
                         self.timeout_idle_samples.pop(timed_out["task_id"], None)
-                    log.warning("Window sampling failed: %s", terminal["terminal_id"])
-                if task := tasks.get(terminal["terminal_id"]):
+                    log.warning("Window sampling failed: %s", terminal_id)
+                if task := tasks.get(terminal_id):
                     self._advance_safely(task, observations)
             self.recovery.tick(observations)
             active = {task["task_id"] for task in self.store.active_tasks()}
@@ -669,6 +677,29 @@ class Manager:
             from .models import now_iso
 
             self.last_tick_at = now_iso()
+
+    def _poll_captures(self, terminals):
+        if len(terminals) < 2 or not getattr(self.backend, "supports_parallel_capture", False):
+            for terminal in terminals:
+                yield terminal, self._capture_for_poll(terminal)
+            return
+        # Only UIA reads leave the scheduler thread. Detection, task transitions and
+        # guarded input still run under the manager lock, one terminal at a time.
+        with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_WINDOW_READS) as executor:
+            pending = {
+                executor.submit(self._capture_for_poll, terminal): terminal
+                for terminal in terminals
+            }
+            for completed in as_completed(pending):
+                yield pending[completed], completed.result()
+
+    def _capture_for_poll(self, terminal):
+        terminal_id = terminal["terminal_id"]
+        try:
+            return self.sampling.capture(terminal_id, self.backend.capture, raw_window(terminal))
+        except Exception:
+            log.warning("Window sampling failed: %s", terminal_id)
+            return None
 
     def _release_idle_timeout(self, task, terminal, observation):
         """Reconcile occupancy from live samples without rewriting a timeout as success."""
@@ -899,7 +930,7 @@ class Manager:
                     task_id,
                     Status.FAILED,
                     "DeepSeek Harness reported a failed turn",
-                    result_summary=self.detector.result_excerpt(
+                    result_text=self.detector.result_text(
                         runtime.baseline, observation.text, task["instruction"]
                     ),
                 )
@@ -981,7 +1012,7 @@ class Manager:
                             else "new Codex Worked for marker, stable agent prompt, "
                             "and quiet output confirmed"
                         ),
-                        result_summary=self.detector.result_excerpt(
+                        result_text=self.detector.result_text(
                             runtime.baseline, observation.text, task["instruction"]
                         ),
                         screenshot=screenshot,
@@ -1017,7 +1048,7 @@ class Manager:
                         if completed_marker
                         else "execution observed; changed output and stable agent prompt confirmed"
                     ),
-                    result_summary=self.detector.result_excerpt(
+                    result_text=self.detector.result_text(
                         runtime.baseline, observation.text, task["instruction"]
                     ),
                     screenshot=screenshot,
@@ -1163,7 +1194,7 @@ class Manager:
             Status.COMPLETED,
             "project Agent Stop Hook and stable ready window confirmed",
             completion_source="hook",
-            result_summary=self.detector.result_excerpt(
+            result_text=self.detector.result_text(
                 runtime.baseline, observation.text, task["instruction"]
             ),
             screenshot=screenshot,

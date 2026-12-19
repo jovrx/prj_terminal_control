@@ -492,6 +492,7 @@ function retry() {
             :online="online"
             :has-active-tasks="!!activeTasks.length"
             :request="request"
+            :terminals="terminals"
             @saved="retry"
           />
           <footer class="page-footer">

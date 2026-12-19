@@ -101,6 +101,17 @@ def test_management_data_and_input_require_bearer(client):
     assert session.post("/api/tasks", json={}).status_code == 401
 
 
+def test_sampling_diagnostics_require_bearer_and_include_periodic_scan(client):
+    session, _, manager = client
+    url = "/api/settings/sampling"
+    assert session.get(url).status_code == 401
+    assert session.get(url, headers=AUTH).json()["rounds"]["count"] == 0
+    manager.tick()
+    metrics = session.get(url, headers=AUTH).json()
+    assert metrics["rounds"]["count"] == metrics["captures"] == 1
+    assert metrics["timeouts"] == 0
+
+
 def test_submit_inspect_cancel_and_explicit_release(client):
     session, store, manager = client
     terminal_id = session.get("/api/terminals", headers=AUTH).json()[0]["terminal_id"]

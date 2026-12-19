@@ -27,7 +27,7 @@ from .models import TaskRequest
 from .scrollshot import HistoryChanged, RestoreError
 from .service import UNCERTAIN_TRACKING, raw_window
 from .storage import FEISHU_CARD_NO_EXPIRY, Conflict, NotFound, accepts_follow_ups
-from .text_normalizer import clean_result_text
+from .text_normalizer import ResultPresentation, clean_result_text, present_result_text
 from .windows import SCREENSHOT_FAILURE_MESSAGES, InputError, ScreenshotFailure
 
 log = logging.getLogger(__name__)
@@ -143,7 +143,17 @@ def _markdown_code_block(text, language="text"):
 
 
 def _terminal_text_chunks(text, limit=4000):
-    return [text[index:index + limit] for index in range(0, len(text), limit)] or [""]
+    chunks = []
+    start = 0
+    while len(text) - start > limit:
+        end = start + limit
+        newline = text.rfind("\n", start + limit // 2, end)
+        if newline != -1:
+            end = newline + 1
+        chunks.append(text[start:end])
+        start = end
+    chunks.append(text[start:])
+    return chunks
 
 
 def collapsed(title, elements, *, expanded=False):
@@ -911,7 +921,7 @@ class FeishuCards:
         )
         elements.append(row(
             button("查看截图", token, "screenshot"),
-            button("查看文字", token, "terminal_text"),
+            button("查看当前终端文字", token, "terminal_text"),
         ))
         if development_entry := self.development.entry(target["terminal_id"], token):
             elements.append(development_entry)
@@ -1738,14 +1748,14 @@ class FeishuCards:
                     button("新任务", token, "new_task", type="primary_filled"),
                 ),
                 *([merge_entry] if merge_entry else []),
-                row(button("查看文字", token, "terminal_text")),
+                row(button("查看任务结果", token, "terminal_text")),
             ])
             content.pop("header")
             return content
         if task["status"] == "COMPLETED":
             controls = [
                 button("继续任务", token, "new_task", type="primary_filled"),
-                button("查看文字", token, "terminal_text"),
+                button("查看任务结果", token, "terminal_text"),
             ]
             if task["screenshot_status"] == "captured":
                 notice = (
@@ -1756,7 +1766,9 @@ class FeishuCards:
             else:
                 failure = ScreenshotFailure.__members__.get(task["screenshot_error"])
                 notice = "结果截图不可用。"
-                if failure is not None:
+                if task["screenshot_status"] == "pruned":
+                    notice = "结果截图已按保留天数清理，可以查看任务文字。"
+                elif failure is not None:
                     notice += SCREENSHOT_FAILURE_MESSAGES[failure]
                 if terminal["present"]:
                     controls.append(button("截取当前终端", token, "history_screenshot"))
@@ -1869,7 +1881,10 @@ class FeishuCards:
                 None if follow_up else button("刷新状态", token, "status", type="primary_filled")
             )
             secondary = [button("查看截图", token, "screenshot")]
-        secondary.append(button("查看文字", token, "terminal_text"))
+        if task["status"] == "FAILED" and task["result_summary"]:
+            secondary.append(button("查看任务结果", token, "terminal_text"))
+        elif task["status"] == "COMMAND_SENT":
+            secondary.append(button("查看当前终端文字", token, "terminal_text"))
         if primary:
             elements.append(row(primary))
         elements.extend(actions(*secondary))
@@ -2207,6 +2222,31 @@ class FeishuCards:
         controls.append(button("新任务", token, "new_task", type="primary_filled"))
         return controls
 
+    def _read_current_terminal_text(self, context, backend, *, command_response):
+        terminal_id = context["terminal_id"]
+        if command_response:
+            target = self.store.get_terminal(terminal_id)
+            if not target["present"] or not target["visible"]:
+                raise Conflict("目标窗口已关闭或不可见。")
+        else:
+            target = self._target(terminal_id, context["agent"])
+        # Coordinate with scroll capture so UIA does not read a temporary history page.
+        with self.store.lock:
+            if terminal_id in self.store.capturing_windows:
+                raise Conflict("目标终端正在读取或截图，请稍后重试。")
+            self.store.capturing_windows.add(terminal_id)
+        try:
+            screen = backend.capture(raw_window(target))
+        finally:
+            with self.store.lock:
+                self.store.capturing_windows.discard(terminal_id)
+        if not screen.readable or screen.tabs != 1 or screen.panes != 1:
+            raise Conflict("当前无法可靠读取终端文字，请使用「查看截图」。")
+        text = clean_result_text(screen.text)
+        if not text.strip():
+            raise Conflict("当前未读到终端文字，请使用「查看截图」。")
+        return target, text
+
     def deliver_terminal_text(self, settings, payload, notifier, backend):
         context = payload["terminal_text"]
 
@@ -2218,7 +2258,7 @@ class FeishuCards:
         if not authorized():
             return
         try:
-            command_response = False
+            task = None
             if task_id := context.get("task_id"):
                 route = self.store.feishu_task_route(task_id)
                 if not route or any(
@@ -2226,60 +2266,66 @@ class FeishuCards:
                 ):
                     return
                 task = self.store.get_task(task_id)
-                command_response = (
-                    task["status"] == "COMMAND_SENT" and task["input_kind"] == "command"
+                if task["terminal_id"] != context["terminal_id"]:
+                    return
+            command_response = (
+                task is not None
+                and task["status"] == "COMMAND_SENT"
+                and task["input_kind"] == "command"
+            )
+            if task is not None and context["kind"] == "result" and not command_response:
+                saved = self.store.task_result_text(task)
+                if saved is None:
+                    raise Conflict(
+                        "此任务没有已保存的文字结果。"
+                        "可查看任务截图，或打开终端控制台查看当前文字。"
+                    )
+                text = saved["text"]
+                title = "任务文字结果"
+                description = (
+                    "历史记录仅保存了文字摘要。"
+                    if saved["source"] == "legacy_summary"
+                    else "从本轮任务结束时可读取的终端输出中提取。"
                 )
-            if command_response:
-                target = self.store.get_terminal(context["terminal_id"])
-                if not target["present"] or not target["visible"]:
-                    raise Conflict("目标窗口已关闭或不可见。")
+                if saved["truncated"]:
+                    description += "\n内容过长，已保存最后 12,000 个字符。"
+                display = present_result_text(text, truncated=saved["truncated"])
             else:
-                target = self._target(context["terminal_id"], context["agent"])
-            # Coordinate with scroll capture so UIA does not read a temporary history page.
-            with self.store.lock:
-                if context["terminal_id"] in self.store.capturing_windows:
-                    raise Conflict("目标终端正在读取或截图，请稍后重试。")
-                self.store.capturing_windows.add(context["terminal_id"])
-            try:
-                screen = backend.capture(raw_window(target))
-            finally:
-                with self.store.lock:
-                    self.store.capturing_windows.discard(context["terminal_id"])
-            if not authorized():
-                return
-            if not screen.readable or screen.tabs != 1 or screen.panes != 1:
-                raise Conflict("当前无法可靠读取终端文字，请使用「查看截图」。")
-            text = clean_result_text(screen.text)
-            if not text.strip():
-                raise Conflict("当前未读到终端文字，请使用「查看截图」。")
+                target, text = self._read_current_terminal_text(
+                    context, backend, command_response=command_response,
+                )
+                title = "当前终端文字"
+                description = (
+                    f"{self._project_text(target)}\n"
+                    f"终端：{self._terminal_name(target)} · "
+                    f"Agent：{AGENTS.get(context.get('agent'), '未识别')}"
+                )
+                display = ResultPresentation(text)
             request_id = payload["request_id"]
-            chunks = _terminal_text_chunks(text)
-            terminal_name = self._terminal_name(target)
-            agent_name = AGENTS.get(context.get("agent"), "未识别")
+            chunks = _terminal_text_chunks(display.text)
             for index, chunk in enumerate(chunks, 1):
                 if not authorized():
                     return
-                segment = f"{index}/{len(chunks)}" if len(chunks) > 1 else "当前结果"
+                segment = f" · {index}/{len(chunks)}" if len(chunks) > 1 else ""
+                output_block = markdown_block(_markdown_code_block(chunk, display.language))
+                if display.preview:
+                    elements = []
+                    if index == 1:
+                        elements.extend([
+                            text_block(description, muted=True),
+                            markdown_block(_markdown_code_block(display.preview)),
+                        ])
+                    elements.append(collapsed("展开文字" + segment, [output_block]))
+                else:
+                    elements = [text_block(description, muted=True), output_block]
                 notifier.send_card(
                     context["chat_id"],
-                    card(
-                        f"终端文字 · {segment}",
-                        [
-                            text_block(
-                                "当前终端保留的内容（非历史任务快照）\n"
-                                f"{self._terminal_project_text(context['terminal_id'])}\n"
-                                f"终端：{terminal_name} · Agent：{agent_name}",
-                                muted=True,
-                            ),
-                            markdown_block(_markdown_code_block(chunk)),
-                        ],
-                        "green",
-                    ),
+                    card(title + segment, elements, "green"),
                     uuid=f"terminal-text:{request_id}:{index}",
                 )
             links = terminal_links(text)
             if links and authorized():
-                elements = [text_block("从当前终端文字中识别，请确认地址后打开。", muted=True)]
+                elements = [text_block("请确认地址后打开。", muted=True)]
                 for index, url in enumerate(links[:10], 1):
                     control = button(f"打开链接 {index}", "", "")
                     control["behaviors"] = [{"type": "open_url", "default_url": url}]

@@ -35,6 +35,7 @@ def test_uia_timeout_is_reported_without_exposing_terminal_text(monkeypatch):
     monkeypatch.setattr(subprocess, "run", timeout)
     screen = backend.capture(RawWindow(10, 100, "WindowsTerminal.exe", 1.0, "Codex"))
     assert getattr(screen, "capture_error", "") == "UIA capture timed out after 10s"
+    assert screen.capture_timed_out
     assert not screen.readable
     assert not screen.text
 

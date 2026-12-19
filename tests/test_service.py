@@ -1,5 +1,7 @@
 import json
+import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -44,6 +46,67 @@ def ticks(manager, n=2):
         manager.tick()
 
 
+def test_bounded_uia_reads_allow_fast_task_to_advance_before_slow_window(setup, monkeypatch):
+    store, backend, _, manager, _ = setup
+    backend.supports_parallel_capture = True
+    backend.windows = [replace(backend.window, hwnd=10 + i) for i in range(5)]
+    terminals = manager.refresh()
+    for terminal in terminals:
+        store.create_task(
+            TaskRequest(
+                agent="codex",
+                terminal_id=terminal["terminal_id"],
+                instruction="test sampling",
+            )
+        )
+    first_batch = threading.Barrier(3, timeout=3)
+    fast_advanced = threading.Event()
+    lock = threading.Lock()
+    in_flight = peak = 0
+    advanced = []
+    slow = terminals[0]["terminal_id"]
+    scheduler = threading.get_ident()
+
+    def capture(window):
+        nonlocal in_flight, peak
+        with lock:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        try:
+            if window.hwnd <= 12:
+                first_batch.wait()
+            if window.hwnd == 10:
+                assert fast_advanced.wait(3)
+                return Screen(readable=False, capture_timed_out=True)
+            return backend.screen
+        finally:
+            with lock:
+                in_flight -= 1
+
+    def advance(task, observations):
+        assert threading.get_ident() == scheduler
+        terminal_id = task["terminal_id"]
+        assert terminal_id in observations
+        advanced.append(terminal_id)
+        if terminal_id != slow:
+            fast_advanced.set()
+
+    monkeypatch.setattr(backend, "capture", capture)
+    monkeypatch.setattr(manager, "_advance_safely", advance)
+    manager.tick()
+
+    assert peak == 3
+    assert advanced[0] != slow
+    assert len(advanced) == 5
+    snapshot = manager.sampling.snapshot()
+    assert snapshot["rounds"]["count"] == 1
+    assert snapshot["captures"] == 5
+    assert snapshot["timeouts"] == 1
+    windows = {item["terminal_id"]: item for item in snapshot["windows"]}
+    assert windows[slow]["timeouts"] == 1
+    assert snapshot["rounds"]["last_ms"] >= max(item["last_ms"] for item in windows.values())
+
+
 @pytest.mark.parametrize(("outcome", "status"), [("completed", "COMPLETED"), ("failed", "FAILED")])
 def test_deepseek_tracks_new_turn_even_when_busy_state_was_not_sampled(setup, outcome, status):
     store, backend, _, manager, _ = setup
@@ -63,6 +126,9 @@ def test_deepseek_tracks_new_turn_even_when_busy_state_was_not_sampled(setup, ou
     task = store.get_task(task_id)
     assert task["status"] == status
     assert task["result_summary"] == "│ New result"
+    assert store.task_result_text(task) == {
+        "text": "│ New result", "source": "terminal_diff", "truncated": False,
+    }
 
 
 def test_started_task_survives_unknown_output_until_confirmed_completion(setup):
@@ -81,7 +147,9 @@ def test_started_task_survives_unknown_output_until_confirmed_completion(setup):
     assert "monitoring continues" in task["summary"]
     backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\nDone\n›")
     ticks(manager)
-    assert store.get_task(task_id)["status"] == "COMPLETED"
+    task = store.get_task(task_id)
+    assert task["status"] == "COMPLETED"
+    assert store.task_result_text(task)["text"] == "Done"
     assert len(backend.sent) == 1
 
 
