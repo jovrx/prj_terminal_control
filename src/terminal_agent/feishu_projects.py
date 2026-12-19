@@ -3,22 +3,42 @@
 import os
 import re
 import secrets
+import sqlite3
+from collections import Counter
 from pathlib import Path
 
 from .projects import ProjectPatch, ProjectRequest, normalize_directory
 from .storage import Conflict
 
 DIRECTORIES_PER_PAGE = 10
+COMMON_LOCATIONS_LIMIT = 4
 CARD_DIRECTORY_LIMIT = 1000
+FOLDER_NAME_LIMIT = 100
+INVALID_FOLDER_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+WINDOWS_DEVICE_NAME = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I
+)
 PROJECT_OPERATIONS = {
     "project_open",
+    "project_location",
     "project_up",
     "project_jump",
     "project_page",
     "project_drive",
     "project_create",
+    "project_create_folder",
     "project_cancel",
 }
+
+
+def validate_folder_name(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > FOLDER_NAME_LIMIT:
+        raise Conflict("请输入 1 至 100 个字符的文件夹名称。")
+    if value.endswith((" ", ".")) or INVALID_FOLDER_CHARACTERS.search(value):
+        raise Conflict("请输入单个文件夹名。名称不能包含路径符号，也不能以空格或句点结尾。")
+    if WINDOWS_DEVICE_NAME.fullmatch(value.split(".", 1)[0].rstrip()):
+        raise Conflict("这是 Windows 保留名称，请换一个文件夹名。")
+    return value
 
 
 class FeishuProjectControls:
@@ -60,29 +80,39 @@ class FeishuProjectControls:
             fields = event["action"].get("form_value") or {}
             name = fields.get("project_name", context["project_name"])
             name = ProjectRequest(name=name, directory=context["directory"]).name
-            values = {"operation": operation, "project_name": name}
+            action_name = event["action"].get("name") or ""
+            directory = context["directory"]
+            if operation == "project_jump" or (
+                operation == "project_create" and "locations" not in context
+            ):
+                # Previously sent cards can still create from their editable directory.
+                directory = fields.get("directory", directory)
+            values = {"operation": operation, "project_name": name, "directory": directory}
             if operation in {"project_jump", "project_create"}:
-                directory = fields.get("directory", context["directory"])
                 if not isinstance(directory, str) or not directory:
                     raise ValueError("invalid directory")
                 if len(directory) > CARD_DIRECTORY_LIMIT:
                     raise Conflict("飞书目录路径最多支持1000个字符")
-                values["directory"] = directory
-            elif operation in {"project_open", "project_drive"}:
-                field = "directory_choice" if operation == "project_open" else "drive"
-                choice = fields.get(field)
-                options = context["children"] if operation == "project_open" else context["drives"]
+            elif operation == "project_create_folder":
+                values["folder_name"] = validate_folder_name(fields.get("folder_name"))
+            elif operation in {"project_open", "project_location", "project_drive"}:
+                if operation == "project_drive":
+                    choice, options = fields.get("drive"), context["drives"]
+                else:
+                    prefix = f"{operation}_{token}_"
+                    choice = action_name.removeprefix(prefix)
+                    if operation == "project_open" and choice == action_name:
+                        choice = fields.get("directory_choice")  # Previously sent dropdowns.
+                    option_key = "children" if operation == "project_open" else "locations"
+                    options = context.get(option_key, {})
                 if not isinstance(choice, str) or choice not in options:
-                    raise Conflict("请先选择卡片中的目录或磁盘")
+                    raise Conflict("请选择卡片中的位置、目录或磁盘")
                 values["directory"] = options[choice]
-            else:
-                values["directory"] = context["directory"]
-                if operation == "project_page":
-                    # Two form buttons encode direction; paths never come from the button name.
-                    suffix = event["action"]["name"].rsplit("_", 1)[-1]
-                    if suffix not in {"0", "1"}:
-                        raise ValueError("invalid page direction")
-                    values["page"] = max(0, context["page"] + (1 if suffix == "1" else -1))
+            elif operation == "project_page":
+                suffix = action_name.rsplit("_", 1)[-1]
+                if suffix not in {"0", "1"}:
+                    raise ValueError("invalid page direction")
+                values["page"] = max(0, context["page"] + (1 if suffix == "1" else -1))
         request_id = header["event_id"]
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 200:
             raise ValueError("invalid event id")
@@ -100,9 +130,9 @@ class FeishuProjectControls:
             event["context"]["open_message_id"],
             {"project_control": queued, "queued_at": self.cards.clock(), "request_id": request_id},
         )
-        return response(
-            "正在创建项目…" if operation == "project_create" else "正在读取托管机器目录…"
-        )
+        if operation in {"project_create", "project_create_folder"}:
+            return response("正在创建项目…")
+        return response("正在读取托管机器目录…")
 
     def sorting(self, settings, user, chat, page=0):
         from .feishu_cards import actions, button, card, row, text_block
@@ -217,13 +247,23 @@ class FeishuProjectControls:
         )
         if previous:
             try:
-                return normalize_directory(previous)[0], ""
+                return normalize_directory(str(Path(previous).parent))[0], ""
             except ValueError:
-                return str(Path.cwd().resolve()), "上次使用的目录已不可用，已回到服务工作目录。"
+                return str(Path.cwd().resolve()), "上次使用的上级目录已不可用，已回到服务工作目录。"
         return str(Path.cwd().resolve()), ""
 
-    def browser(self, settings, context, directory, name="", page=0, notice=""):
+    def _common_locations(self, directory):
+        parents = Counter(
+            Path(project["directory"]).parent for project in self.store.list_projects()
+        )
+        current = Path(directory)
+        return [str(path) for path, _ in parents.most_common() if path != current and path.name][
+            :COMMON_LOCATIONS_LIMIT
+        ]
+
+    def browser(self, settings, context, directory, name="", page=0, notice="", folder=""):
         from .feishu_cards import (
+            actions,
             button,
             card,
             collapsed,
@@ -248,6 +288,7 @@ class FeishuProjectControls:
         page = max(0, min(page, max(0, (len(children) - 1) // DIRECTORIES_PER_PAGE)))
         shown = children[page * DIRECTORIES_PER_PAGE : (page + 1) * DIRECTORIES_PER_PAGE]
         choices = {str(i): child.path for i, child in enumerate(shown)}
+        locations = {str(i): path for i, path in enumerate(self._common_locations(directory))}
         drives = os.listdrives() if hasattr(os, "listdrives") else [Path(directory).anchor]
         drive_options = {str(i): value for i, value in enumerate(drives)}
         token = self.cards._context(
@@ -260,71 +301,89 @@ class FeishuProjectControls:
             project_name=name,
             page=page,
             children=choices,
+            locations=locations,
             drives=drive_options,
         )
-        fields = [
-            {
-                "tag": "input",
-                "name": "project_name",
-                "label": plain("项目名称（可选）"),
-                "placeholder": plain("留空使用目录名"),
-                "max_length": 100,
-                "default_value": name,
-            },
-            {
-                "tag": "input",
-                "name": "directory",
-                "label": plain("托管机器目录"),
-                "placeholder": plain("输入已有目录的完整路径"),
-                "max_length": CARD_DIRECTORY_LIMIT,
-                "default_value": directory,
-            },
-            row(
-                form_button("跳转目录", token, "project_jump"),
-                form_button(
-                    "上级目录",
-                    token,
-                    "project_up",
-                    disabled=Path(directory).parent == Path(directory),
-                ),
-            ),
-        ]
-        if choices:
-            fields.extend(
-                [
-                    select(
-                        "directory_choice",
-                        "选择子目录",
-                        [(str(i), child.name[:100]) for i, child in enumerate(shown)],
-                    ),
-                    form_button("打开所选目录", token, "project_open"),
-                ]
+        fields = []
+        if locations:
+            fields.append(text_block("常用位置"))
+            location_buttons = [
+                form_button(path[-100:], token, "project_location", f"_{i}")
+                for i, path in locations.items()
+            ]
+            fields.extend(actions(*location_buttons))
+        fields.append(text_block(f"当前目录\n{directory}"))
+        if shown:
+            heading = "点选子目录"
+            if len(children) > DIRECTORIES_PER_PAGE:
+                heading += f" · 第 {page + 1} 页"
+            fields.append(text_block(heading))
+            child_buttons = [
+                form_button(child.name[:100], token, "project_open", f"_{i}")
+                for i, child in enumerate(shown)
+            ]
+            fields.extend(actions(*child_buttons))
+        navigation = [
+            form_button(
+                "上级目录", token, "project_up", disabled=Path(directory).parent == Path(directory)
             )
-        else:
-            fields.append(text_block("没有子目录，可直接使用当前目录。"))
-        navigation = []
+        ]
         if page:
             navigation.append(form_button("上一页目录", token, "project_page", "_0"))
         if (page + 1) * DIRECTORIES_PER_PAGE < len(children):
             navigation.append(form_button("下一页目录", token, "project_page", "_1"))
-        if navigation:
-            fields.append(row(*navigation))
+        fields.extend(actions(*navigation))
+
+        more = [
+            {
+                "tag": "input",
+                "name": "directory",
+                "label": plain("完整路径"),
+                "placeholder": plain("输入托管机器上的已有目录"),
+                "max_length": CARD_DIRECTORY_LIMIT,
+                "default_value": directory,
+            },
+            form_button("跳转目录", token, "project_jump"),
+        ]
         if drive_options:
-            fields.append(
-                collapsed(
-                    "切换磁盘",
-                    [
-                        select("drive", "选择磁盘", list(drive_options.items())),
-                        form_button("打开磁盘", token, "project_drive"),
-                    ],
-                )
+            more.extend(
+                [
+                    select("drive", "选择磁盘", list(drive_options.items())),
+                    form_button("打开磁盘", token, "project_drive"),
+                ]
             )
-        fields.append(form_button("创建项目", token, "project_create", type="primary_filled"))
-        elements = [text_block("选择运行管理服务的机器上的已有目录。创建项目后可继续新建终端。")]
-        if notice:
-            elements.append(text_block(notice))
-        if len(children) > DIRECTORIES_PER_PAGE:
-            elements.append(text_block(f"子目录 · 第 {page + 1} 页，共 {len(children)} 个"))
+        fields.extend(
+            [
+                collapsed("更多位置", more),
+                {
+                    "tag": "input",
+                    "name": "project_name",
+                    "label": plain("项目名称（可选）"),
+                    "placeholder": plain("留空使用文件夹名"),
+                    "max_length": 100,
+                    "default_value": name,
+                },
+                form_button("创建项目", token, "project_create", type="primary_filled"),
+                collapsed(
+                    "新建目录",
+                    [
+                        {
+                            "tag": "input",
+                            "name": "folder_name",
+                            "label": plain("新文件夹名称"),
+                            "placeholder": plain("在当前目录下创建，例如 my_app"),
+                            "max_length": FOLDER_NAME_LIMIT,
+                            "default_value": folder,
+                        },
+                        form_button(
+                            "新建目录并创建项目", token, "project_create_folder", type="primary"
+                        ),
+                    ],
+                    expanded=bool(folder),
+                ),
+            ]
+        )
+        elements = [text_block(notice)] if notice else []
         elements.extend(
             [
                 {"tag": "form", "name": "project_form", "elements": fields},
@@ -340,6 +399,55 @@ class FeishuProjectControls:
             and self.store.feishu_card(context["source_token"], self.cards.clock())
             and self.cards._bound(settings, context["user_id"], context["chat_id"])
         )
+
+    def _create_project(self, settings, token, context):
+        scope = (settings.app_id, context["user_id"], context["chat_id"], context["project_flow"])
+        directory, key = normalize_directory(context["directory"])
+        name = context["project_name"]
+        folder = context.get("folder_name")
+        if not folder:
+            with self.store.lock:
+                if not self._authorized(settings, token, context):
+                    return None
+                return self.store.create_feishu_project(
+                    *scope, name or Path(directory).name or directory, directory, key
+                )
+
+        if Path(directory) != Path(context["directory"]):
+            raise Conflict("上级目录已变化，请重新选择后再创建。")
+        child = Path(directory) / folder
+        if len(str(child)) > CARD_DIRECTORY_LIMIT:
+            raise Conflict("新目录的完整路径超过 1000 个字符。")
+        with self.store.lock:
+            if not self._authorized(settings, token, context):
+                return None
+            if project := self.store.feishu_project_creation(*scope):
+                return project
+            try:
+                child.mkdir()
+            except FileExistsError as exc:
+                raise Conflict("同名文件或目录已存在。请换个名称，或点选已有目录。") from exc
+            except OSError as exc:
+                raise Conflict("无法新建目录，请检查当前目录是否可写。") from exc
+
+            created = False
+            try:
+                directory, key = normalize_directory(str(child))
+                if Path(directory) != child:
+                    raise Conflict("新目录位置已变化，请重新选择后再创建。")
+                if not self._authorized(settings, token, context):
+                    return None
+                project = self.store.create_feishu_project(*scope, name or folder, directory, key)
+                created = project["directory_key"] == key
+                return project
+            finally:
+                if not created:
+                    try:
+                        child.rmdir()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        raise Conflict(f"项目未登记，且无法清理目录，请检查 {child}。") from exc
 
     def deliver(self, settings, payload, notifier):
         from .feishu_cards import button, card, row, text_block
@@ -361,21 +469,10 @@ class FeishuProjectControls:
                 directory, notice = self._default_directory(context)
             elif operation == "project_up":
                 directory = str(Path(directory).parent)
-            if operation == "project_create":
-                request = ProjectRequest(name=context["project_name"], directory=directory)
-                directory, key = normalize_directory(request.directory)
-                with self.store.lock:
-                    if not self._authorized(settings, token, context):
-                        return
-                    project = self.store.create_feishu_project(
-                        settings.app_id,
-                        context["user_id"],
-                        context["chat_id"],
-                        context["project_flow"],
-                        request.name or Path(directory).name or directory,
-                        directory,
-                        key,
-                    )
+            if operation in {"project_create", "project_create_folder"}:
+                project = self._create_project(settings, token, context)
+                if project is None:
+                    return
                 listing = self.cards._context(
                     settings,
                     context["user_id"],
@@ -404,15 +501,22 @@ class FeishuProjectControls:
                     context.get("page", 0),
                     notice,
                 )
-        except (ValueError, OSError, Conflict) as exc:
+        except (ValueError, OSError, Conflict, sqlite3.Error) as exc:
             # Keep a working form and its draft available after a bad jump or failed creation.
             source = self.store.feishu_card(context["source_token"], self.cards.clock())
             fallback = source.get("directory") if source else None
             if not fallback:
                 fallback = str(Path.cwd().resolve())
+            notice = "项目登记失败，请稍后重试。" if isinstance(exc, sqlite3.Error) else str(exc)
+            folder = context.get("folder_name", "")
             try:
                 content = self.browser(
-                    settings, context, fallback, context["project_name"], notice=str(exc)
+                    settings,
+                    context,
+                    fallback,
+                    context["project_name"],
+                    notice=notice,
+                    folder=folder,
                 )
             except (ValueError, OSError):
                 content = self.browser(
@@ -420,7 +524,8 @@ class FeishuProjectControls:
                     context,
                     str(Path.cwd().resolve()),
                     context["project_name"],
-                    notice=str(exc),
+                    notice=notice,
+                    folder=folder,
                 )
         with self.store.lock:
             if not self._authorized(settings, token, context):

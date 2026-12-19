@@ -181,6 +181,25 @@ def test_codex_merged_footer_running_indicator_still_blocks_input():
     assert Detector().detect(screen).state == ScreenState.BUSY
 
 
+@pytest.mark.parametrize("warning", ["1 warning", "2 warnings"])
+@pytest.mark.parametrize("entered", ["", "开发"])
+def test_codex_warning_only_footer_recognizes_current_composer(warning, entered):
+    screen = modern_codex_screen(
+        "Worked for 24m 59s • 11:29\n1 background terminal running · /ps to view · /stop to close",
+        entered=entered,
+    )
+    screen.text = screen.text.rsplit("\n", 1)[0] + f"\n    ⚠ {warning} · f2 to view"
+    detector = Detector()
+    observation = detector.detect(screen)
+    assert observation.agent == Agent.CODEX
+    assert observation.state == (ScreenState.UNKNOWN if entered else ScreenState.READY)
+    assert detector.draft(screen) == ((Agent.CODEX, entered) if entered else None)
+
+    screen.cursor_offset = None
+    assert detector.detect(screen).state == ScreenState.UNKNOWN
+    assert detector.draft(screen) is None
+
+
 def test_modern_codex_running_indicator_wins_over_idle_placeholder():
     result = Detector().detect(
         modern_codex_screen("◦ Working (esc to interrupt)\n  └ Reading files")

@@ -492,20 +492,25 @@ class Store:
         )
         return rows[0]["directory"] if rows else None
 
+    def feishu_project_creation(self, app_id, user_id, chat_id, submission):
+        previous = self._rows(
+            "SELECT * FROM feishu_project_creations WHERE submission=?", (submission,)
+        )
+        if not previous:
+            return None
+        row = previous[0]
+        if (row["app_id"], row["user_id"], row["chat_id"]) != (app_id, user_id, chat_id):
+            raise Conflict("此创建请求属于其他会话")
+        if not row["project_id"]:
+            raise Conflict("此请求创建的项目已删除，请重新打开新建项目")
+        return self.get_project(row["project_id"])
+
     def create_feishu_project(
         self, app_id, user_id, chat_id, submission, name, directory, directory_key
     ):
         with self.transaction():
-            previous = self._rows(
-                "SELECT * FROM feishu_project_creations WHERE submission=?", (submission,)
-            )
-            if previous:
-                row = previous[0]
-                if (row["app_id"], row["user_id"], row["chat_id"]) != (app_id, user_id, chat_id):
-                    raise Conflict("此创建请求属于其他会话")
-                if not row["project_id"]:
-                    raise Conflict("此请求创建的项目已删除，请重新打开新建项目")
-                return self.get_project(row["project_id"])
+            if project := self.feishu_project_creation(app_id, user_id, chat_id, submission):
+                return project
             project_id = self._insert_project(name, directory, directory_key)
             self.db.execute(
                 "INSERT INTO feishu_project_creations VALUES(?,?,?,?,?)",

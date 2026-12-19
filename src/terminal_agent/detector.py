@@ -32,7 +32,9 @@ DEFAULT_RULES = {
 CODEX_MODEL_STATUS = re.compile(
     r"(?i)^GPT-[\w.-]+\s+(?:default|minimal|low|medium|high|xhigh|max|ultra)\s+·\s+.+$"
 )
-CODEX_SHORTCUTS = re.compile(r"^(?:← for agents · )?\? for shortcuts(?:\s.*)?$")
+CODEX_SHORTCUTS = re.compile(
+    r"^(?:(?:← for agents · )?\? for shortcuts(?:\s.*)?|⚠ \d+ warnings? · f2 to view)$"
+)
 TOOL_PROGRESS = re.compile(
     r"(?im)^\s*[•●]\s*(?:Ran |Read |Edited |Updated |Added |Deleted |Bash\(|Read\(|Edit\()"
 )

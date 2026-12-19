@@ -17,7 +17,7 @@ def terminal_elements(wrapper, descendants=None):
     ]
 
 
-def cursor_offset(pattern, text_range):
+def cursor_offset(pattern, text_range, text):
     """WT exposes its insertion caret as a single degenerate selection range."""
     try:
         selection = pattern.GetSelection()
@@ -28,11 +28,24 @@ def cursor_offset(pattern, text_range):
             return None
         if caret.CompareEndpoints(0, text_range, 0) < 0:
             return None
-        if caret.CompareEndpoints(0, text_range, 1) > 0:
-            return None
+        beyond_document = caret.CompareEndpoints(0, text_range, 1) > 0
+        if beyond_document:
+            # WT can report a document end before a caret that is still in its text.
+            visible_ranges = pattern.GetVisibleRanges()
+            if visible_ranges.Length != 1:
+                return None
+            visible = visible_ranges.GetElement(0)
+            if (
+                caret.CompareEndpoints(0, visible, 0) < 0
+                or caret.CompareEndpoints(0, visible, 1) > 0
+            ):
+                return None
         prefix = text_range.Clone()
         prefix.MoveEndpointByRange(1, caret, 0)
-        return len(prefix.GetText(-1))
+        prefix_text = prefix.GetText(-1)
+        if beyond_document and (not prefix_text or not text.startswith(prefix_text)):
+            return None
+        return len(prefix_text)
     except Exception:
         return None
 
@@ -45,7 +58,7 @@ def read_terminal_text(pattern, limit=24000):
     end.MoveEndpointByRange(0, end, 1)
     end.MoveEndpointByUnit(0, 0, -limit)
     text = end.GetText(-1)  # The range itself is already bounded.
-    offset = cursor_offset(pattern, end)
+    offset = cursor_offset(pattern, end, text)
     trimmed = max(0, len(text) - limit)
     if offset is not None:
         offset = offset - trimmed if offset >= trimmed else None
