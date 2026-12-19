@@ -27,6 +27,7 @@ from .models import TaskRequest
 from .scrollshot import HistoryChanged, RestoreError
 from .service import UNCERTAIN_TRACKING, raw_window
 from .storage import FEISHU_CARD_NO_EXPIRY, Conflict, NotFound, accepts_follow_ups
+from .text_normalizer import clean_result_text
 from .windows import SCREENSHOT_FAILURE_MESSAGES, InputError, ScreenshotFailure
 
 log = logging.getLogger(__name__)
@@ -2234,7 +2235,8 @@ class FeishuCards:
                 return
             if not screen.readable or screen.tabs != 1 or screen.panes != 1:
                 raise Conflict("当前无法可靠读取终端文字，请使用「查看截图」。")
-            if not screen.text.strip():
+            text = clean_result_text(screen.text)
+            if not text.strip():
                 raise Conflict("当前未读到终端文字，请使用「查看截图」。")
             request_id = payload["request_id"]
             notifier.send_text(
@@ -2244,14 +2246,14 @@ class FeishuCards:
                 uuid="terminal-text:" + request_id + ":header",
             )
             # Keep even four-byte Unicode comfortably within Feishu's text message limit.
-            for index, start in enumerate(range(0, len(screen.text), 4000)):
+            for index, start in enumerate(range(0, len(text), 4000)):
                 if not authorized():
                     return
                 notifier.send_text(
-                    context["chat_id"], screen.text[start:start + 4000],
+                    context["chat_id"], text[start:start + 4000],
                     uuid=f"terminal-text:{request_id}:{index}",
                 )
-            links = terminal_links(screen.text)
+            links = terminal_links(text)
             if links and authorized():
                 elements = [text_block("从当前终端文字中识别，请确认地址后打开。", muted=True)]
                 for index, url in enumerate(links[:10], 1):

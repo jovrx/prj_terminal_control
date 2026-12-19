@@ -21,6 +21,7 @@ from .channel_transports import build_transport, make_client
 from .models import STOPPED, RawWindow, TaskRequest
 from .service import raw_window
 from .storage import Conflict, NotFound
+from .text_normalizer import clean_result_text
 from .windows import same_window
 
 HELP = (
@@ -552,9 +553,12 @@ class ChannelService:
 
     @staticmethod
     def result_text(task):
+        summary = clean_result_text(
+            task.get("result_summary") or task.get("summary") or task.get("error") or ""
+        )
         return (
             f"任务：{task['task_id']}\n终端：{task['terminal_id']}\n状态：{task['status']}\n"
-            f"{task.get('result_summary') or task.get('summary') or task.get('error') or ''}"
+            f"{summary}"
         )[:6000]
 
     def collect_results(self):

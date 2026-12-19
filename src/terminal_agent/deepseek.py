@@ -6,6 +6,8 @@ import re
 import subprocess
 from uuid import uuid4
 
+from .text_normalizer import clean_result_text, decode_bytes
+
 PROMPT = "DeepSeek Harness > "
 RUNNING = "DeepSeek Harness | running"
 TURN = re.compile(r"DeepSeek Harness \| (completed|failed) ([0-9a-f]{12})")
@@ -45,12 +47,12 @@ def run_turn(launcher, instruction, session_id):
     reason = final.get("reason") if final else None
     failed = isinstance(reason, dict) and reason.get("kind") == "error"
     if result.returncode or final is None or failed:
-        diagnostic = result.stderr.decode("utf-8", errors="replace").strip()
+        diagnostic = clean_result_text(decode_bytes(result.stderr).text).strip()
         return session_id, diagnostic or "DeepSeek Harness did not return a final response.", False
     new_id = final.get("sessionId")
     if not isinstance(new_id, str) or not SESSION_ID.fullmatch(new_id):
         return session_id, "DeepSeek Harness returned an invalid session ID.", False
-    return new_id, str(final.get("text") or ""), True
+    return new_id, clean_result_text(str(final.get("text") or "")), True
 
 
 def main():

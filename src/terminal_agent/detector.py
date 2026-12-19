@@ -7,6 +7,7 @@ from .deepseek import PROMPT as DEEPSEEK_PROMPT
 from .deepseek import RUNNING as DEEPSEEK_RUNNING
 from .deepseek import TURN as DEEPSEEK_TURN
 from .models import Agent, Observation, Screen, ScreenState
+from .text_normalizer import clean_result_text, normalize_terminal_text
 
 DEFAULT_RULES = {
     "codex_identity": r"(?i)(?:OpenAI\s+Codex|Codex\s+(?:CLI|v\d))",
@@ -370,6 +371,8 @@ class Detector:
         return None
 
     def result_excerpt(self, baseline, current, instruction):
+        baseline = normalize_terminal_text(baseline).text
+        current = normalize_terminal_text(current).text
         instruction_lines = {line.strip() for line in instruction.splitlines()}
         ignored_rules = [
             self.rules[name]
@@ -385,4 +388,4 @@ class Detector:
             and not DEEPSEEK_TURN.fullmatch(line.rstrip())
             and not any(rule.search(line) for rule in ignored_rules)
         ]
-        return "\n".join(lines[-20:])[-2000:]
+        return clean_result_text("\n".join(lines[-20:])[-2000:])
