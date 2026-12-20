@@ -10,7 +10,7 @@ from terminal_agent.config import Settings
 from terminal_agent.feishu_cards import FeishuCards, terminal_links
 from terminal_agent.feishu_chat import FeishuChat
 from terminal_agent.models import Agent, Observation, Screen, ScreenState, Status, TaskRequest
-from terminal_agent.storage import TASK_RESULT_TEXT_LIMIT, Conflict, Store
+from terminal_agent.storage import Conflict, Store
 
 from .test_feishu_cards import buttons, click
 from .test_feishu_cards import cards_context as cards_context
@@ -36,12 +36,16 @@ def output_cards(sent):
     return [item for item in sent if item[2].startswith("terminal-text:")]
 
 
-def card_markdown(content):
-    return next(
+def card_markdowns(content):
+    return (
         element["content"]
         for element in content["body"]["elements"]
         if element.get("tag") == "markdown"
     )
+
+
+def card_markdown(content):
+    return next(card_markdowns(content))
 
 
 def unbox(markdown):
@@ -77,8 +81,10 @@ def test_text_delivery_preserves_long_unicode_output_and_query_links(cards_conte
     cards_sent = output_cards(sent)
     assert not texts
     assert "终端文字" in cards_sent[0][1]["header"]["title"]["content"]
-    assert "".join(unbox(card_markdown(item[1])) for item in cards_sent) == text
-    assert all(card_markdown(item[1]).startswith("```text\n") for item in cards_sent)
+    blocks = [block for _, card, _ in cards_sent for block in card_markdowns(card)]
+    assert "".join(map(unbox, blocks)) == text
+    assert all(block.startswith("```text\n") for block in blocks)
+    assert all(len(unbox(block).splitlines()) <= 16 for block in blocks)
     assert len({item[2] for item in cards_sent}) == len(cards_sent)
     link_card = next(item for item in sent if item[2].startswith("terminal-text-links:"))
     links = [b["behaviors"][0] for b in buttons(link_card[1])]
@@ -139,9 +145,11 @@ def test_text_read_rejects_changed_terminal_without_capture(cards_context):
     assert "身份已变化" in texts[0][1]
 
 
-@pytest.mark.parametrize(("image_key", "is_json"), [("", False), ("img_saved", True)])
+@pytest.mark.parametrize(("image_key", "is_json", "legacy_truncated"), [
+    ("", False, False), ("img_saved", True, False), ("", False, True),
+])
 def test_completed_result_uses_same_saved_text_in_feishu_and_web_after_restart(
-    cards_context, image_key, is_json, tmp_path,
+    cards_context, image_key, is_json, legacy_truncated, tmp_path,
 ):
     store, target, settings, cards, outgoing = cards_context
     origin = {"app_id": settings.app_id, "user_id": "ou_owner", "chat_id": "oc_private"}
@@ -154,9 +162,15 @@ def test_completed_result_uses_same_saved_text_in_feishu_and_web_after_restart(
     result = (
         '{"passed":32,"detail":"**全部通过**"}'
         if is_json
-        else "首个任务结果\n    保留缩进\n" * 950 + "首个任务完成"
+        else "结果开头：汉字😀\n" + "首个任务结果\n    保留缩进\n" * 950 + "首个任务完成"
     )
-    store.transition(task["task_id"], Status.COMPLETED, "fixture", result_text=result)
+    saved_text = result[-12000:] if legacy_truncated else result
+    store.transition(task["task_id"], Status.COMPLETED, "fixture", result_text=saved_text)
+    if legacy_truncated:
+        with store.transaction():
+            store.db.execute(
+                "UPDATE task_result_texts SET truncated=1 WHERE task_id=?", (task["task_id"],),
+            )
     content = cards.result_card(settings, "ou_owner", "oc_private", task["task_id"], image_key)
     next_task, _ = store.create_task(
         TaskRequest(agent="codex", terminal_id=target, instruction="second task"),
@@ -186,9 +200,9 @@ def test_completed_result_uses_same_saved_text_in_feishu_and_web_after_restart(
             response = client.get(url, headers={"Authorization": "Bearer local-test-token"})
         assert response.status_code == 200
         assert response.json()["result_text"] == {
-            "text": result[-TASK_RESULT_TEXT_LIMIT:],
+            "text": saved_text,
             "source": "terminal_diff",
-            "truncated": not is_json,
+            "truncated": legacy_truncated,
         }
         display = response.json()["result_display"]
         if is_json:
@@ -199,15 +213,11 @@ def test_completed_result_uses_same_saved_text_in_feishu_and_web_after_restart(
             assert unbox(markdown) == display["formatted"]
             assert '  "detail": "**全部通过**"' in display["formatted"]
         else:
-            assert "已保存最后" in sent[0][1]["body"]["elements"][0]["text"]["content"]
-            assert unbox(card_markdown(sent[0][1])) == display["preview"]
-            panels = [item[1]["body"]["elements"][-1] for item in output_cards(sent)]
-            assert len(panels) > 1
-            assert all(panel["tag"] == "collapsible_panel" and not panel["expanded"]
-                       for panel in panels)
-            assert "".join(unbox(panel["elements"][0]["content"]) for panel in panels) == (
-                response.json()["result_text"]["text"]
-            )
+            description = sent[0][1]["body"]["elements"][0]["text"]["content"]
+            assert ("只保留了最后" in description) == legacy_truncated
+            assert len(output_cards(sent)) > 1
+            blocks = [block for _, card, _ in output_cards(sent) for block in card_markdowns(card)]
+            assert "".join(map(unbox, blocks)) == saved_text
     finally:
         reopened.close()
 

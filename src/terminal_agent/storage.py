@@ -11,7 +11,6 @@ from .command_catalog import DEVELOPMENT_RESET_COMMAND, input_kind
 from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
 
 FEISHU_CARD_NO_EXPIRY = -1
-TASK_RESULT_TEXT_LIMIT = 12000
 # Only workspaces launched with the creation-time default use a fixed title.
 _CREATION_TIME_TITLE = (
     "EXISTS(SELECT 1 FROM terminal_launches l "
@@ -1392,11 +1391,8 @@ class Store:
                 )
             if result_text:
                 self.db.execute(
-                    "INSERT INTO task_result_texts(task_id,text,truncated) VALUES(?,?,?)",
-                    (
-                        task_id, result_text[-TASK_RESULT_TEXT_LIMIT:],
-                        len(result_text) > TASK_RESULT_TEXT_LIMIT,
-                    ),
+                    "INSERT INTO task_result_texts(task_id,text,truncated) VALUES(?,?,0)",
+                    (task_id, result_text),
                 )
                 result_summary = "\n".join(result_text.splitlines()[-20:])[-2000:]
             if result_summary is not None:

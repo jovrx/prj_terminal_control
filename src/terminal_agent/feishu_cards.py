@@ -2290,7 +2290,7 @@ class FeishuCards:
                     else "从本轮任务结束时可读取的终端输出中提取。"
                 )
                 if saved["truncated"]:
-                    description += "\n内容过长，已保存最后 12,000 个字符。"
+                    description += "\n这条旧记录只保留了最后 12,000 个字符。"
                 display = present_result_text(text, truncated=saved["truncated"])
             else:
                 target, text = self._read_current_terminal_text(
@@ -2309,17 +2309,12 @@ class FeishuCards:
                 if not authorized():
                     return
                 segment = f" · {index}/{len(chunks)}" if len(chunks) > 1 else ""
-                output_block = markdown_block(_markdown_code_block(chunk, display.language))
-                if display.preview:
-                    elements = []
-                    if index == 1:
-                        elements.extend([
-                            text_block(description, muted=True),
-                            markdown_block(_markdown_code_block(display.preview)),
-                        ])
-                    elements.append(collapsed("展开文字" + segment, [output_block]))
-                else:
-                    elements = [text_block(description, muted=True), output_block]
+                elements = [text_block(description, muted=True)] if index == 1 else []
+                lines = chunk.splitlines(keepends=True)
+                block_lines = 16
+                for start in range(0, len(lines), block_lines):
+                    block = "".join(lines[start : start + block_lines])
+                    elements.append(markdown_block(_markdown_code_block(block, display.language)))
                 notifier.send_card(
                     context["chat_id"],
                     card(title + segment, elements, "green"),
