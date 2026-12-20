@@ -46,6 +46,29 @@ $env:TERMINAL_AGENT_API_TOKEN
 
 运行数据默认位于 `data/terminal-agent.db`，日志位于 `logs/terminal-agent.log`。数据库包含任务正文与截图；备份时请一并考虑。
 
+## 一个飞书机器人管理多台机器
+
+网关主机运行默认飞书机器人，同时可以管理自己的终端。其他 Windows 机器运行 TermLooper 执行节点，主动连接网关。每台机器在自己的 Web 控制台登记项目目录并分配终端。
+
+在网关主机的 `config.local.toml` 顶层为本机设置唯一的 `machine_id` 和显示用的 `machine_name`，将 `[fleet]` 的 `role` 设为 `"gateway"`。启动环境中的 `TERMINAL_AGENT_NODE_TOKENS` 是节点 ID 到令牌的 JSON 映射。例如 PowerShell 中可配置：
+
+```powershell
+$termlooperNodeToken = .venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(32))"
+$env:TERMINAL_AGENT_NODE_TOKENS = @{ "dev-b" = $termlooperNodeToken } | ConvertTo-Json -Compress
+```
+
+在每台执行机器上设置自己的 `machine_id`，例如 `dev-b`。将 `[fleet]` 的 `role` 设为 `"node"`，把 `gateway_url` 设为可访问的 `wss://网关域名`，并在启动环境中设置对应的 `TERMINAL_AGENT_NODE_TOKEN`。每台节点使用各自的令牌，并在当前登录用户的交互桌面运行。飞书凭证配置在网关主机，执行节点可设置 `[feishu]` 的 `enabled = false`。
+
+网关 Web 服务继续监听回环地址。跨机器部署时，用支持 WebSocket 的 HTTPS 反向代理将 `/fleet/v1/node` 转发到网关的 `127.0.0.1:8765`，保留 `Authorization`、`X-TermLooper-Node` 请求头和 `X-TermLooper-Task-Controls` 双向报头。节点的 `gateway_url` 填代理地址，协议路径由程序添加。节点主动连接，无需对外开放自己的管理接口。
+
+绑定网关的默认机器人私聊后，发送「多机项目」，依次选择项目和空闲终端，再发送「多机任务：你的要求」。机器人将进度、文本结果和已保存的任务完成截图发回同一私聊。已有固定项目或固定终端的机器人需要先解除固定绑定。普通「终端」入口仍可操作网关本机终端。
+
+发送「多机停止跟踪 任务编号」并点击「确认停止跟踪」。任务编号见提交回执。尚未派发的任务会撤回，已派发的任务由在线执行节点确认停止跟踪。已启动的 Agent 会继续运行，终端占用遵循现有的终端保护规则。网关和执行节点都更新后，远端才支持截图回传和停止跟踪。
+
+用网关的管理令牌登录 Web 控制台，在「多机管理」查看各机器的连接状态、项目和已分配终端。选择机器、项目和终端即可提交任务。下方任务列表汇总经网关派发的 Web 和飞书任务，可按机器筛选、查看文本结果和已保存在网关的截图，也可从详情发起停止跟踪。节点直接通过本机入口创建的任务仍在各自的本机控制台查看。
+
+网关保存的新截图可在「设置」的数据维护区域预览并按保留天数清理。飞书尚在发送的截图会保留到发送流程结束。Web 控制台使用网关原有的本地地址和授权。
+
 ## 连续多版本自动开发
 
 控制台新增「自动开发」页面，适合在仍然保留当前 Windows Terminal 可见交互的情况下，连续执行多个版本。一次填写项目、终端、Agent 和版本列表后，TermLooper 会：

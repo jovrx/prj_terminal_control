@@ -36,7 +36,7 @@ PAGE_SIZE = 4
 PERSISTENT_CARD_KINDS = {"list", "workspace", "result", "fixed_terminal", "project_unavailable"}
 CONFIRMATION_CARD_KINDS = {
     "release", "clear_confirmation", "unbind_confirmation",
-    "close_terminal_confirmation", "recover_close_confirmation",
+    "close_terminal_confirmation", "recover_close_confirmation", "fleet_stop_confirmation",
 }
 QUEUED_CARD_KINDS = {
     "create_terminal_request", "development_request", "project_request", "project_suggestion_scan",
@@ -1084,6 +1084,8 @@ class FeishuCards:
                 return response(
                     "卡片已过期或失效，请点击菜单「终端」或发送「终端」重新打开。", error=True,
                 )
+            if isinstance(operation, str) and operation.startswith("fleet_") and self.chat.fleet:
+                return self.chat.fleet.action(settings, context, operation, value)
             if handled := self.development.handle(
                 settings, header, event, context, token, operation
             ):

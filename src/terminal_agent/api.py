@@ -29,6 +29,7 @@ from .feishu_settings import FeishuBotPatch, FeishuPatch, FeishuSharedPatch, res
 from .feishu_ws import FeishuWebsocket
 from .hook_registration import ConfirmRegistration, RegistrationRequest
 from .hook_store import HookEvent
+from .machine_fleet import SOCKET_PATH, ExecutionNode, FleetGateway, FleetTaskCreate
 from .models import Status, TaskRequest
 from .projects import (
     ProjectPatch,
@@ -103,16 +104,34 @@ class RoadmapRunCreate(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
 
 
+class MachineRegistration(BaseModel):
+    machine_id: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$")
+    name: str = Field(min_length=1, max_length=100)
+    endpoint: str = Field(default="", max_length=2048)
+    role: Literal["gateway", "node"] = "node"
+
+
 def create_app(settings: Settings, *, store=None, manager=None, background=True):
     owns_store = store is None
-    store = store or Store(settings.database_path)
+    store = store or Store(
+        settings.database_path,
+        machine_id=settings.machine_id,
+        machine_name=settings.machine_name,
+    )
     apply_overrides(settings, store.get_runtime_settings())
     restore_feishu(settings, store)
     store.scope_legacy_feishu_events(settings.feishu.app_id)
     manager = manager or Manager(
         settings, store, WindowsBackend(settings.uia_timeout_seconds, settings.paste_settle_seconds)
     )
-    fleet = FeishuFleet(settings, store, manager, FeishuWebsocket)
+    node = ExecutionNode(manager) if settings.fleet.role != "standalone" else None
+    gateway = (
+        FleetGateway(store, node, settings.fleet.node_tokens)
+        if settings.fleet.role == "gateway" else None
+    )
+    if node:
+        store.register_machine(store.machine_id, store.machine_name, role=settings.fleet.role)
+    fleet = FeishuFleet(settings, store, manager, FeishuWebsocket, gateway=gateway)
     notifier = fleet.get("default").notifier
     channels = ChannelService(store, manager)
 
@@ -135,16 +154,23 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             instance_lock.__enter__()
         store.recover()
         if background:
-            for operation, interval in (
+            operations = [
                 (manager.tick, lambda: settings.poll_seconds),
                 (manager.refresh_terminal_names, lambda: settings.poll_seconds),
                 (flush_notifications, lambda: 1),
                 (fleet.tick, lambda: 0.5),
                 (channels.tick, lambda: 1),
-            ):
+            ]
+            if gateway:
+                operations.append((gateway.local_tick, lambda: 2))
+            for operation, interval in operations:
                 thread = threading.Thread(
                     target=run_worker, args=(operation, interval, stop), daemon=True
                 )
+                thread.start()
+                workers.append(thread)
+            if settings.fleet.role == "node":
+                thread = threading.Thread(target=node.run, args=(settings.fleet, stop), daemon=True)
                 thread.start()
                 workers.append(thread)
         try:
@@ -168,6 +194,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     app.state.notifier = notifier
     app.state.feishu_fleet = fleet
     app.state.channels = channels
+    app.state.machine_gateway = gateway
+    if gateway:
+        app.add_api_websocket_route(SOCKET_PATH, gateway.websocket)
     bearer = HTTPBearer(auto_error=False)
 
     def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -316,6 +345,9 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         connections = fleet.status()
         result = {
             "appearance": public_appearance(store),
+            "machine": store.get_machine(store.machine_id),
+            "machines": machines(),
+            "fleet_gateway": gateway is not None,
             "last_tick_at": manager.last_tick_at,
             "last_error": manager.last_error,
             "notifications_configured": notifier.configured,
@@ -346,6 +378,53 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.get("/api/projects", dependencies=protected)
     def projects():
         return store.list_projects()
+
+    @app.get("/api/machines", dependencies=protected)
+    def machines():
+        return gateway.machines() if gateway else store.list_machines()
+
+    if gateway:
+        @app.get("/api/fleet/machines", dependencies=protected)
+        def fleet_machines():
+            return gateway.console_inventory()
+
+        @app.get("/api/fleet/tasks", dependencies=protected)
+        def fleet_tasks(
+            machine_id: Annotated[str | None, Query(max_length=80)] = None,
+            limit: Annotated[int, Query(ge=1, le=100)] = 30,
+            offset: Annotated[int, Query(ge=0)] = 0,
+        ):
+            return gateway.console_tasks(machine_id, limit, offset)
+
+        @app.post("/api/fleet/tasks", status_code=201, dependencies=protected)
+        def create_fleet_task(body: FleetTaskCreate):
+            return gateway.queue_web(body)
+
+        @app.get("/api/fleet/tasks/{task_id}", dependencies=protected)
+        def fleet_task(task_id: str):
+            return gateway.console_task(task_id)
+
+        @app.post("/api/fleet/tasks/{task_id}/stop-tracking", dependencies=protected)
+        def stop_fleet_task(task_id: str):
+            return gateway.stop_web(task_id)
+
+        @app.get("/api/fleet/tasks/{task_id}/screenshot", dependencies=protected)
+        def fleet_screenshot(task_id: str):
+            return Response(
+                gateway.console_screenshot(task_id),
+                media_type="image/png",
+                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
+    @app.post("/api/machines", status_code=201, dependencies=protected)
+    def register_machine(body: MachineRegistration):
+        return store.register_machine(
+            body.machine_id, body.name, endpoint=body.endpoint, role=body.role
+        )
+
+    @app.post("/api/machines/{machine_id}/heartbeat", dependencies=protected)
+    def machine_heartbeat(machine_id: str):
+        return store.touch_machine(machine_id)
 
     @app.get("/api/projects/{project_id}/roadmap", dependencies=protected)
     def project_roadmap(project_id: str):
@@ -569,24 +648,37 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
         return await run_in_threadpool(manager.hooks.receive, token, event)
 
-    def project_directory(value):
+    def project_directory(value, *, require_exists=True):
         try:
-            return normalize_directory(value)
+            return normalize_directory(value, require_exists=require_exists)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
     @app.post("/api/projects", status_code=201, dependencies=protected)
     def create_project(body: ProjectRequest):
-        directory, key = project_directory(body.directory)
+        machine_id = body.machine_id or settings.machine_id
+        store.get_machine(machine_id)
+        directory, key = project_directory(
+            body.directory, require_exists=machine_id == settings.machine_id
+        )
         return store.create_project(
-            body.name or Path(directory).name or directory, directory, key, body.sort_order
+            body.name or Path(directory).name or directory,
+            directory,
+            key,
+            body.sort_order,
+            machine_id,
         )
 
     @app.patch("/api/projects/{project_id}", dependencies=protected)
     def update_project(project_id: str, body: ProjectPatch):
         changes = body.model_dump(exclude_unset=True)
         if "directory" in changes:
-            changes["directory"], changes["directory_key"] = project_directory(body.directory)
+            machine_id = changes.get("machine_id") or store.get_project(project_id)["machine_id"]
+            changes["directory"], changes["directory_key"] = project_directory(
+                body.directory, require_exists=machine_id == settings.machine_id
+            )
+        if "machine_id" in changes:
+            store.get_machine(changes["machine_id"])
         if changes.get("name") == "":
             raise HTTPException(422, "项目名称不能为空")
         with manager.lock:

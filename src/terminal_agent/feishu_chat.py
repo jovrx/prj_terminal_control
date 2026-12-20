@@ -38,6 +38,7 @@ class FeishuChat:
         self.conversations = OrderedDict()
         self.seen = OrderedDict()
         self.cards = None
+        self.fleet = None
 
     def issue_code(self, settings):
         if not settings.enabled or not settings.app_id or not settings.app_secret:
@@ -152,6 +153,10 @@ class FeishuChat:
                 )
                 return {"handled": True, "pairing_required": True}
             raise EventError("sender or chat is not allowed")
+        if self.fleet:
+            content = self.fleet.message(settings, key, chat_type, message_id, text)
+            if content is not None:
+                return reply(content)
         if (
             self.cards
             and chat_type == "p2p"

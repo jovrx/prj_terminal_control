@@ -16,6 +16,7 @@ from .development_history import stop_queued
 from .feishu import FeishuBusy, FeishuIngress, Notifier
 from .feishu_cards import FeishuCards
 from .feishu_chat import FeishuChat
+from .feishu_fleet import FeishuFleetControls
 from .feishu_images import FeishuImages
 from .feishu_network import NetworkState
 from .feishu_settings import persist_fleet
@@ -167,6 +168,8 @@ class FeishuRuntime:
         delivered = self.cards.flush_results(self.settings, self.notifier)
         if delivered is not None:
             self.reply_failed = reply_error or not delivered
+        if self.chat.fleet:
+            self.chat.fleet.flush(self.settings, self.notifier)
 
     def _deliver_reply(self, config, message_id, content):
         if isinstance(content, dict) and "incoming_image" in content:
@@ -254,10 +257,11 @@ class FeishuRuntime:
 
 
 class FeishuFleet:
-    def __init__(self, settings, store, manager, websocket_factory):
+    def __init__(self, settings, store, manager, websocket_factory, *, gateway=None):
         self.settings, self.store, self.manager = settings, store, manager
         self.lock, self.notification_lock = threading.RLock(), threading.RLock()
         self.websocket_factory = websocket_factory
+        self.gateway = gateway
         self.network = NetworkState()
         self.runtimes = {bot_id: self._runtime(config) for bot_id, config in self.configs().items()}
         self.retired = []
@@ -270,6 +274,8 @@ class FeishuFleet:
 
     def _runtime(self, config):
         runtime = FeishuRuntime(config, self.store, self.manager, self.lock, self.websocket_factory)
+        if self.gateway and config is self.settings.feishu:
+            runtime.chat.fleet = FeishuFleetControls(self.gateway, runtime.cards)
         if isinstance(runtime.websocket, FeishuWebsocket):
             runtime.websocket.network = self.network
         return runtime

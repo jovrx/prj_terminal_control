@@ -49,6 +49,7 @@ import ThemePicker from './components/ThemePicker.vue'
 import TaskPoolPanel from './components/TaskPoolPanel.vue'
 import AutonomousDevelopmentPanel from './components/AutonomousDevelopmentPanel.vue'
 import HookHistory from './components/HookHistory.vue'
+import FleetPanel from './components/FleetPanel.vue'
 
 const {
   authenticated,
@@ -69,10 +70,20 @@ const {
   login,
   logout,
 } = useConsole()
-type View = 'overview' | 'terminals' | 'tasks' | 'task-pool' | 'autonomous' | 'hooks' | 'channels' | 'settings'
+type View =
+  | 'overview'
+  | 'terminals'
+  | 'fleet'
+  | 'tasks'
+  | 'task-pool'
+  | 'autonomous'
+  | 'hooks'
+  | 'channels'
+  | 'settings'
 const navigation = [
   { key: 'overview' as View, label: '工作台总览', short: '总览', icon: LayoutDashboard },
   { key: 'terminals' as View, label: '终端管理', short: '终端', icon: TerminalSquare },
+  { key: 'fleet' as View, label: '多机管理', short: '多机', icon: Monitor },
   { key: 'tasks' as View, label: '任务记录', short: '记录', icon: ClipboardList },
   { key: 'hooks' as View, label: 'Hook 事件历史', short: '事件', icon: Activity },
   { key: 'task-pool' as View, label: '任务池', short: '任务池', icon: Layers },
@@ -80,6 +91,9 @@ const navigation = [
   { key: 'channels' as View, label: '渠道', short: '渠道', icon: Plug },
   { key: 'settings' as View, label: '设置', short: '设置', icon: Settings2 },
 ]
+const availableNavigation = computed(() =>
+  navigation.filter((item) => item.key !== 'fleet' || runtime.value?.fleet_gateway),
+)
 const initial = (
   window.location.hash === '#feishu-configuration' ? 'channels' : window.location.hash.slice(1)
 ) as View
@@ -87,6 +101,7 @@ const view = ref<View>(navigation.some((item) => item.key === initial) ? initial
 const titles = {
   overview: '工作台总览',
   terminals: '终端管理',
+  fleet: '多机管理',
   tasks: '任务记录',
   hooks: 'Hook 事件历史',
   'task-pool': '任务池',
@@ -96,6 +111,7 @@ const titles = {
 }
 const subtitles = {
   terminals: '按项目组织终端，在项目目录开启独立窗口。',
+  fleet: '查看各机器的项目与终端，并跟踪经网关派发的任务。',
   tasks: '每个任务的执行过程，都有迹可循。',
   hooks: '按终端查看 Hook 事件与关联任务。',
   'task-pool': '维护可重复使用的一次性任务模板。',
@@ -103,6 +119,10 @@ const subtitles = {
   channels: '管理消息渠道、任务接收与状态通知。',
   settings: '按你的工作方式，配置本地控制台。',
 }
+watch([authenticated, runtime], () => {
+  if (authenticated.value && view.value === 'fleet' && !runtime.value?.fleet_gateway)
+    view.value = 'overview'
+})
 watch(
   view,
   (value) => {
@@ -194,7 +214,7 @@ function retry() {
 <template>
   <ElConfigProvider :locale="zhCn">
     <LoginView v-if="!authenticated" :loading="loading" :error="loginError" @login="login" />
-    <div v-else class="app-shell">
+    <div v-else class="app-shell" :class="{ 'has-fleet-navigation': runtime?.fleet_gateway }">
       <aside class="sidebar">
         <a class="brand" href="/#overview" @click.prevent="view = 'overview'"
           ><img class="brand-icon" src="/assets/termlooper-logo.png" alt="TermLooper Logo" />
@@ -203,7 +223,7 @@ function retry() {
         <span class="nav-label">工作空间</span>
         <nav aria-label="主导航">
           <button
-            v-for="item in navigation"
+            v-for="item in availableNavigation"
             :key="item.key"
             :aria-label="item.label"
             :title="item.label"
@@ -241,15 +261,14 @@ function retry() {
       <div class="main-region">
         <header class="topbar">
           <div class="breadcrumb">
-            <Monitor :size="16" />本地工作空间<ChevronRight :size="13" /><span>{{
-              titles[view]
-            }}</span>
+            <Monitor :size="16" />{{ view === 'fleet' ? '网关工作空间' : '本地工作空间'
+            }}<ChevronRight :size="13" /><span>{{ titles[view] }}</span>
           </div>
           <div class="topbar-right">
-            <span class="last-sync"
+            <span v-if="view !== 'fleet'" class="last-sync"
               ><RefreshCw :size="13" />{{ formatTime(refreshedAt) }} 同步</span
             >
-            <span class="live-connection" :class="{ disconnected: !online }"
+            <span v-if="view !== 'fleet'" class="live-connection" :class="{ disconnected: !online }"
               ><span class="live-dot"></span>{{ online ? '服务在线' : '连接异常' }}</span
             >
             <span class="topbar-separator"></span>
@@ -278,7 +297,7 @@ function retry() {
               >
             </div>
           </div>
-          <div v-if="connectionError" class="connection-banner" role="alert">
+          <div v-if="connectionError && view !== 'fleet'" class="connection-banner" role="alert">
             <WifiOff :size="19" />
             <div>
               <strong>{{ online ? '监控提示' : '连接已中断或监控未就绪' }}</strong
@@ -435,6 +454,7 @@ function retry() {
                 />
               </div></section
           ></template>
+          <FleetPanel v-else-if="view === 'fleet' && runtime?.fleet_gateway" :request="request" />
           <AutonomousDevelopmentPanel
             v-else-if="view === 'autonomous'"
             :projects="projects"

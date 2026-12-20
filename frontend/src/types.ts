@@ -34,6 +34,7 @@ export interface Terminal {
   current_task_id: string | null
   project_id: string | null
   display_name: string | null
+  machine_id: string | null
 }
 export interface Project {
   project_id: string
@@ -42,6 +43,7 @@ export interface Project {
   sort_order: number
   created_at: string
   updated_at: string
+  machine_id: string | null
 }
 export interface ProjectSuggestion {
   terminal_id: string
@@ -215,6 +217,57 @@ export interface TaskPoolItem {
   created_at: string
   updated_at: string
 }
+export interface Machine {
+  machine_id: string
+  name: string
+  endpoint: string
+  role: 'gateway' | 'node'
+  status: string
+  last_seen: string
+  created_at: string
+  updated_at: string
+}
+export interface FleetProject {
+  project_id: string
+  name: string
+}
+export interface FleetTerminal {
+  terminal_id: string
+  project_id: string
+  name: string
+  agent: Agent
+  ready: boolean
+}
+export interface FleetMachine {
+  machine_id: string
+  name: string
+  online: boolean
+  local: boolean
+  last_seen: string | null
+  can_stop: boolean
+  projects: FleetProject[]
+  terminals: FleetTerminal[]
+}
+export interface FleetTask {
+  task_id: string
+  machine_id: string
+  machine_name: string
+  project_name: string
+  terminal_name: string
+  instruction: string
+  agent: TaskAgent
+  status: TaskStatus | 'PENDING' | 'REJECTED'
+  source: 'feishu' | 'web'
+  created_at: number
+}
+export interface FleetTaskDetail extends FleetTask {
+  terminal_id: string
+  result: string
+  sent: number
+  finished: number
+  stopping: number
+  has_screenshot: number
+}
 export interface History {
   id: number
   task_id: string
@@ -229,6 +282,9 @@ export interface Audit {
   detail: string
 }
 export interface RuntimeStatus {
+  fleet_gateway?: boolean
+  machine?: Machine
+  machines?: Machine[]
   channels?: Partial<
     Record<import('./channelTypes').MessageChannelId, import('./channelTypes').MessageChannelStatus>
   >

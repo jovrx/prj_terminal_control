@@ -2,6 +2,8 @@
 database_path = "data/terminal-agent.db"
 host = "127.0.0.1"
 port = 8765
+machine_id = "local"
+machine_name = "本机"
 # console_url = "https://termlooper.example.com/" # Optional console address for Feishu links.
 poll_seconds = 2
 # Before sending: deadline. After sending: one reminder, then keep tracking until completion.
@@ -30,6 +32,10 @@ deepseek_command = "dsh" # Or the absolute path to the DeepSeek Harness launcher
 development_target_branch = "" # Empty: choose master, then main.
 development_check_commands = [] # Example: [["python", "-m", "pytest", "-q"]]
 development_check_timeout = 300 # Seconds per command; Git whitespace check always runs.
+
+[fleet]
+role = "standalone" # gateway on the Feishu host, node on an execution machine
+# gateway_url = "wss://termlooper.example.com" # Node only; omit the trailing slash.
 
 [feishu]
 event_transport = "webhook" # Set "websocket" to receive using App ID + FEISHU_APP_SECRET.

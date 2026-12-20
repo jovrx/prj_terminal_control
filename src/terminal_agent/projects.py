@@ -7,15 +7,15 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-def normalize_directory(value: str) -> tuple[str, str]:
+def normalize_directory(value: str, *, require_exists=True) -> tuple[str, str]:
     if not value or any(ord(char) < 32 for char in value):
         raise ValueError("请输入有效的项目绝对目录")
     path = Path(value)
     if not path.is_absolute():
         raise ValueError("项目目录必须是绝对路径")
     try:
-        path = path.resolve(strict=True)
-        if not path.is_dir():
+        path = path.resolve(strict=require_exists)
+        if require_exists and not path.is_dir():
             raise ValueError("项目路径必须是目录")
     except (OSError, RuntimeError) as exc:
         raise ValueError("项目目录不存在或无法访问") from exc
@@ -34,6 +34,7 @@ class ProjectRequest(BaseModel):
     name: str = Field(default="", max_length=100)
     directory: str = Field(min_length=1, max_length=4096)
     sort_order: int = Field(default=0, strict=True, ge=-2147483648, le=2147483647)
+    machine_id: str | None = Field(default=None, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$")
 
     @field_validator("name")
     @classmethod
@@ -46,6 +47,7 @@ class ProjectRequest(BaseModel):
 class ProjectPatch(ProjectRequest):
     name: str | None = Field(default=None, max_length=100)
     directory: str | None = Field(default=None, min_length=1, max_length=4096)
+    machine_id: str | None = Field(default=None, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$")
 
     @field_validator("name", "directory", mode="before")
     @classmethod

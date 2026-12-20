@@ -1,4 +1,5 @@
 import json
+import socket
 import sqlite3
 import threading
 import uuid
@@ -35,11 +36,15 @@ class NotFound(Exception):
 
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, machine_id="local", machine_name=None):
         path = Path(path)
         self.path = path.absolute()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.machine_id = machine_id
+        self.machine_name = machine_name or (
+            socket.gethostname() if machine_id != "local" else "本机"
+        )
         self.capturing_windows = set()
         self.developing_windows = set()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
@@ -56,6 +61,16 @@ class Store:
                 updated_at TEXT, agent TEXT DEFAULT 'unknown',
                 screen_state TEXT DEFAULT 'unknown', confidence REAL DEFAULT 0,
                 reason TEXT DEFAULT 'not sampled'
+            );
+            CREATE TABLE IF NOT EXISTS machines (
+                machine_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                endpoint TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'node',
+                status TEXT NOT NULL DEFAULT 'online',
+                last_seen TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS tasks (
                 task_id TEXT PRIMARY KEY, terminal_id TEXT NOT NULL REFERENCES terminals,
@@ -127,7 +142,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS projects (
                 project_id TEXT PRIMARY KEY, name TEXT NOT NULL, directory TEXT NOT NULL,
                 directory_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL, machine_id TEXT
             );
             CREATE TABLE IF NOT EXISTS feishu_project_directories (
                 app_id TEXT NOT NULL, user_id TEXT NOT NULL, chat_id TEXT NOT NULL,
@@ -174,6 +189,12 @@ class Store:
         """)
         if "sort_order" not in {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}:
             self.db.execute("ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        project_columns = {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}
+        if "machine_id" not in project_columns:
+            self.db.execute("ALTER TABLE projects ADD COLUMN machine_id TEXT")
+        machine_columns = {r[1] for r in self.db.execute("PRAGMA table_info(machines)")}
+        if "endpoint" not in machine_columns:
+            self.db.execute("ALTER TABLE machines ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''")
         terminal_columns = {r[1] for r in self.db.execute("PRAGMA table_info(terminals)")}
         if "closed_at" not in terminal_columns:
             self.db.execute("ALTER TABLE terminals ADD COLUMN closed_at TEXT")
@@ -218,12 +239,26 @@ class Store:
             ("project_id", "TEXT REFERENCES projects(project_id) ON DELETE SET NULL"),
             ("display_name", "TEXT"),
             ("git_branch", "TEXT"),
+            ("machine_id", "TEXT"),
         ):
             if name not in terminal_columns:
                 self.db.execute(f"ALTER TABLE terminals ADD COLUMN {name} {definition}")
 
         # Keep ungrouped legacy bindings until the user chooses a project explicitly.
         with self.transaction():
+            now = now_iso()
+            self.db.execute(
+                "INSERT INTO machines(machine_id,name,last_seen,created_at,updated_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET name=excluded.name,"
+                "status='online',last_seen=excluded.last_seen,updated_at=excluded.updated_at",
+                (self.machine_id, self.machine_name, now, now, now),
+            )
+            for table in ("projects", "terminals"):
+                self.db.execute(
+                    f"UPDATE {table} SET machine_id=? "
+                    "WHERE machine_id IS NULL OR machine_id='local'",
+                    (self.machine_id,),
+                )
             self.db.execute(
                 "INSERT OR IGNORE INTO feishu_project_targets(app_id,project_id) "
                 "SELECT f.app_id,t.project_id FROM feishu_terminal_targets f "
@@ -310,6 +345,39 @@ class Store:
         with self.lock:
             self.db.close()
 
+    def register_machine(self, machine_id, name, *, endpoint="", role="node", status="online"):
+        now = now_iso()
+        with self.transaction():
+            self.db.execute(
+                "INSERT INTO machines(machine_id,name,endpoint,role,status,last_seen,"
+                "created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET name=excluded.name,"
+                "endpoint=excluded.endpoint,role=excluded.role,status=excluded.status,last_seen=excluded.last_seen,"
+                "updated_at=excluded.updated_at",
+                (machine_id, name, endpoint, role, status, now, now, now),
+            )
+        return self.get_machine(machine_id)
+
+    def touch_machine(self, machine_id, *, status="online"):
+        now = now_iso()
+        with self.transaction():
+            changed = self.db.execute(
+                "UPDATE machines SET status=?,last_seen=?,updated_at=? WHERE machine_id=?",
+                (status, now, now, machine_id),
+            ).rowcount
+        if not changed:
+            raise NotFound("机器不存在")
+        return self.get_machine(machine_id)
+
+    def get_machine(self, machine_id):
+        rows = self._rows("SELECT * FROM machines WHERE machine_id=?", (machine_id,))
+        if not rows:
+            raise NotFound("机器不存在")
+        return rows[0]
+
+    def list_machines(self):
+        return self._rows("SELECT * FROM machines ORDER BY name,machine_id")
+
     def _rows(self, query, parameters=()):
         with self.lock:
             return [dict(row) for row in self.db.execute(query, parameters).fetchall()]
@@ -340,16 +408,16 @@ class Store:
                 )
                 if previous:
                     self.db.execute(
-                        "UPDATE terminals SET title=?,visible=?,present=1,last_seen=?,"
+                        "UPDATE terminals SET title=?,visible=?,present=1,last_seen=?,machine_id=?,"
                         "closed_at=NULL WHERE terminal_id=?",
-                        (window.title, window.visible, timestamp, terminal_id),
+                        (window.title, window.visible, timestamp, self.machine_id, terminal_id),
                     )
                 else:
                     self.db.execute(
                         "INSERT INTO terminals(terminal_id,hwnd,pid,process_name,"
                         "process_created,title,visible,window_token,present,"
-                        "first_seen,last_seen,updated_at) "
-                        "VALUES(?,?,?,?,?,?,?,?,1,?,?,?)",
+                        "first_seen,last_seen,updated_at,machine_id) "
+                        "VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?)",
                         (
                             terminal_id,
                             window.hwnd,
@@ -362,6 +430,7 @@ class Store:
                             timestamp,
                             timestamp,
                             timestamp,
+                            self.machine_id,
                         ),
                     )
                 ids.append(terminal_id)
@@ -467,20 +536,32 @@ class Store:
             raise NotFound("项目不存在")
         return rows[0]
 
-    def create_project(self, name, directory, directory_key, sort_order=0):
+    def create_project(self, name, directory, directory_key, sort_order=0, machine_id=None):
         with self.transaction():
-            project_id = self._insert_project(name, directory, directory_key, sort_order)
+            project_id = self._insert_project(
+                name, directory, directory_key, sort_order, machine_id or self.machine_id
+            )
         return self.get_project(project_id)
 
-    def _insert_project(self, name, directory, directory_key, sort_order=0):
+    def _insert_project(self, name, directory, directory_key, sort_order=0, machine_id=None):
         project_id = f"project-{uuid.uuid4().hex[:12]}"
         timestamp = now_iso()
         try:
             self.db.execute(
                 "INSERT INTO projects "
-                "(project_id,name,directory,directory_key,created_at,updated_at,sort_order) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (project_id, name, directory, directory_key, timestamp, timestamp, sort_order),
+                "(project_id,name,directory,directory_key,created_at,updated_at,"
+                "sort_order,machine_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    project_id,
+                    name,
+                    directory,
+                    directory_key,
+                    timestamp,
+                    timestamp,
+                    sort_order,
+                    machine_id or self.machine_id,
+                ),
             )
         except sqlite3.IntegrityError as exc:
             raise Conflict("该目录已配置项目") from exc
@@ -513,7 +594,9 @@ class Store:
         with self.transaction():
             if project := self.feishu_project_creation(app_id, user_id, chat_id, submission):
                 return project
-            project_id = self._insert_project(name, directory, directory_key)
+            project_id = self._insert_project(
+                name, directory, directory_key, machine_id=self.machine_id
+            )
             self.db.execute(
                 "INSERT INTO feishu_project_creations VALUES(?,?,?,?,?)",
                 (submission, app_id, user_id, chat_id, project_id),
@@ -532,7 +615,7 @@ class Store:
             try:
                 self.db.execute(
                     "UPDATE projects SET name=?,directory=?,directory_key=?,"
-                    "updated_at=?,sort_order=? "
+                    "updated_at=?,sort_order=?,machine_id=? "
                     "WHERE project_id=?",
                     (
                         project["name"],
@@ -540,6 +623,7 @@ class Store:
                         project["directory_key"],
                         now_iso(),
                         project["sort_order"],
+                        project.get("machine_id") or self.machine_id,
                         project_id,
                     ),
                 )

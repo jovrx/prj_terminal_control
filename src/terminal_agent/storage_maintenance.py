@@ -9,6 +9,15 @@ SCREENSHOT_CANDIDATES = (
     " FROM task_screenshots s JOIN tasks t USING(task_id) "
     "WHERE t.screenshot_status='captured' AND julianday(t.screenshot_at)<julianday(?)"
 )
+FLEET_SCREENSHOT_CANDIDATES = (
+    " FROM fleet_result_images i JOIN fleet_tasks t USING(task_id) "
+    "WHERE i.captured_at<? AND (i.delivered=1 OR t.source='web')"
+)
+
+
+def _has_fleet_images(db):
+    columns = db.execute("PRAGMA table_info(fleet_result_images)")
+    return any(row[1] == "captured_at" for row in columns)
 
 
 def _reader(path):
@@ -32,6 +41,12 @@ def usage(path):
                    (SELECT COALESCE(SUM(length(png)), 0) FROM task_screenshots)
             FROM tasks
         """).fetchone()
+        if _has_fleet_images(db):
+            fleet_count, fleet_bytes = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(length(png)), 0) FROM fleet_result_images"
+            ).fetchone()
+            screenshots += fleet_count
+            png += fleet_bytes
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
         free_pages = db.execute("PRAGMA freelist_count").fetchone()[0]
         return {
@@ -70,6 +85,13 @@ def screenshot_preview(path, retention_days):
             "SELECT COUNT(*), COALESCE(SUM(length(s.png)), 0)" + SCREENSHOT_CANDIDATES,
             (cutoff.isoformat(),),
         ).fetchone()
+        if _has_fleet_images(db):
+            fleet_count, fleet_bytes = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(length(i.png)), 0)" + FLEET_SCREENSHOT_CANDIDATES,
+                (cutoff.timestamp(),),
+            ).fetchone()
+            count += fleet_count
+            size += fleet_bytes
     return {"cutoff": cutoff.isoformat(), "count": count, "bytes": size}
 
 
@@ -100,4 +122,21 @@ def prune_screenshots(store, cutoff):
         count += len(rows)
         size += sum(row["size"] for row in rows)
         last_id = ids[-1]
+    with store.lock:
+        has_fleet = _has_fleet_images(store.db)
+    if has_fleet:
+        while True:
+            with store.transaction():
+                rows = store.db.execute(
+                    "SELECT i.task_id, length(i.png) AS size" + FLEET_SCREENSHOT_CANDIDATES
+                    + " ORDER BY i.task_id LIMIT 25", (cutoff.timestamp(),),
+                ).fetchall()
+                if not rows:
+                    break
+                store.db.executemany(
+                    "DELETE FROM fleet_result_images WHERE task_id=?",
+                    ((row["task_id"],) for row in rows),
+                )
+            count += len(rows)
+            size += sum(row["size"] for row in rows)
     return {"count": count, "bytes": size}

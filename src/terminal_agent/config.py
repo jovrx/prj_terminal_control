@@ -1,10 +1,12 @@
+import json
 import os
 import re
 import tomllib
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 from .command_catalog import CATEGORIES, SOURCE_CATEGORIES
 from .detector import DEFAULT_RULES
@@ -114,6 +116,43 @@ class FeishuBotSettings(FeishuSettings):
     name: str = Field(default="新机器人", min_length=1, max_length=80)
 
 
+class FleetSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["standalone", "gateway", "node"] = "standalone"
+    gateway_url: str = ""
+    node_token: str = Field(default="", repr=False)
+    node_tokens: dict[str, str] = Field(default_factory=dict, repr=False)
+
+    @field_validator("node_tokens")
+    @classmethod
+    def valid_node_tokens(cls, tokens):
+        if any(
+            not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", node_id) or not cls.valid_token(token)
+            for node_id, token in tokens.items()
+        ) or len(set(tokens.values())) != len(tokens):
+            raise ValueError("节点 ID 和令牌必须有效，各节点使用不同令牌")
+        return tokens
+
+    @staticmethod
+    def valid_token(token):
+        return bool(re.fullmatch(r"[a-zA-Z0-9_-]{32,256}", token))
+
+    @model_validator(mode="after")
+    def valid_connection(self):
+        if self.role == "node":
+            url = urlsplit(self.gateway_url)
+            loopback = url.hostname in {"127.0.0.1", "::1", "localhost"}
+            if (
+                not url.hostname or url.username is not None or url.password is not None
+                or url.query or url.fragment or url.path.endswith("/")
+                or (url.scheme != "wss" and not (url.scheme == "ws" and loopback))
+            ):
+                raise ValueError("节点需要 wss 网关地址，回环地址可使用 ws")
+            if not self.valid_token(self.node_token):
+                raise ValueError("请配置有效的 TERMINAL_AGENT_NODE_TOKEN")
+        return self
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     database_path: str = "data/terminal-agent.db"
@@ -121,6 +160,11 @@ class Settings(BaseModel):
     port: int = Field(default=8765, ge=1, le=65535)
     console_url: HttpUrl | None = None
     api_token: str = Field(default="", repr=False)
+    machine_id: str = Field(
+        default="local", min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$"
+    )
+    machine_name: str = Field(default="本机", min_length=1, max_length=100)
+    fleet: FleetSettings = Field(default_factory=FleetSettings)
     poll_seconds: float = Field(default=2, ge=0.1, le=60)
     timeout_seconds: int = Field(default=1800, ge=1, le=86400)
     startup_seconds: int = Field(default=45, ge=1, le=300)
@@ -147,6 +191,14 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def valid_commands_and_rules(self):
+        if self.fleet.role != "standalone" and self.machine_id == "local":
+            raise ValueError("多机模式需要单独配置 machine_id")
+        if self.machine_id in self.fleet.node_tokens:
+            raise ValueError("网关和节点必须使用不同的 machine_id")
+        if self.api_token and self.api_token in (
+            self.fleet.node_token, *self.fleet.node_tokens.values(),
+        ):
+            raise ValueError("节点令牌与管理 API 令牌必须不同")
         if self.recovery_max_minutes < self.recovery_min_minutes:
             raise ValueError("自动恢复最大间隔不能小于最小间隔")
         app_ids = [
@@ -186,6 +238,15 @@ def load_settings(path: str | Path | None = None) -> Settings:
             data = tomllib.load(stream)
     if token := os.environ.get("TERMINAL_AGENT_API_TOKEN"):
         data["api_token"] = token
+    if value := os.environ.get("TERMINAL_AGENT_MACHINE_ID"):
+        data["machine_id"] = value
+    if value := os.environ.get("TERMINAL_AGENT_MACHINE_NAME"):
+        data["machine_name"] = value
+    fleet = data.setdefault("fleet", {})
+    if value := os.environ.get("TERMINAL_AGENT_NODE_TOKEN"):
+        fleet["node_token"] = value
+    if value := os.environ.get("TERMINAL_AGENT_NODE_TOKENS"):
+        fleet["node_tokens"] = json.loads(value)
     feishu = data.setdefault("feishu", {})
     for key in (
         "app_id",

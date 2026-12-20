@@ -1613,6 +1613,13 @@ button svg,
     gap: 4px;
     justify-content: center;
   }
+  .has-fleet-navigation .sidebar nav {
+    min-width: 0;
+    overflow-x: auto;
+  }
+  .has-fleet-navigation .sidebar nav > button {
+    flex: 1 0 34px;
+  }
   .sidebar [data-short]::after {
     content: attr(data-short);
     font-size: 11px;

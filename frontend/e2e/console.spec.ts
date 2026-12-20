@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import type { FleetMachine, FleetTaskDetail } from '../src/types'
 
 const terminal = {
   terminal_id: 'terminal-codex',
@@ -103,6 +104,7 @@ async function backend(
     screenshotFailed?: boolean
     notificationDraft?: boolean
     terminalDraft?: boolean
+    fleet?: boolean
   } = {},
 ) {
   const currentTerminal = {
@@ -285,6 +287,7 @@ async function backend(
     if (path === '/api/status')
       return route.fulfill({
         json: {
+          fleet_gateway: !!options.fleet,
           last_tick_at: new Date().toISOString(),
           appearance,
           feishu_connection: {
@@ -943,6 +946,7 @@ test('ungrouped terminal can be assigned and launch failures remain visible afte
 test('login, real terminal card and navigation', async ({ page }, testInfo) => {
   await backend(page)
   await login(page)
+  await expect(page.getByRole('button', { name: '多机管理' })).toHaveCount(0)
   await expect(page.getByText('Login API · Codex', { exact: true })).toBeVisible()
   await expect(page.getByText('97%', { exact: false })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('overview-desktop.png'), fullPage: true })
@@ -958,6 +962,126 @@ test('login, real terminal card and navigation', async ({ page }, testInfo) => {
   await expect(page.getByRole('heading', { name: '终端管理' })).toBeVisible()
   await page.getByRole('button', { name: '退出登录' }).click()
   await expect(page.getByLabel('访问令牌')).toBeVisible()
+})
+
+test('gateway console dispatches to the chosen machine and opens shared task results', async ({
+  page,
+}) => {
+  await backend(page, { fleet: true })
+  const machines: FleetMachine[] = ['dev-a', 'dev-b', 'dev-c'].map((id, index) => ({
+    machine_id: id,
+    name: ['开发机 A', '开发机 B', '开发机 C'][index],
+    online: index < 2,
+    local: index === 0,
+    last_seen: null,
+    can_stop: index < 2,
+    projects: [{ project_id: `project-${id}`, name: '订单系统' }],
+    terminals: [
+      {
+        terminal_id: `terminal-${id}`,
+        project_id: `project-${id}`,
+        name: `Codex ${index + 1}`,
+        agent: 'codex',
+        ready: index < 2,
+      },
+    ],
+  }))
+  const archived: FleetTaskDetail = {
+    task_id: 'a'.repeat(32),
+    machine_id: 'dev-b',
+    machine_name: '开发机 B',
+    project_name: '订单系统',
+    terminal_name: 'Codex 2',
+    terminal_id: 'terminal-dev-b',
+    instruction: '飞书提交的检查',
+    agent: 'codex',
+    source: 'feishu',
+    created_at: Date.now() / 1000,
+    status: 'COMPLETED',
+    result: '已检查订单流程',
+    sent: 1,
+    finished: 1,
+    stopping: 0,
+    has_screenshot: 1,
+  }
+  const tasks = [archived]
+  const submitted: Record<string, unknown>[] = []
+  await page.route('**/api/fleet/**', async (route) => {
+    expect(route.request().headers().authorization).toBe('Bearer browser-test-token')
+    const url = new URL(route.request().url())
+    if (url.pathname === '/api/fleet/machines') return route.fulfill({ json: machines })
+    if (url.pathname === '/api/fleet/tasks' && route.request().method() === 'POST') {
+      const body = route.request().postDataJSON()
+      submitted.push(body)
+      const task: FleetTaskDetail = {
+        ...archived,
+        ...body,
+        task_id: 'b'.repeat(32),
+        source: 'web',
+        status: 'PENDING',
+        sent: 0,
+        finished: 0,
+        has_screenshot: 0,
+        result: '',
+      }
+      tasks.unshift(task)
+      return route.fulfill({ status: 201, json: task })
+    }
+    if (url.pathname === '/api/fleet/tasks') {
+      const machine = url.searchParams.get('machine_id')
+      const visible = tasks.filter((task) => !machine || task.machine_id === machine)
+      return route.fulfill({ json: { tasks: visible, total: visible.length } })
+    }
+    if (url.pathname.endsWith('/screenshot')) return route.fallback()
+    const task = tasks.find((entry) => entry.task_id === url.pathname.split('/')[4])!
+    if (url.pathname.endsWith('/stop-tracking')) {
+      task.status = 'CANCELLED'
+      task.finished = 1
+      task.result = '排队中的任务已撤回。'
+      return route.fulfill({ json: { task, message: task.result } })
+    }
+    return route.fulfill({ json: task })
+  })
+
+  await login(page)
+  await page.getByRole('button', { name: '多机管理' }).click()
+  await page.getByRole('button', { name: /开发机 C/ }).click()
+  await expect(page.getByText('等待节点首次接入')).toBeVisible()
+  await expect(page.getByRole('button', { name: '提交任务' })).toBeDisabled()
+  await page.getByRole('button', { name: /开发机 B/ }).click()
+  await page.getByRole('combobox', { name: '项目', exact: true }).press('Enter')
+  await page.getByRole('option', { name: '订单系统' }).click()
+  await page.getByRole('combobox', { name: '终端', exact: true }).press('Enter')
+  await page.getByRole('option', { name: 'Codex 2 · Codex' }).click()
+  await page.getByRole('textbox', { name: '任务内容' }).fill('验证 B 机订单流程')
+  await page.getByRole('button', { name: '提交任务' }).click()
+  const drawer = page.getByRole('dialog', { name: '多机任务详情' })
+  await expect(drawer.getByText('待派发')).toBeVisible()
+  expect(submitted).toEqual([
+    expect.objectContaining({
+      machine_id: 'dev-b',
+      project_id: 'project-dev-b',
+      terminal_id: 'terminal-dev-b',
+      instruction: '验证 B 机订单流程',
+    }),
+  ])
+  await drawer.getByRole('button', { name: '停止跟踪' }).click()
+  await page
+    .getByRole('dialog', { name: '确认停止跟踪' })
+    .getByRole('button', { name: '停止跟踪' })
+    .click()
+  await expect(drawer.getByText('已停止跟踪')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: archived.instruction }).click()
+  await expect(drawer.getByText(archived.result)).toBeVisible()
+  await drawer.getByRole('button', { name: '查看结果截图' }).click()
+  await expect(drawer.getByRole('img', { name: '任务结果截图' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(drawer).toBeHidden()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+    .toBe(true)
 })
 
 test('submit Chinese multiline task, inspect, cancel and explicitly release', async ({ page }) => {
