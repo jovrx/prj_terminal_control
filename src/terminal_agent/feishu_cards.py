@@ -348,7 +348,7 @@ class FeishuCards:
             f"{AGENTS.get(agent or terminal['agent'], '未识别')}"
         )
 
-    def _management(self, target, token):
+    def _management(self, target, token, *, can_release):
         controls = [text_block("终端与项目")]
         controls.extend(
             actions(
@@ -366,7 +366,8 @@ class FeishuCards:
         # Closing protection and recovery must remain visible outside the collapsed area.
         if not self.store.closing_terminal(target["terminal_id"]):
             controls.extend(self.terminal_controls.close_controls(target, token))
-        controls.append(row(button("强制释放占用", token, "force_release", type="danger")))
+        if can_release:
+            controls.append(row(button("强制释放占用", token, "force_release", type="danger")))
         return collapsed("终端管理", controls)
 
     @staticmethod
@@ -928,7 +929,7 @@ class FeishuCards:
         elements.append(self._terminal_keys(token, target["agent"]))
         if self.store.closing_terminal(target["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(target, token))
-        elements.append(self._management(target, token))
+        elements.append(self._management(target, token, can_release=bool(current_task_id)))
         elements.append(
             self._details(target, task=self.store.get_task(task_id) if task_id else None)
         )
@@ -1267,7 +1268,7 @@ class FeishuCards:
                         None,
                     )
                     if not task_id:
-                        return response("当前终端没有任务占用。")
+                        return response("当前终端没有任务占用。请查看截图确认窗口状态后刷新卡片。")
                 if not self._release_allowed(settings, user_id, chat_id, task_id, terminal_id):
                     raise Conflict("此卡片无权释放该任务，请刷新终端状态。")
                 task = self.store.get_task(task_id)
@@ -1894,7 +1895,7 @@ class FeishuCards:
         elements.append(self._terminal_keys(token, task["agent"]))
         if self.store.closing_terminal(terminal["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(terminal, token))
-        elements.append(self._management(terminal, token))
+        elements.append(self._management(terminal, token, can_release=task["reserved"]))
         elements.append(self._details(terminal, task=task))
         elements.append(row(button("切换终端", token, "list"), button("最近任务", token, "tasks")))
         return card(

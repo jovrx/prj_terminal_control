@@ -35,6 +35,16 @@ CODEX_MODEL_STATUS = re.compile(
 CODEX_SHORTCUTS = re.compile(
     r"^(?:(?:← for agents · )?\? for shortcuts(?:\s.*)?|⚠ \d+ warnings? · f2 to view)$"
 )
+# Codex keeps its transcript above the composer. Match complete status lines there.
+CODEX_BUSY = re.compile(
+    r"(?im)^[ \t]*(?:[•●◦·][ \t]+)?(?:"
+    r"(?:working|thinking|running|compacting|compressing|clearing|正在执行|思考中|正在压缩|正在清空)"
+    r"(?:[ \t]+(?:context|conversation))?[ \t]*"
+    r"(?:\((?:\d[^()\r\n]*[•·][ \t]*)?esc to (?:interrupt|cancel)\)|…|\.{3})"
+    r"|compacting(?: context)?|compressing context|clearing (?:context|conversation)"
+    r"|esc to (?:interrupt|cancel))"
+    r"(?:[ \t]+·[^\r\n]*)?[ \t]*$"
+)
 TOOL_PROGRESS = re.compile(
     r"(?im)^\s*[•●]\s*(?:Ran |Read |Edited |Updated |Added |Deleted |Bash\(|Read\(|Edit\()"
 )
@@ -111,6 +121,7 @@ class Detector:
         self.rules = {
             key: re.compile(value) for key, value in (DEFAULT_RULES | (rules or {})).items()
         }
+        self.codex_busy = self.rules["busy"] if rules and "busy" in rules else CODEX_BUSY
 
     @staticmethod
     def _draft_value(screen, agent, *, modern=False):
@@ -170,7 +181,7 @@ class Detector:
                 return result(
                     Agent.CODEX, ScreenState.APPROVAL, 0.95, "approval/login interaction visible"
                 )
-            if self.rules["busy"].search(context):
+            if self.codex_busy.search(context):
                 return result(Agent.CODEX, ScreenState.BUSY, 0.95, "agent execution indicator")
             if empty:
                 return result(
@@ -215,6 +226,7 @@ class Detector:
             return result(
                 agent, ScreenState.UNKNOWN, 0.1, "agent identity not established from UIA"
             )
+        busy = self.codex_busy if agent == Agent.CODEX else self.rules["busy"]
         region = composer_range(screen, "›" if agent == Agent.CODEX else "❯")
         last_completion = max(
             (
@@ -225,7 +237,7 @@ class Detector:
             default=-1,
         )
         activity = "\n".join(lines[last_completion + 1 :])
-        if self.rules["busy"].search(activity):
+        if busy.search(activity):
             return result(agent, ScreenState.BUSY, 0.95, "agent execution indicator")
         if self.rules[f"{agent}_ready"].fullmatch(last) and (
             screen.cursor_offset is None
@@ -237,7 +249,7 @@ class Detector:
             return result(agent, ScreenState.APPROVAL, 0.95, "approval/login interaction visible")
         if self.rules["error"].search(last):
             return result(agent, ScreenState.ERROR, 0.95, "current error marker")
-        if self.rules["busy"].search(tail):
+        if busy.search(tail):
             return result(agent, ScreenState.BUSY, 0.95, "agent execution indicator")
         if self._draft_value(screen, agent) is not None:
             context = "\n".join(region[2][-5:])
@@ -245,7 +257,7 @@ class Detector:
                 return result(
                     agent, ScreenState.APPROVAL, 0.95, "approval/login interaction visible"
                 )
-            if self.rules["busy"].search(context):
+            if busy.search(context):
                 return result(agent, ScreenState.BUSY, 0.95, "agent execution indicator")
             return result(agent, ScreenState.UNKNOWN, 0.97, DRAFT_REASON)
         return result(agent, ScreenState.UNKNOWN, 0.5, "no current interactive state recognized")

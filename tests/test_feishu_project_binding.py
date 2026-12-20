@@ -53,6 +53,8 @@ def test_project_terminal_menu_keeps_release_in_management(cards_context):
     store, target, settings, cards, outgoing = cards_context
     project(store, target)
     bind(cards_context)
+    task, _ = store.create_task(TaskRequest(agent="codex", terminal_id=target, instruction="work"))
+    store.transition(task["task_id"], Status.NEEDS_MANUAL_CHECK, "fixture")
     _, content = menu(cards_context, "terminal_console")
     visible = [
         element for element in content["body"]["elements"]
@@ -67,8 +69,6 @@ def test_project_terminal_menu_keeps_release_in_management(cards_context):
     assert management["expanded"] is False
     release = next(b for b in buttons(management) if b["text"]["content"] == "强制释放占用")
     assert not release.get("disabled", False)
-    task, _ = store.create_task(TaskRequest(agent="codex", terminal_id=target, instruction="work"))
-    store.transition(task["task_id"], Status.NEEDS_MANUAL_CHECK, "fixture")
     confirmation = click(cards, settings, management, "强制释放占用")["card"]["data"]
     assert store.get_task(task["task_id"])["reserved"]
     click(cards, settings, confirmation, "确认强制释放")
@@ -82,6 +82,8 @@ def test_project_terminal_menu_keeps_release_in_management(cards_context):
 
     assert not store.get_task(task["task_id"])["reserved"]
     assert not next(b for b in buttons(sent[-1]) if b["text"]["content"] == "发送任务")["disabled"]
+    stale = click(cards, settings, management, "强制释放占用")
+    assert "没有任务占用" in stale["toast"]["content"]
     submission = click(cards, settings, sent[-1], "发送任务", form="/status")
     assert submission["toast"]["type"] == "success"
     assert store.list_tasks()[0]["instruction"] == "/status"
@@ -105,12 +107,9 @@ def test_project_terminal_menu_can_rescan_an_unready_terminal(cards_context):
         if element["tag"] == "collapsible_panel"
         and element["header"]["title"]["content"] == "终端管理"
     )
-    release = next(b for b in buttons(management) if b["text"]["content"] == "强制释放占用")
-    assert not release.get("disabled", False)
-    before = len(outgoing)
-    result = click(cards, settings, management, "强制释放占用")
-    assert "没有任务占用" in result["toast"]["content"]
-    assert len(outgoing) == before
+    labels = [b["text"]["content"] for b in buttons(management)]
+    assert "重新识别" in labels
+    assert "强制释放占用" not in labels
     assert next(b for b in buttons(content) if b["text"]["content"] == "发送任务")["disabled"]
 
     click(cards, settings, management, "重新识别")

@@ -608,6 +608,17 @@ def test_submit_block_reason_names_actual_condition(cards_context, changes, expe
     assert not cards.chat._can_submit(terminal, terminal["agent"])
 
 
+def test_busy_workspace_without_reservation_offers_rescan_instead_of_release(cards_context):
+    store, target, settings, cards, outgoing = cards_context
+    store.observation(target, Observation(Agent.CODEX, ScreenState.BUSY, 0.95, "running"))
+    listing = panel(cards, settings, outgoing)
+    selected = click(cards, settings, listing, "选择此终端")["card"]["data"]
+    controls = {item["text"]["content"]: item for item in buttons(selected)}
+    assert controls["发送任务"]["disabled"]
+    assert "重新识别" in controls
+    assert "强制释放占用" not in controls
+
+
 def test_workspace_screenshot_is_independent_of_task_form(cards_context):
     store, _, settings, cards, outgoing = cards_context
     selected = click(cards, settings, panel(cards, settings, outgoing), "选择此终端")["card"][

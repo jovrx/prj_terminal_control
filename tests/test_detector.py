@@ -315,6 +315,25 @@ def test_modern_running_indicator_farther_than_five_lines_blocks_readiness():
     assert result.state == ScreenState.BUSY
 
 
+@pytest.mark.parametrize(
+    "output",
+    [
+        "• The local service is running.",
+        "• Wait for the turn, or press esc to interrupt.",
+    ],
+)
+def test_codex_transcript_prose_does_not_keep_empty_composer_busy(output):
+    screen = modern_codex_screen(f"Worked for 2s • 01:01\n{output}")
+    assert Detector().detect(screen).state == ScreenState.READY
+
+
+def test_codex_running_status_can_include_background_terminal_summary():
+    screen = modern_codex_screen(
+        "• Working (4m 52s • esc to interrupt) · 1 background terminal running · /ps to view"
+    )
+    assert Detector().detect(screen).state == ScreenState.BUSY
+
+
 def test_worked_marker_inside_code_block_is_not_completion_evidence():
     before = "OpenAI Codex\n›"
     after = "OpenAI Codex\nHere is an example:\n```text\nWorked for 2s\n```\n›"

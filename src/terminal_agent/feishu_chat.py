@@ -87,7 +87,10 @@ class FeishuChat:
             return "此窗口尚未运行受支持的 Agent，请先在电脑上启动。"
         state = terminal.get("screen_state")
         if state == "busy":
-            return "终端正在执行，请等待完成后点击「查看状态」。"
+            return (
+                "检测到终端正在执行。可点击「查看截图」确认，执行完成后点击「查看状态」。"
+                "若输入框已空闲，请在「终端管理」中点击「重新识别」。"
+            )
         if state == "approval":
             return "终端正在等待人工确认或登录，请先在电脑上处理。"
         if state != "ready" and terminal.get("reason") != DRAFT_REASON:
