@@ -1,0 +1,120 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from terminal_agent.config import Settings
+from terminal_agent.service import Manager
+from terminal_agent.storage import Conflict
+
+from .helpers import FakeWindows
+from .test_feishu_cards import buttons, click
+from .test_feishu_cards import cards_context as base_cards_context  # noqa: F401
+
+
+@pytest.fixture
+def autonomous_context(base_cards_context, tmp_path):  # noqa: F811
+    store, terminal_id, settings, cards, outgoing = base_cards_context
+    root = tmp_path / "project"
+    root.mkdir()
+    project = store.create_project("自动开发项目", str(root), str(root))
+    store.assign_project(terminal_id, project["project_id"])
+    manager = Manager(Settings(completion_stable_samples=2), store, FakeWindows())
+    cards.manager = manager
+    yield store, terminal_id, settings, cards, outgoing, project, manager, root
+
+
+def workspace(context):
+    store, terminal_id, settings, cards, outgoing, *_ = context
+    return cards._workspace(settings, "ou_owner", "oc_private", store.get_terminal(terminal_id))
+
+
+def test_terminal_card_opens_automatic_development_and_manual_run(autonomous_context):
+    store, terminal_id, settings, cards, _, project, manager, _ = autonomous_context
+    panel = workspace(autonomous_context)
+    assert "自动开发" in {item["text"]["content"] for item in buttons(panel)}
+
+    opened = click(cards, settings, panel, "自动开发")["card"]["data"]
+    assert opened["header"]["title"]["content"] == "自动开发"
+
+    form = click(cards, settings, opened, "手动填写版本")["card"]["data"]
+    result = click(
+        cards,
+        settings,
+        form,
+        "启动自动开发",
+        fields={"steps": "V1 初始化\n实现基础功能并运行测试\n---\nV2 完善\n补充验收测试"},
+    )
+    run = store._rows("SELECT * FROM autonomous_runs")[0]
+    assert run["project_id"] == project["project_id"]
+    assert run["terminal_id"] == terminal_id
+    assert run["status"] == "RUNNING"
+    assert "自动开发计划" == result["card"]["data"]["header"]["title"]["content"]
+    assert manager.autonomous.detail(run["run_id"])["steps"][0]["status"] == "RUNNING"
+
+
+def test_roadmap_start_and_plan_controls_are_persisted(autonomous_context):
+    store, terminal_id, settings, cards, _, project, manager, root = autonomous_context
+    (Path(root) / "ROADMAP.md").write_text(
+        "## V1 接入\n状态：待开发\n实现飞书入口\n\n## V2 验证\n状态：待开发\n补充测试\n",
+        encoding="utf-8",
+    )
+    opened = click(cards, settings, workspace(autonomous_context), "自动开发")["card"]["data"]
+    status = click(cards, settings, opened, "读取 ROADMAP 并启动")["card"]["data"]
+    run = store._rows("SELECT * FROM autonomous_runs")[0]
+    route = store._rows("SELECT * FROM feishu_autonomous_routes")[0]
+    assert route["run_id"] == run["run_id"]
+    assert "1/2" in str(status)
+
+    # A second terminal plan cannot be started while the first one owns the terminal.
+    with pytest.raises(Conflict):
+        manager.autonomous.create(
+            project["project_id"],
+            terminal_id,
+            "codex",
+            [{"title": "再次启动", "instruction": "冲突"}],
+        )
+
+
+def test_run_card_controls_pause_resume_and_cancel(autonomous_context):
+    store, terminal_id, settings, cards, _, _, _, _ = autonomous_context
+    opened = click(cards, settings, workspace(autonomous_context), "自动开发")["card"]["data"]
+    form = click(cards, settings, opened, "手动填写版本")["card"]["data"]
+    status = click(
+        cards,
+        settings,
+        form,
+        "启动自动开发",
+        fields={"steps": "V1 控制\n验证暂停恢复取消"},
+    )["card"]["data"]
+    paused = click(cards, settings, status, "暂停后续版本")["card"]["data"]
+    assert store._rows("SELECT status FROM autonomous_runs")[0]["status"] == "PAUSED"
+    resumed = click(cards, settings, paused, "恢复当前版本")["card"]["data"]
+    assert store._rows("SELECT status FROM autonomous_runs")[0]["status"] == "RUNNING"
+    click(cards, settings, resumed, "取消计划")
+    assert store._rows("SELECT status FROM autonomous_runs")[0]["status"] == "CANCELLED"
+
+
+def test_planning_card_creates_roadmap_plan_and_status_push_is_idempotent(autonomous_context):
+    store, _, settings, cards, _, _, _, _ = autonomous_context
+    opened = click(cards, settings, workspace(autonomous_context), "自动开发")["card"]["data"]
+    form = click(cards, settings, opened, "让 Agent 规划并启动")["card"]["data"]
+    result = click(cards, settings, form, "开始规划", fields={"version_count": "3"})
+    plan = store._rows("SELECT * FROM roadmap_plans")[0]
+    route = store._rows("SELECT * FROM feishu_autonomous_routes")[0]
+    assert route["plan_id"] == plan["plan_id"]
+    assert "规划中" in str(result)
+
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kwargs: sent.append(content))
+    assert cards.autonomous.flush(settings, notifier) is None
+    assert sent == []
+
+    store.db.execute(
+        "UPDATE roadmap_plans SET status='FAILED',last_error='规划失败',"
+        "updated_at='2099-01-01 00:00:00' WHERE plan_id=?",
+        (plan["plan_id"],),
+    )
+    assert cards.autonomous.flush(settings, notifier) is True
+    assert "失败，可恢复" in str(sent[-1])
+    assert cards.autonomous.flush(settings, notifier) is None

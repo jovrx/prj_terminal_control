@@ -49,6 +49,7 @@ class FeishuRuntime:
         self.cards = FeishuCards(
             self.chat, self.enqueue_reply, console_settings=lambda: manager.settings
         )
+        self.cards.manager = manager
         self.chat.cards = self.cards
         self.images = FeishuImages(self.chat, lock, manager.settings.database_path)
         self.ingress = FeishuIngress(settings, store, chat=self.chat, images=self.images)
@@ -168,6 +169,9 @@ class FeishuRuntime:
         delivered = self.cards.flush_results(self.settings, self.notifier)
         if delivered is not None:
             self.reply_failed = reply_error or not delivered
+        autonomous_delivered = self.cards.autonomous.flush(self.settings, self.notifier)
+        if autonomous_delivered is not None:
+            self.reply_failed = reply_error or not autonomous_delivered
         if self.chat.fleet:
             self.chat.fleet.flush(self.settings, self.notifier)
 

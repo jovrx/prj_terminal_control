@@ -286,11 +286,14 @@ def screenshot_error(exc, *, uploading):
 class FeishuCards:
     def __init__(self, chat, send, *, clock=time.time, console_settings=None):
         self.chat, self.store, self.send, self.clock = chat, chat.store, send, clock
+        self.manager = None
         self.terminal_controls = TerminalControls(self)
         self.resume = ResumeControls(self)
+        from .feishu_autonomous import FeishuAutonomousControls
         from .feishu_development import DevelopmentControls
 
         self.development = DevelopmentControls(self, console_settings)
+        self.autonomous = FeishuAutonomousControls(self)
         self.projects = FeishuProjectControls(self)
         self.project_suggestions = FeishuProjectSuggestions(self)
 
@@ -926,6 +929,8 @@ class FeishuCards:
         ))
         if development_entry := self.development.entry(target["terminal_id"], token):
             elements.append(development_entry)
+        if autonomous_entry := self.autonomous.entry(target, token):
+            elements.append(autonomous_entry)
         elements.append(self._terminal_keys(token, target["agent"]))
         if self.store.closing_terminal(target["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(target, token))
@@ -1061,7 +1066,8 @@ class FeishuCards:
                 r"create_terminal|assign_project|"
                 r"project_open|project_location|project_up|project_jump|project_page|"
                 r"project_drive|project_create|project_create_folder|"
-                r"project_sort_save|development_submit|development_next|development_repair|resume_submit)"
+                r"project_sort_save|development_submit|development_next|development_repair|resume_submit|"
+                r"autonomous_plan_submit|autonomous_manual_submit)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name") or "",
             )
@@ -1086,6 +1092,15 @@ class FeishuCards:
                 )
             if isinstance(operation, str) and operation.startswith("fleet_") and self.chat.fleet:
                 return self.chat.fleet.action(settings, context, operation, value)
+            if isinstance(operation, str) and operation.startswith("autonomous_"):
+                return self.autonomous.handle(
+                    settings,
+                    context,
+                    token,
+                    operation,
+                    value,
+                    action.get("form_value") or {},
+                )
             if handled := self.development.handle(
                 settings, header, event, context, token, operation
             ):
