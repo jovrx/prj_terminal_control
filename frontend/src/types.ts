@@ -257,7 +257,7 @@ export interface FleetTask {
   instruction: string
   agent: TaskAgent
   status: TaskStatus | 'PENDING' | 'REJECTED'
-  source: 'feishu' | 'web'
+  source: 'feishu' | 'web' | 'fleet_autonomous'
   created_at: number
 }
 export interface FleetTaskDetail extends FleetTask {

@@ -1,0 +1,237 @@
+from contextlib import closing
+
+import pytest
+from fastapi.testclient import TestClient
+
+from terminal_agent.api import create_app
+from terminal_agent.config import FeishuSettings, FleetSettings, Settings
+from terminal_agent.machine_fleet import (
+    CONTROLS_HEADER,
+    ROADMAP_HEADER,
+    SOCKET_PATH,
+    DispatchBatch,
+    ExecutionNode,
+    FleetGateway,
+    TaskUpdate,
+)
+from terminal_agent.models import Screen, Status
+from terminal_agent.service import Manager
+from terminal_agent.storage import Conflict, Store
+
+from .helpers import FakeWindows
+from .test_feishu_cards import click
+from .test_machine_fleet import CHAT, NODE_TOKEN, incoming, register_project
+
+VERSIONS = [
+    {"title": "V1", "instruction": "完成第一版本"},
+    {"title": "V2", "instruction": "完成第二版本"},
+]
+
+
+@pytest.fixture
+def fleet(tmp_path):
+    settings = Settings(
+        machine_id="dev-a",
+        database_path=str(tmp_path / "a.db"),
+        fleet=FleetSettings(role="gateway", node_tokens={"dev-b": NODE_TOKEN}),
+        feishu=FeishuSettings(event_transport="websocket", app_id=CHAT[0], app_secret="fixture"),
+    )
+    app = create_app(settings, background=False)
+    gateway = app.state.machine_gateway
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    with TestClient(app) as client, closing(Store(tmp_path / "b.db", machine_id="dev-b")) as remote:
+        backend = FakeWindows()
+        project, terminal = register_project(remote, backend, "远程项目", directory)
+        node = ExecutionNode(Manager(Settings(completion_quiet_seconds=0), remote, backend))
+        gateway.store.bind_feishu(*CHAT)
+        target = dict(machine_id="dev-b", project_id=project, terminal_id=terminal, agent="codex")
+        yield client, gateway, node, target, directory
+
+
+def exchange(gateway, node, *reports):
+    return gateway.exchange(
+        "dev-b",
+        node.snapshot(reports),
+        task_controls=True,
+        roadmap=True,
+    ).tasks
+
+
+def test_feishu_manual_dispatch_pause_restart_and_duplicate_reports(fleet, monkeypatch):
+    client, gateway, node, target, directory = fleet
+    runtime = client.app.state.feishu_fleet.get("default")
+    exchange(gateway, node)
+    projects = incoming(runtime, 30, "多机项目")["card"]
+    terminals = click(runtime.cards, runtime.settings, projects, "选择项目")["card"]["data"]
+    selection = click(runtime.cards, runtime.settings, terminals, "选择终端")["card"]["data"]
+    panel = click(runtime.cards, runtime.settings, selection, "自动开发")["card"]["data"]
+    manual = click(runtime.cards, runtime.settings, panel, "手动填写版本")["card"]["data"]
+    fields = {"steps": "V1\n完成第一版本\n---\nV2\n完成第二版本"}
+    started = click(runtime.cards, runtime.settings, manual, "启动自动开发", fields=fields)
+    replay = click(
+        runtime.cards,
+        runtime.settings,
+        manual,
+        "启动自动开发",
+        fields=fields,
+        event_id="replay",
+    )
+    assert started["toast"]["type"] == replay["toast"]["type"] == "success"
+    run = gateway.autonomous.active(CHAT, target)
+    assert [step["title"] for step in run["steps"]] == ["V1", "V2"]
+    (first,) = exchange(gateway, node)
+    assert first.instruction.endswith("完成第一版本")
+    status_card = started["card"]["data"]
+    paused = click(runtime.cards, runtime.settings, status_card, "暂停后续版本")
+    assert paused["toast"]["type"] == "success"
+    first_done = TaskUpdate(task_id=first.task_id, status=Status.COMPLETED)
+    assert not exchange(gateway, node, first_done)
+
+    with closing(Store(directory.parent / "a.db", machine_id="dev-a")) as store:
+        reopened = FleetGateway(store, gateway.node, gateway.credentials)
+        assert not exchange(reopened, node, first_done)
+        paused_run = reopened.autonomous.detail(run["run_id"], CHAT)
+        assert [step["status"] for step in paused_run["steps"]] == ["COMPLETED", "PENDING"]
+        reopened.autonomous.control(CHAT, run["run_id"], "resume")
+        (second,) = exchange(reopened, node, first_done)
+        assert second.task_id != first.task_id and second.instruction.endswith("完成第二版本")
+        completed = TaskUpdate(task_id=second.task_id, status=Status.COMPLETED)
+        assert not exchange(reopened, node, completed)
+        assert reopened.autonomous.detail(run["run_id"], CHAT)["status"] == "COMPLETED"
+    assert not gateway.store.list_tasks()
+
+    sends = []
+    clock = [gateway.clock()]
+    gateway.clock = lambda: clock[0]
+
+    def send_card(*args, **kwargs):
+        sends.append(kwargs["uuid"])
+        if len(sends) == 1:
+            raise RuntimeError("temporary delivery failure")
+
+    monkeypatch.setattr(runtime.notifier, "send_card", send_card)
+    runtime.chat.fleet.flush_autonomous_notice(runtime.settings, runtime.notifier)
+    runtime.chat.fleet.flush_autonomous_notice(runtime.settings, runtime.notifier)
+    assert len(sends) == 1
+    clock[0] += 2
+    runtime.chat.fleet.flush_autonomous_notice(runtime.settings, runtime.notifier)
+    runtime.chat.fleet.flush_autonomous_notice(runtime.settings, runtime.notifier)
+    assert len(sends) == 2 and sends[0] == sends[1]
+
+
+def test_remote_roadmap_fetches_only_selected_project_over_websocket(fleet):
+    client, gateway, node, target, directory = fleet
+    headers = {
+        "X-TermLooper-Node": "dev-b",
+        "Authorization": f"Bearer {NODE_TOKEN}",
+        CONTROLS_HEADER: "1",
+        ROADMAP_HEADER: "1",
+    }
+    (directory / "ROADMAP.md").write_text(
+        "## V0 [已完成]\n完成\n## V1\n开发节点上的版本",
+        encoding="utf-8",
+    )
+    with client.websocket_connect(SOCKET_PATH, headers=headers) as socket:
+        assert (ROADMAP_HEADER.encode(), b"1") in socket.extra_headers
+
+        def transfer(*reports):
+            snapshot = node.snapshot(reports)
+            socket.send_text(snapshot.model_dump_json(exclude_defaults=True))
+            return DispatchBatch.model_validate_json(socket.receive_text()).tasks
+
+        assert not transfer()
+        assert "ROADMAP" not in node.snapshot([]).model_dump_json()
+        run = gateway.autonomous.create(CHAT, target, "read", roadmap_mode="read")
+        (read,) = transfer()
+        report = node.execute(read)
+        assert report.roadmap[0].title == "V1"
+        (first,) = transfer(report)
+        assert first.instruction.endswith("开发节点上的版本")
+        assert not node.store.list_tasks()
+        (repeated,) = transfer(report)
+        assert repeated.task_id == first.task_id
+        assert len(gateway.autonomous.detail(run["run_id"], CHAT)["steps"]) == 1
+
+
+def test_remote_planning_waits_for_agent_to_write_roadmap(fleet):
+    _, gateway, node, target, directory = fleet
+    exchange(gateway, node)
+    run = gateway.autonomous.create(CHAT, target, "plan", roadmap_mode="plan", count=2)
+    (plan,) = exchange(gateway, node)
+    assert "接下来的 2 个" in plan.instruction
+    assert node.execute(plan).status == Status.RECEIVED
+    for _ in range(10):
+        node.manager.tick()
+        if node.manager.backend.sent:
+            break
+    assert node.manager.backend.sent == [plan.instruction]
+    (directory / "ROADMAP.md").write_text(
+        "## V1\n第一个版本\n## V2\n第二个版本",
+        encoding="utf-8",
+    )
+    node.manager.backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\n规划完成\n›")
+    for _ in range(10):
+        node.manager.tick()
+        if node.store.get_task(plan.task_id)["status"] == Status.COMPLETED:
+            break
+    report = node.execute(plan)
+    assert report.status == Status.COMPLETED and len(report.roadmap) == 2
+    (first,) = exchange(gateway, node, report)
+    assert first.instruction.endswith("第一个版本")
+    assert gateway.autonomous.detail(run["run_id"], CHAT)["status"] == "RUNNING"
+
+
+def test_missing_remote_roadmap_can_be_retried_after_it_is_added(fleet):
+    _, gateway, node, target, directory = fleet
+    exchange(gateway, node)
+    run = gateway.autonomous.create(CHAT, target, "read", roadmap_mode="read")
+    first_read, = exchange(gateway, node)
+    assert not exchange(gateway, node, node.execute(first_read))
+    failed = gateway.autonomous.detail(run["run_id"], CHAT)
+    assert failed["status"] == "FAILED" and "ROADMAP.md" in failed["last_error"]
+    (directory / "ROADMAP.md").write_text("## V1\n第一版本", encoding="utf-8")
+    gateway.autonomous.control(CHAT, run["run_id"], "resume")
+    retry, = exchange(gateway, node)
+    assert retry.task_id != first_read.task_id
+    version, = exchange(gateway, node, node.execute(retry))
+    assert version.instruction.endswith("第一版本")
+
+
+def test_failure_retry_and_offline_cancel(fleet):
+    _, gateway, node, target, _ = fleet
+    with pytest.raises(Conflict, match="离线"):
+        gateway.autonomous.create(CHAT, target, "offline", steps=VERSIONS)
+    exchange(gateway, node)
+    run = gateway.autonomous.create(CHAT, target, "manual", steps=VERSIONS)
+    run_id = run["run_id"]
+    (first,) = exchange(gateway, node)
+    failed = TaskUpdate(task_id=first.task_id, status=Status.NEEDS_MANUAL_CHECK)
+    assert not exchange(gateway, node, failed)
+    assert gateway.autonomous.detail(run_id, CHAT)["status"] == "WAITING_MANUAL"
+    gateway.autonomous.control(CHAT, run_id, "resume")
+    (retry,) = exchange(gateway, node)
+    assert retry.task_id != first.task_id and retry.instruction == first.instruction
+    gateway.snapshots.clear()
+    cancelled = gateway.autonomous.control(CHAT, run_id, "cancel")
+    assert cancelled["status"] == "CANCELLED"
+    (stop,) = exchange(gateway, node)
+    assert stop.task_id == retry.task_id and stop.stop_tracking
+    assert not exchange(gateway, node, node.execute(stop))
+
+
+def test_node_capabilities_and_feishu_route_ownership(fleet):
+    _, gateway, node, target, _ = fleet
+    gateway.exchange("dev-b", node.snapshot([]), task_controls=True)
+    with pytest.raises(Conflict, match="更新"):
+        gateway.autonomous.create(CHAT, target, "read", roadmap_mode="read")
+    run = gateway.autonomous.create(CHAT, target, "manual", steps=VERSIONS)
+    other = (CHAT[0], "other", "other-chat")
+    gateway.store.bind_feishu(*other)
+    with pytest.raises(Conflict, match="不属于"):
+        gateway.autonomous.control(other, run["run_id"], "cancel")
+    (first,) = exchange(gateway, node)
+    gateway.store.db.execute("DELETE FROM feishu_bindings WHERE user_id=?", (CHAT[1],))
+    assert not exchange(gateway, node, TaskUpdate(task_id=first.task_id, status=Status.COMPLETED))
+    blocked = gateway.autonomous.detail(run["run_id"], CHAT)
+    assert blocked["status"] == "FAILED" and "授权" in blocked["last_error"]

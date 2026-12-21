@@ -12,7 +12,7 @@ from .roadmap import (
 from .storage import Conflict, NotFound
 
 SUPPORTED_AGENTS = {"codex", "claude", "deepseek"}
-SEPARATOR = re.compile(r"^\s*---+\s*$")
+SEPARATOR = re.compile(r"^[ \t]*---+[ \t]*\r?$", re.MULTILINE)
 
 
 def initialize(store):
@@ -319,6 +319,8 @@ class FeishuAutonomousControls:
 
     @staticmethod
     def _parse_manual(raw):
+        if not isinstance(raw, str) or len(raw) > 8000:
+            raise ValueError("请输入最多 8000 字的版本列表")
         sections = [section for section in SEPARATOR.split(raw) if section.strip()]
         if not sections or len(sections) > MAX_STEPS:
             raise ValueError(f"版本数量必须是 1 到 {MAX_STEPS} 个")

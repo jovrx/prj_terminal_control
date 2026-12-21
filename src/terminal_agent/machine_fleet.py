@@ -25,7 +25,9 @@ from websockets.sync.client import connect
 
 from .command_catalog import input_kind
 from .feishu_chat import FeishuChat
+from .fleet_autonomous import FleetAutonomous, RoadmapStep
 from .models import STOPPED, Agent, Status, TaskRequest
+from .roadmap import MAX_STEPS, RoadmapError, read_roadmap
 from .storage import Conflict, NotFound
 
 log = logging.getLogger(__name__)
@@ -38,6 +40,7 @@ MAX_FRAME = 2_000_000
 MAX_SCREENSHOT = 1_200_000
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 CONTROLS_HEADER = "x-termlooper-task-controls"
+ROADMAP_HEADER = "x-termlooper-fleet-roadmap"
 
 
 class FleetMessage(BaseModel):
@@ -62,6 +65,7 @@ class TaskUpdate(FleetMessage):
     status: Status | Literal["REJECTED"]
     result: str = Field(default="", max_length=2500)
     screenshot: bytes | None = Field(default=None, max_length=MAX_SCREENSHOT)
+    roadmap: list[RoadmapStep] | None = Field(default=None, min_length=1, max_length=MAX_STEPS)
 
     @field_validator("screenshot", mode="before")
     @classmethod
@@ -88,6 +92,7 @@ class Dispatch(FleetMessage):
     instruction: str = Field(min_length=1, max_length=1000)
     expires: float
     stop_tracking: bool = False
+    roadmap_mode: Literal["", "read", "plan"] = ""
 
 
 class DispatchBatch(FleetMessage):
@@ -133,10 +138,41 @@ class ExecutionNode:
 
     def execute(self, job, *, include_screenshot=False):
         try:
-            return self._execute(job, include_screenshot)
+            if job.roadmap_mode == "read":
+                if job.stop_tracking:
+                    return TaskUpdate(task_id=job.task_id, status=Status.CANCELLED)
+                return self._read_roadmap(job)
+            report = self._execute(job, include_screenshot and not job.roadmap_mode)
+            if job.roadmap_mode == "plan" and report.status == Status.COMPLETED:
+                return self._read_roadmap(job)
+            return report
         except (Conflict, NotFound, ValidationError) as exc:
             result = "任务内容无效。" if isinstance(exc, ValidationError) else str(exc)
             return TaskUpdate(task_id=job.task_id, status="REJECTED", result=result[:2500])
+
+    def _read_roadmap(self, job):
+        if job.roadmap_mode == "read" and job.expires <= time.time():
+            raise Conflict("读取路线图的请求已超过派发时限。")
+        project = self.store.get_project(job.project_id)
+        terminal = self.store.get_terminal(job.terminal_id)
+        if (
+            not terminal["visible"] or terminal["project_id"] != job.project_id
+            or project["machine_id"] != self.store.machine_id
+            or terminal["agent"] != job.agent
+        ):
+            raise Conflict("目标终端与所选项目已变化，请重新选择。")
+        try:
+            steps = read_roadmap(project["directory"])["steps"]
+            if not steps:
+                raise RoadmapError("项目根目录中未找到 ROADMAP.md。")
+        except OSError:
+            raise Conflict("执行节点无法读取项目中的 ROADMAP.md。") from None
+        except RoadmapError as exc:
+            raise Conflict(str(exc)) from exc
+        return TaskUpdate(
+            task_id=job.task_id, status=Status.COMPLETED,
+            roadmap=[RoadmapStep(title=s["title"], instruction=s["instruction"]) for s in steps],
+        )
 
     def _execute(self, job, include_screenshot):
         request = task_request(job.task_id, job.terminal_id, job.agent, job.instruction)
@@ -209,14 +245,19 @@ class ExecutionNode:
                         "Authorization": f"Bearer {config.node_token}",
                         "X-TermLooper-Node": self.store.machine_id,
                         CONTROLS_HEADER: "1",
+                        ROADMAP_HEADER: "1",
                     },
                     open_timeout=5, close_timeout=2, max_size=MAX_FRAME,
                 ) as socket:
                     controls = socket.response.headers.get(CONTROLS_HEADER) == "1"
+                    roadmap = socket.response.headers.get(ROADMAP_HEADER) == "1"
                     while not stop.is_set():
-                        # A reconnect may land on a gateway that predates screenshot support.
-                        reports = updates if controls else [
-                            report.model_copy(update={"screenshot": None}) for report in updates
+                        reports = [
+                            report.model_copy(update={
+                                "screenshot": report.screenshot if controls else None,
+                                "roadmap": report.roadmap if roadmap else None,
+                            })
+                            for report in updates
                         ]
                         socket.send(self.snapshot(reports).model_dump_json(exclude_defaults=True))
                         batch = DispatchBatch.model_validate_json(socket.recv(timeout=10))
@@ -231,8 +272,8 @@ class ExecutionNode:
         for job in batch.tasks:
             report = self.execute(job, include_screenshot=include_screenshot)
             updates.append(report)
-            if report.screenshot:
-                # Keep a single screenshot per frame. The gateway reissues remaining tasks.
+            if report.screenshot or report.roadmap:
+                # Keep one large result per frame. The gateway reissues remaining tasks.
                 break
         return updates
 
@@ -287,6 +328,7 @@ class FleetGateway:
                     ("fleet_tasks", {
                         "source": "TEXT NOT NULL DEFAULT 'feishu'",
                         "terminal_name": "TEXT NOT NULL DEFAULT ''",
+                        "roadmap_mode": "TEXT NOT NULL DEFAULT ''",
                     }),
                     ("fleet_result_images", {
                         "delivered": "INTEGER NOT NULL DEFAULT 0",
@@ -303,6 +345,7 @@ class FleetGateway:
                     "UPDATE fleet_result_images SET captured_at=? WHERE captured_at=0",
                     (self.clock(),),
                 )
+        self.autonomous = FleetAutonomous(self)
 
     def online(self, machine_id):
         if machine_id == self.store.machine_id:
@@ -314,7 +357,7 @@ class FleetGateway:
     def inventory(self):
         local = self.node.snapshot([])
         with self.store.lock:
-            snapshots = {machine: data for machine, (_, data, _) in self.snapshots.items()}
+            snapshots = {machine: info[1] for machine, info in self.snapshots.items()}
         return snapshots | {self.store.machine_id: local}
 
     def machines(self):
@@ -358,28 +401,29 @@ class FleetGateway:
                 })
             return result
 
-    def exchange(self, machine_id, snapshot, *, task_controls=False):
+    def exchange(self, machine_id, snapshot, *, task_controls=False, roadmap=False):
         with self.store.transaction():
+            if machine_id != self.store.machine_id:
+                self.snapshots[machine_id] = (
+                    time.monotonic(), snapshot.model_copy(update={"tasks": []}),
+                    task_controls, roadmap,
+                )
+                self.store.register_machine(machine_id, snapshot.name)
             self.update_tasks(machine_id, snapshot.tasks)
             self.expire()
+            self.autonomous.reconcile(machine_id)
             rows = self.store._rows(
-                "SELECT t.task_id,project_id,terminal_id,agent,instruction,expires,"
+                "SELECT t.task_id,project_id,terminal_id,agent,instruction,expires,roadmap_mode,"
                 "s.task_id IS NOT NULL AS stop_tracking FROM fleet_tasks t "
                 "LEFT JOIN fleet_stop_requests s USING(task_id) "
                 "WHERE machine_id=? AND finished=0 AND (? OR s.task_id IS NULL) "
+                "AND (? OR roadmap_mode='') "
                 "ORDER BY stop_tracking DESC,sent DESC,t.rowid LIMIT ?",
-                (machine_id, task_controls, BATCH_SIZE),
+                (machine_id, task_controls, roadmap, BATCH_SIZE),
             )
             self.store.db.executemany(
                 "UPDATE fleet_tasks SET sent=1 WHERE task_id=?", [(r["task_id"],) for r in rows],
             )
-            if machine_id != self.store.machine_id:
-                self.store.register_machine(machine_id, snapshot.name)
-        if machine_id != self.store.machine_id:
-            with self.store.lock:
-                self.snapshots[machine_id] = (
-                    time.monotonic(), snapshot.model_copy(update={"tasks": []}), task_controls,
-                )
         return DispatchBatch(tasks=[Dispatch.model_validate(row) for row in rows])
 
     def expire(self):
@@ -391,7 +435,7 @@ class FleetGateway:
             )
             self.store.db.execute(
                 "UPDATE fleet_tasks AS t SET finished=1,status='REJECTED',result=? "
-                "WHERE source='feishu' AND sent=0 AND finished=0 AND ("
+                "WHERE source IN ('feishu','fleet_autonomous') AND sent=0 AND finished=0 AND ("
                 "NOT EXISTS (SELECT 1 FROM feishu_bindings b WHERE b.app_id=t.app_id "
                 "AND b.user_id=t.user_id AND b.chat_id=t.chat_id) "
                 "OR EXISTS (SELECT 1 FROM feishu_project_targets p WHERE p.app_id=t.app_id) "
@@ -402,7 +446,7 @@ class FleetGateway:
     def local_tick(self):
         snapshot = self.node.snapshot([])
         machine_id = self.store.machine_id
-        batch = self.exchange(machine_id, snapshot, task_controls=True)
+        batch = self.exchange(machine_id, snapshot, task_controls=True, roadmap=True)
         self.update_tasks(
             machine_id, [self.node.execute(job, include_screenshot=True) for job in batch.tasks],
         )
@@ -420,6 +464,7 @@ class FleetGateway:
                 ).rowcount
                 if not changed or not finished:
                     continue
+                self.autonomous.accept_roadmap(report)
                 self.store.db.execute(
                     "DELETE FROM fleet_stop_requests WHERE task_id=?", (report.task_id,),
                 )
@@ -446,7 +491,10 @@ class FleetGateway:
         self.connections.add(machine_id)
         try:
             task_controls = websocket.headers.get(CONTROLS_HEADER) == "1"
-            headers = [(CONTROLS_HEADER.encode(), b"1")] if task_controls else None
+            roadmap = websocket.headers.get(ROADMAP_HEADER) == "1" and task_controls
+            headers = [(CONTROLS_HEADER.encode(), b"1")] if task_controls else []
+            if roadmap:
+                headers.append((ROADMAP_HEADER.encode(), b"1"))
             await websocket.accept(headers=headers)
             while True:
                 async with timeout(HEARTBEAT_TIMEOUT):
@@ -457,6 +505,7 @@ class FleetGateway:
                 snapshot = Snapshot.model_validate_json(frame)
                 batch = await run_in_threadpool(
                     self.exchange, machine_id, snapshot, task_controls=task_controls,
+                    roadmap=roadmap,
                 )
                 await websocket.send_text(batch.model_dump_json(exclude_defaults=True))
         except WebSocketDisconnect:
@@ -475,10 +524,14 @@ class FleetGateway:
             "WHERE app_id=? AND user_id=? AND chat_id=?", key,
         )), None)
 
-    def target(self, machine_id, project_id, terminal_id=None):
-        inventory = self.inventory().get(machine_id)
-        if not inventory or not self.online(machine_id):
-            raise Conflict("目标机器离线，请稍后刷新多机项目。")
+    def target(self, machine_id, project_id, terminal_id=None, *, require_ready=True):
+        with self.store.lock:
+            if not self.online(machine_id):
+                raise Conflict("目标机器离线，请稍后刷新多机项目。")
+            inventory = (
+                self.node.snapshot([]) if machine_id == self.store.machine_id
+                else self.snapshots[machine_id][1]
+            )
         project = next((p for p in inventory.projects if p.project_id == project_id), None)
         if not project:
             raise Conflict("目标项目已变化，请重新选择。")
@@ -486,7 +539,7 @@ class FleetGateway:
         if terminal_id is None:
             return inventory.name, project, terminals
         terminal = next((t for t in terminals if t.terminal_id == terminal_id), None)
-        if not terminal or not terminal.ready:
+        if not terminal or (require_ready and not terminal.ready):
             raise Conflict("目标终端当前不可接收任务，请刷新多机项目。")
         return inventory.name, project, terminal
 
@@ -535,7 +588,7 @@ class FleetGateway:
             task_id = self.enqueue("web", ("", "", ""), message_id, body.instruction, target)
             return self.console_task(task_id)
 
-    def enqueue(self, source, key, message_id, instruction, selection):
+    def enqueue(self, source, key, message_id, instruction, selection, *, roadmap_mode=""):
         machine_id, project_id = selection["machine_id"], selection["project_id"]
         name, project, terminal = self.target(machine_id, project_id, selection["terminal_id"])
         if terminal.agent != selection["agent"]:
@@ -550,11 +603,11 @@ class FleetGateway:
         self.store.db.execute(
             "INSERT INTO fleet_tasks (task_id,app_id,user_id,chat_id,message_id,machine_id,"
             "project_id,project_name,machine_name,terminal_id,agent,instruction,expires,"
-            "source,terminal_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "source,terminal_name,roadmap_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 task.task_id, *key, message_id, machine_id, project_id, project.name, name,
                 terminal.terminal_id, terminal.agent, task.instruction,
-                self.clock() + SEND_TIMEOUT, source, terminal.name,
+                self.clock() + SEND_TIMEOUT, source, terminal.name, roadmap_mode,
             ),
         )
         return task.task_id
@@ -629,7 +682,7 @@ class FleetGateway:
             message = self.request_stop(self.console_task(task_id))
             return {"message": message, "task": self.console_task(task_id)}
 
-    def request_stop(self, task):
+    def request_stop(self, task, *, defer_until_online=False):
         if task["finished"]:
             return "此任务的跟踪已结束。"
         if task["stopping"]:
@@ -641,7 +694,7 @@ class FleetGateway:
             )
             return "排队中的任务已撤回。"
         machine_id = task["machine_id"]
-        if machine_id != self.store.machine_id:
+        if machine_id != self.store.machine_id and not defer_until_online:
             if not self.online(machine_id):
                 raise Conflict("目标节点离线，请在节点上线后重试。")
             if not self.snapshots[machine_id][2]:

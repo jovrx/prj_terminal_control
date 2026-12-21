@@ -1067,7 +1067,7 @@ class FeishuCards:
                 r"project_open|project_location|project_up|project_jump|project_page|"
                 r"project_drive|project_create|project_create_folder|"
                 r"project_sort_save|development_submit|development_next|development_repair|resume_submit|"
-                r"autonomous_plan_submit|autonomous_manual_submit)"
+                r"autonomous_plan_submit|autonomous_manual_submit|fleet_autonomous_submit)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name") or "",
             )
@@ -1091,7 +1091,9 @@ class FeishuCards:
                     "卡片已过期或失效，请点击菜单「终端」或发送「终端」重新打开。", error=True,
                 )
             if isinstance(operation, str) and operation.startswith("fleet_") and self.chat.fleet:
-                return self.chat.fleet.action(settings, context, operation, value)
+                return self.chat.fleet.action(
+                    settings, context, operation, value, action.get("form_value") or {}, token,
+                )
             if isinstance(operation, str) and operation.startswith("autonomous_"):
                 return self.autonomous.handle(
                     settings,

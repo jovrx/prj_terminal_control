@@ -11,7 +11,7 @@ SCREENSHOT_CANDIDATES = (
 )
 FLEET_SCREENSHOT_CANDIDATES = (
     " FROM fleet_result_images i JOIN fleet_tasks t USING(task_id) "
-    "WHERE i.captured_at<? AND (i.delivered=1 OR t.source='web')"
+    "WHERE i.captured_at<? AND (i.delivered=1 OR t.source IN ('web','fleet_autonomous'))"
 )
 
 

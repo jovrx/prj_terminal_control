@@ -113,6 +113,12 @@ function statusText(task: FleetTask) {
   return statusNames[task.status]
 }
 
+const sourceNames: Record<FleetTask['source'], string> = {
+  feishu: '飞书',
+  web: 'Web',
+  fleet_autonomous: '自动开发',
+}
+
 function tone(task: FleetTask) {
   if (task.status === 'PENDING') return 'neutral'
   if (task.status === 'REJECTED') return 'red'
@@ -451,7 +457,7 @@ onBeforeUnmount(() => {
                 </button>
               </td>
               <td>{{ task.machine_name }} · {{ task.project_name }}</td>
-              <td>{{ task.source === 'feishu' ? '飞书' : 'Web' }}</td>
+              <td>{{ sourceNames[task.source] }}</td>
               <td><StatusBadge :label="statusText(task)" :tone="tone(task)" /></td>
               <td>{{ taskTime(task) }}</td>
             </tr>

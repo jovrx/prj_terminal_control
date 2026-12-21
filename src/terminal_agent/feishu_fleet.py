@@ -5,7 +5,10 @@ import re
 
 from pydantic import ValidationError
 
-from .feishu_cards import TASK_STATES, button, card, plain, response, row, text_block
+from .feishu_autonomous import FeishuAutonomousControls
+from .feishu_cards import TASK_STATES, button, card, form_button, plain, response, row, text_block
+from .fleet_autonomous import OWNER, TARGET
+from .roadmap import MAX_STEPS
 from .storage import Conflict
 
 PAGE_SIZE = 6
@@ -27,12 +30,14 @@ class FeishuFleetControls:
     def message(self, settings, key, chat_type, message_id, text):
         task = TASK.fullmatch(text)
         stop = STOP.fullmatch(text)
-        if text != "多机项目" and not task and not stop:
+        if text not in {"多机项目", "多机自动开发"} and not task and not stop:
             return None
         if chat_type != "p2p":
             return "请在已绑定的飞书私聊中使用多机项目。"
         try:
             self.guard(key)
+            if text == "多机自动开发":
+                return {"card": self.autonomous_history(settings, key)}
             if stop:
                 task_id = (stop[1] or "").lower().strip()
                 if not re.fullmatch(r"[a-f0-9]{8}(?:[a-f0-9]{24})?", task_id):
@@ -123,10 +128,12 @@ class FeishuFleetControls:
         ))
         return card(f"{project.name} · {name}", elements)
 
-    def action(self, settings, context, operation, value):
+    def action(self, settings, context, operation, value, form_value, token):
         key = (settings.app_id, context["user_id"], context["chat_id"])
         self.guard(key)
         kind = context["kind"]
+        if operation.startswith("fleet_autonomous_"):
+            return self.autonomous_action(settings, key, context, operation, form_value, token)
         if operation == "fleet_stop" and kind == "fleet_stop_confirmation":
             return response(self.gateway.stop_tracking(key, context["task_id"]))
         if operation == "fleet_projects" and kind in {"fleet_projects", "fleet_terminals"}:
@@ -145,12 +152,158 @@ class FeishuFleetControls:
                 machine, project, terminal = self.gateway.select(
                     key, machine_id, project_id, terminal_id, agent,
                 )
+                auto_token = self.cards._context(
+                    settings, *key[1:], kind="fleet_autonomous_target", machine_id=machine_id,
+                    project_id=project_id, terminal_id=terminal_id, agent=agent,
+                )
                 return response("已选择终端", card("多机任务", [
                     text_block(f"{project} · {machine} · {terminal}"),
                     text_block("发送「多机任务：你的要求」提交任务。"),
+                    button("自动开发", auto_token, "fleet_autonomous_open"),
                     button("切换项目", value["token"], "fleet_projects", page=0),
                 ]))
         raise Conflict("请发送「多机项目」重新选择。")
+
+    def autonomous_history(self, settings, key):
+        runs = self.store._rows(
+            "SELECT run_id,machine_name,project_name,terminal_name FROM fleet_autonomous_runs "
+            "WHERE app_id=? AND user_id=? AND chat_id=? "
+            "ORDER BY status IN ('COMPLETED','CANCELLED'),updated_at DESC LIMIT 5", key,
+        )
+        if not runs:
+            target = self.gateway.selection(key)
+            if target:
+                return self.autonomous_panel(settings, key, target)
+            return card("多机自动开发", [text_block("发送「多机项目」并选择执行终端。")])
+        elements = []
+        for run in runs:
+            token = self.cards._context(
+                settings, *key[1:], kind="fleet_autonomous_status", run_id=run["run_id"],
+            )
+            label = f"{run['project_name']} · {run['machine_name']} · {run['terminal_name']}"
+            elements.append(row(
+                text_block(label),
+                button("查看进度", token, "fleet_autonomous_refresh"),
+            ))
+        return card("多机自动开发", elements)
+
+    def autonomous_action(self, settings, key, context, operation, fields, token):
+        action = operation.removeprefix("fleet_autonomous_")
+        kind = context["kind"]
+        service = self.gateway.autonomous
+        if kind == "fleet_autonomous_status" and action in {"refresh", "pause", "resume", "cancel"}:
+            run = service.control(key, context["run_id"], action)
+            return response("计划已更新", self.autonomous_status(settings, key, run))
+        if kind not in {"fleet_autonomous_target", "fleet_autonomous_form"}:
+            raise Conflict("请重新打开多机自动开发卡片。")
+        target = {field: context[field] for field in TARGET}
+        if kind == "fleet_autonomous_target":
+            if action == "open":
+                return response("已打开多机自动开发", self.autonomous_panel(settings, key, target))
+            if action in {"plan", "manual"}:
+                return response("请填写计划", self.autonomous_form(settings, key, target, action))
+            if action == "read":
+                run = service.create(key, target, token, roadmap_mode="read")
+                return response("正在读取远程路线图", self.autonomous_status(settings, key, run))
+        if kind == "fleet_autonomous_form" and action == "submit":
+            if context["mode"] == "plan":
+                raw = fields.get("version_count")
+                if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,3}", raw.strip()):
+                    raise Conflict(f"版本数量必须是 1 到 {MAX_STEPS} 之间的整数。")
+                count = int(raw)
+                if not 1 <= count <= MAX_STEPS:
+                    raise Conflict(f"版本数量必须是 1 到 {MAX_STEPS} 之间的整数。")
+                run = service.create(key, target, token, roadmap_mode="plan", count=count)
+            else:
+                steps = FeishuAutonomousControls._parse_manual(fields.get("steps"))
+                run = service.create(key, target, token, steps=steps)
+            return response("计划已创建", self.autonomous_status(settings, key, run))
+        raise Conflict("请重新打开多机自动开发卡片。")
+
+    def autonomous_panel(self, settings, key, target):
+        if run := self.gateway.autonomous.active(key, target):
+            return self.autonomous_status(settings, key, run)
+        name, project, terminal = self.gateway.target(
+            target["machine_id"], target["project_id"], target["terminal_id"], require_ready=False,
+        )
+        token = self.cards._context(
+            settings, *key[1:], kind="fleet_autonomous_target", **target,
+        )
+        return card("多机自动开发", [
+            text_block(f"{project.name} · {name} · {terminal.name}"),
+            row(button("读取远程 ROADMAP 并启动", token, "fleet_autonomous_read")),
+            row(button("让 Agent 规划并启动", token, "fleet_autonomous_plan")),
+            row(button("手动填写版本", token, "fleet_autonomous_manual")),
+        ])
+
+    def autonomous_form(self, settings, key, target, mode):
+        token = self.cards._context(
+            settings, *key[1:], kind="fleet_autonomous_form", mode=mode, **target,
+        )
+        if mode == "plan":
+            description = "Agent 会在目标项目写入 ROADMAP.md，规划完成后自动开始执行。"
+            field = {
+                "tag": "input", "name": "version_count", "label": plain("版本数量"),
+                "default_value": "5", "required": True,
+            }
+        else:
+            description = "每个版本用单独一行 --- 分隔。每段第一行填写标题，其余填写开发内容。"
+            field = {
+                "tag": "input", "name": "steps", "label": plain("版本列表"), "required": True,
+                "input_type": "multiline_text", "max_length": 8000, "rows": 8,
+            }
+        return card("多机自动开发", [
+            text_block(description),
+            {"tag": "form", "name": "fleet_autonomous_form", "elements": [
+                field,
+                form_button(
+                    "启动自动开发", token, "fleet_autonomous_submit", type="primary_filled",
+                ),
+            ]},
+        ])
+
+    def autonomous_status(self, settings, key, run):
+        token = self.cards._context(
+            settings, *key[1:], kind="fleet_autonomous_status", run_id=run["run_id"],
+        )
+        status = run["status"]
+        label = {
+            "PLANNING": "准备路线图中", "RUNNING": "执行中", "PAUSED": "已暂停",
+            "WAITING_MANUAL": "等待人工处理", "FAILED": "失败，可恢复",
+            "COMPLETED": "已完成", "CANCELLED": "已取消",
+        }[status]
+        completed = sum(step["status"] == "COMPLETED" for step in run["steps"])
+        elements = [
+            text_block(f"{run['project_name']} · {run['machine_name']} · {run['terminal_name']}"),
+            text_block(f"{label} · 已完成 {completed}/{len(run['steps'])} 个版本" if run["steps"]
+                       else label),
+        ]
+        if not self.gateway.online(run["machine_id"]):
+            elements.append(text_block("执行节点离线。"))
+        if run["last_error"]:
+            elements.append(text_block(run["last_error"]))
+        steps = run["steps"]
+        shown = steps[max(0, completed - 1):completed + 5]
+        if shown:
+            step_labels = {"PENDING": "待执行", "RUNNING": "已派发", "COMPLETED": "已完成"}
+            elements.append(text_block("\n".join(
+                f"{step['step_no'] + 1}. {step['title']} · "
+                + (TASK_STATES.get(step["task_status"], step_labels[step["status"]])
+                   if step["status"] == "RUNNING" else step_labels[step["status"]])
+                for step in shown
+            )))
+        controls = [button("刷新进度", token, "fleet_autonomous_refresh")]
+        if status in {"PLANNING", "RUNNING"}:
+            controls.append(button("暂停后续版本", token, "fleet_autonomous_pause"))
+        if status in {"PAUSED", "WAITING_MANUAL", "FAILED"}:
+            controls.append(button("恢复计划", token, "fleet_autonomous_resume"))
+        if status not in {"COMPLETED", "CANCELLED"}:
+            controls.append(button("取消计划", token, "fleet_autonomous_cancel"))
+            elements.append(text_block(
+                "取消会撤回待派发版本并停止跟踪。已启动的 Agent 会继续运行。"
+            ))
+        elements.extend(row(*controls[i:i + 2]) for i in range(0, len(controls), 2))
+        return card("多机自动开发计划", elements, "green" if status == "COMPLETED" else "blue")
 
     def confirm_stop(self, settings, key, task_id):
         task = self.gateway.owned_task(key, task_id)
@@ -177,6 +330,25 @@ class FeishuFleetControls:
     def flush(self, settings, notifier):
         self.flush_notice(settings, notifier)
         self.flush_image(settings, notifier)
+        self.flush_autonomous_notice(settings, notifier)
+
+    def flush_autonomous_notice(self, settings, notifier):
+        service = self.gateway.autonomous
+        if not (notice := service.pending_notice(settings.app_id)):
+            return
+        key = tuple(notice[field] for field in OWNER)
+        try:
+            if service.authorized(key):
+                run = service.detail(notice["run_id"], key)
+                notifier.send_card(
+                    notice["chat_id"], self.autonomous_status(settings, key, run),
+                    uuid=f"fleet-autonomous:{run['run_id']}:{run['revision']}",
+                )
+        except Exception:
+            service.finish_notice(notice, retry=True)
+            log.warning("Feishu fleet development card delivery queued for retry")
+        else:
+            service.finish_notice(notice)
 
     def flush_notice(self, settings, notifier):
         if not (notice := self.gateway.pending_notice(settings.app_id)):
