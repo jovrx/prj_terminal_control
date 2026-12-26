@@ -99,10 +99,10 @@ def status_icon(theme, signal):
     from PIL import Image, ImageDraw
 
     with Image.open(Path(__file__).parent / f"assets/tray-{theme}.ico") as source:
-        image = source.convert("RGBA").resize((128, 128), Image.Resampling.LANCZOS)
-    ImageDraw.Draw(image).ellipse((76, 76, 127, 127), SIGNAL_COLORS[signal], "#101824", 6)
+        image = source.ico.getimage((32, 32)).convert("RGBA")
+    ImageDraw.Draw(image).ellipse((26, 26, 31, 31), SIGNAL_COLORS[signal], "#101824")
     data = io.BytesIO()
-    image.resize((32, 32), Image.Resampling.LANCZOS).save(data, format="PNG")
+    image.save(data, format="PNG")
     return win32gui.CreateIconFromResource(data.getvalue(), True, 0x00030000)
 
 

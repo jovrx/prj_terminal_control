@@ -54,15 +54,26 @@ def test_tray_receives_saved_appearance_from_service_and_updates_on_refresh():
 
 
 @pytest.mark.skipif(__import__("sys").platform != "win32", reason="Win32 tray icons")
-def test_native_tray_reloads_logo_icon_only_on_theme_change_and_releases_previous(monkeypatch):
+def test_native_tray_reloads_logo_when_taskbar_theme_changes_and_releases_previous(monkeypatch):
+    import winreg
+    from contextlib import nullcontext
+
     import win32gui
 
     from terminal_agent.tray import TrayStatus
     from terminal_agent.tray_windows import WindowsTray
 
-    selected = ["termlooper"]
+    app_theme = ["termlooper"]
+    taskbar_light = [0]
+
+    def query_value(key, setting):
+        assert setting == "SystemUsesLightTheme"
+        return taskbar_light[0], winreg.REG_DWORD
+
+    monkeypatch.setattr(winreg, "OpenKey", lambda *_: nullcontext())
+    monkeypatch.setattr(winreg, "QueryValueEx", query_value)
     managed = SimpleNamespace(
-        snapshot=lambda: TrayStatus("running", False), theme=lambda: selected[0]
+        snapshot=lambda: TrayStatus("running", False), theme=lambda: app_theme[0]
     )
     icon = WindowsTray(managed)
     notifications = []
@@ -78,12 +89,14 @@ def test_native_tray_reloads_logo_icon_only_on_theme_change_and_releases_previou
     try:
         icon.show_icon(add=True)
         first = icon.icon
+        assert icon.icon_theme == "dark"
+        app_theme[0] = "purple"
         icon.show_icon()
         assert icon.icon == first and released == []
-        selected[0] = "purple"
+        taskbar_light[0] = 1
         icon.show_icon()
         assert icon.icon != first and released == [first]
-        assert icon.icon_theme == "purple"
+        assert icon.icon_theme == "light"
         assert all("TermLooper" in args[1][-1] for args in notifications)
     finally:
         if icon.icon:

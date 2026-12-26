@@ -3,7 +3,6 @@ import QtQuick.Templates as T
 
 Item {
     id: root
-    required property url logo
     property var stateData: ({})
     signal action(string name)
     readonly property color ink: stateData.text || "#f5f5f7"
@@ -109,15 +108,11 @@ Item {
         border.color: root.hairline
         border.width: 1
 
-        Row {
-            x: 22; y: 19; spacing: 9
-            Image { source: root.logo; width: 27; height: 27; mipmap: true }
-            Label {
-                text: "TermLooper"
-                height: 27
-                font.pixelSize: 16
-                font.weight: Font.Medium
-            }
+        Image {
+            x: 22; y: 19; width: 132; height: 27
+            fillMode: Image.PreserveAspectFit
+            source: stateData.dark ? "../web/assets/termlooper-logo-white.svg"
+                                   : "../web/assets/termlooper-logo.svg"
         }
         Row {
             anchors.right: parent.right; anchors.rightMargin: 21

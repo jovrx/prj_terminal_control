@@ -1,46 +1,34 @@
-"""Build packaged Web/tray artwork from the repository's logo.png."""
+"""Copy Termlooper V1 artwork into the Web and Windows tray asset directories."""
 
-import colorsys
-import json
 from pathlib import Path
-
-from PIL import Image, ImageDraw
+from shutil import copyfile
 
 ROOT = Path(__file__).resolve().parents[1]
+ARTWORK = ROOT / "asserts/Termlooper-V1"
+PUBLIC = ROOT / "frontend/public"
 ASSETS = ROOT / "src/terminal_agent/assets"
 
 
 def main():
-    source = Image.open(ROOT / "logo.png").convert("RGBA")
-    edge = round(source.width * 0.115)
-    source = source.crop((edge, edge, source.width - edge, source.height - edge))
-    mask = Image.new("L", source.size)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        (0, 0, source.width - 1, source.height - 1), radius=source.width * 0.23, fill=255
-    )
-    source.putalpha(mask)
-    web = ROOT / "frontend/public/assets"
+    web = PUBLIC / "assets"
     web.mkdir(parents=True, exist_ok=True)
-    source.resize((512, 512), Image.Resampling.LANCZOS).save(web / "termlooper-logo.png")
-    mark = source.resize((256, 256), Image.Resampling.LANCZOS)
-    palettes = json.loads((ASSETS / "themes.json").read_text(encoding="utf-8"))
-    sizes = [(size, size) for size in (16, 20, 24, 32, 48, 64, 128, 256)]
-    for name, palette in palettes.items():
-        icon = mark.copy()
-        if name != "termlooper":
-            pixels = []
-            for r, g, b, a in icon.getdata():
-                hue, saturation, value = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-                if 0.45 <= hue <= 0.7 and saturation > 0.45 and value > 0.35:
-                    hue = (hue + (palette["hue"] - 200) / 360) % 1
-                    r, g, b = [
-                        round(channel * 255)
-                        for channel in colorsys.hsv_to_rgb(hue, saturation, value)
-                    ]
-                pixels.append((r, g, b, a))
-            icon.putdata(pixels)
-        icon.save(ASSETS / f"tray-{name}.ico", sizes=sizes)
-    mark.save(ASSETS / "tray.ico", sizes=sizes)
+    for source, destination in (
+        ("Horizontal/Termlooper-V1-Horizontal-Charcoal.svg", web / "termlooper-logo.svg"),
+        ("Horizontal/Termlooper-V1-Horizontal-White.svg", web / "termlooper-logo-white.svg"),
+        ("Symbol/Termlooper-V1-Symbol-Charcoal.svg", web / "termlooper-symbol.svg"),
+        ("Tray/Termlooper-Tray-Large-Charcoal.ico", ASSETS / "tray-light.ico"),
+        ("Tray/Termlooper-Tray-Large-White.ico", ASSETS / "tray-dark.ico"),
+        ("Tray/Termlooper-V1-Tray-Charcoal.png", ROOT / "logo.png"),
+    ):
+        copyfile(ARTWORK / source, destination)
+
+    # SVG favicons can choose their fill based on the browser's color scheme.
+    favicon = (ARTWORK / "Tray/Termlooper-V1-Tray-Charcoal.svg").read_text(encoding="utf-8")
+    opening_tag_end = favicon.index(">") + 1
+    style = "\n<style>@media (prefers-color-scheme: dark) { svg { fill: #fff; } }</style>"
+    (PUBLIC / "favicon.svg").write_text(
+        favicon[:opening_tag_end] + style + favicon[opening_tag_end:], encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

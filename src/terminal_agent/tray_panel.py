@@ -23,11 +23,6 @@ class TrayPanel(QQuickView):
         )
         self.setColor(Qt.transparent)
         assets = Path(__file__).parent / "assets"
-        self.setInitialProperties(
-            {
-                "logo": QUrl.fromLocalFile(str(assets.parent / "web/assets/termlooper-logo.png")),
-            }
-        )
         self.setSource(QUrl.fromLocalFile(str(assets / "TrayPanel.qml")))
         if not self.rootObject():
             raise RuntimeError("Unable to load tray panel")

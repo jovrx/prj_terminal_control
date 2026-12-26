@@ -9,7 +9,7 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
-from .appearance import TRAY_PALETTES, resolved_theme, tray_palette
+from .appearance import TRAY_PALETTES, resolved_theme, taskbar_theme, tray_palette
 from .tray_ui import dpi_aware, show_dialog, status_icon
 
 log = logging.getLogger(__name__)
@@ -187,7 +187,7 @@ class WindowsTray:
         import win32gui
 
         state = self.controller.snapshot()
-        selected_theme = self.theme()
+        selected_theme = taskbar_theme()
         previous = None
         if (self.icon_theme, self.icon_signal) != (selected_theme, state.signal):
             icon = status_icon(selected_theme, state.signal)

@@ -21,19 +21,27 @@ def public_appearance(store):
     ).model_dump()
 
 
+def _windows_uses_light_theme(setting, *, default):
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            light, _ = winreg.QueryValueEx(key, setting)
+        return bool(light)
+    except (ImportError, OSError):
+        return default
+
+
+def taskbar_theme():
+    return "light" if _windows_uses_light_theme("SystemUsesLightTheme", default=False) else "dark"
+
+
 def resolved_theme(theme):
     if theme == "system":
-        try:
-            import winreg
-
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            ) as key:
-                light, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-            return "light" if light else "dark"
-        except (ImportError, OSError):
-            return "light"
+        return "light" if _windows_uses_light_theme("AppsUseLightTheme", default=True) else "dark"
     return theme if theme in PRESETS else "termlooper"
 
 
