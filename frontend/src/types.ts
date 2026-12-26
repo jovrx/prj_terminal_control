@@ -188,7 +188,14 @@ export interface AutonomousRun {
   updated_at: string
   steps: AutonomousStep[]
   attempts?: { task_id: string; step_no: number; verdict: string; evidence: string }[]
-  dependencies?: { run_id: string; status: AutonomousRun['status'] | 'MISSING' }[]
+  dependency_gate?: 'pass' | 'commit' | 'included'
+  dependencies?: {
+    run_id: string
+    status: AutonomousRun['status'] | 'MISSING'
+    branch?: string
+    head?: string
+    verdict?: string
+  }[]
 }
 export interface RoadmapStep {
   title: string
@@ -396,3 +403,24 @@ export type RequestApi = <T>(
 ) => Promise<T>
 
 export type FeishuBot = Preferences['feishu'] & { bot_id: string; name: string; enabled: boolean }
+
+export interface AgentRole {
+  role_id: string
+  revision: number
+  name: string
+  scope: string
+  responsibilities: string
+  prompt: string
+  prefix: string
+}
+
+export interface Placement extends FleetTerminal {
+  role_match: boolean
+  target_stamp: string
+  machine_id: string
+  machine_name: string
+  project_name: string
+  active: number
+  cpu: number
+  memory: number
+}

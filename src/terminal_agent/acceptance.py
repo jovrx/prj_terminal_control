@@ -140,6 +140,10 @@ def task_checkout(store, task, root):
     return root
 
 
+class MissingUpstream(Conflict):
+    """Stop before dispatch; no task or workspace reservation is retained."""
+
+
 class Acceptance:
     """Execute only operator-configured, project-pinned checks, outside scheduler locks."""
 
@@ -156,7 +160,7 @@ class Acceptance:
                    "reviewer_terminal_id", "reviewer_agent"} if policy.minimum_level == 1 else set()
         return hashlib.sha256(policy.model_dump_json(exclude=exclude).encode()).hexdigest()
 
-    def dispatch(self, request, source, *, run_id=None, step_no=None):
+    def dispatch(self, request, source, *, run_id=None, step_no=None, required_heads=()):
         with self.store.transaction():
             terminal = self.store.get_terminal(request.terminal_id)
             policy = self.settings.autonomous_checks.get(terminal["project_id"])
@@ -182,11 +186,36 @@ class Acceptance:
                     )
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     raise Conflict("无法核对 L2 Git 工作区，未派发任务。") from exc
+            if required_heads:
+                from .development import git
+
+                if level < 2:
+                    raise MissingUpstream("核对上游提交需要本项目配置 L2 或更高验收等级。")
+                directory = self.directory(task, policy)
+                for head in required_heads:
+                    result = git(
+                        directory,
+                        "merge-base",
+                        "--is-ancestor",
+                        head,
+                        initial["start_head"],
+                        check=False,
+                    )
+                    if result.returncode:
+                        raise MissingUpstream(
+                            f"工作区未包含上游提交 {head} 或无法核对，请处理后恢复。"
+                        )
             self.store.db.execute(
                 "INSERT INTO version_evidence(task_id,run_id,step_no,policy,minimum_level,git_json)"
                 " VALUES(?,?,?,?,?,?)",
-                (task["task_id"], run_id, step_no, self.fingerprint(policy), level,
-                 json.dumps(initial)),
+                (
+                    task["task_id"],
+                    run_id,
+                    step_no,
+                    self.fingerprint(policy),
+                    level,
+                    json.dumps(initial),
+                ),
             )
             return task
 

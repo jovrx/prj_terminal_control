@@ -440,3 +440,76 @@ def test_gateway_shows_node_created_tasks_after_disconnect(tmp_path):
 
     with TestClient(create_app(settings, background=False)) as client:
         assert client.get(detail_path, headers=headers).json()["project_name"] == "订单系统"
+
+
+def test_recommendations_pin_checkout_and_never_reroute(tmp_path):
+    settings = Settings(
+        machine_id="dev-a",
+        database_path=str(tmp_path / "a.db"),
+        api_token=ADMIN_TOKEN,
+        fleet=FleetSettings(role="gateway", node_tokens={"dev-b": NODE_TOKEN}),
+    )
+    app = create_app(settings, background=False)
+    gateway = app.state.machine_gateway
+    auth = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+    with TestClient(app) as client, closing(Store(tmp_path / "b.db", machine_id="dev-b")) as store:
+        backend = FakeWindows()
+        project, terminal = register_project(store, backend, "orders", tmp_path / "remote")
+        local, _ = register_project(gateway.store, FakeWindows(), "orders", tmp_path / "local")
+        node = ExecutionNode(Manager(Settings(), store, backend))
+        route = "/api/fleet/recommendations"
+        remote = dict(machine_id="dev-b", project_id=project, priority=10)
+        body = dict(projects=[remote], agent="codex")
+        assert client.post(route, json=body).status_code == 401
+
+        def choices(**kw):
+            result = client.post(route, headers=auth, json=body | kw)
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        assert not choices()
+        gateway.exchange("dev-b", node.snapshot([]))
+        assert not choices()
+        snapshot = node.snapshot([], scheduling=True)
+        assert 0 <= snapshot.load.memory <= 100
+        gateway.exchange("dev-b", snapshot)
+        assert not choices(agent="claude")
+        both = choices(projects=[remote, dict(machine_id="dev-a", project_id=local)])
+        assert [c["machine_id"] for c in both] == ["dev-b", "dev-a"]
+        role = client.post("/api/agent-roles", headers=auth, json=dict(
+            name="接口工程师", scope="api", responsibilities="实现接口", prompt="先加测试",
+        )).json()
+        ref = dict(role_id=role["role_id"], revision=1)
+        (top,) = choices(role=ref)
+        assert not top["role_match"]
+        task = dict(
+            role=ref,
+            request_id=str(uuid.uuid4()),
+            machine_id="dev-b",
+            project_id=project,
+            terminal_id=terminal,
+            agent="codex",
+            instruction="检查接口",
+            target_stamp=top["target_stamp"],
+        )
+        tasks = "/api/fleet/tasks"
+        assert (
+            client.post(tasks, headers=auth, json=task | {"target_stamp": "0" * 64}).status_code
+            == 409
+        )
+        result = client.post(tasks, headers=auth, json=task)
+        assert result.status_code == 201, result.text
+        assert client.post(tasks, headers=auth, json=task).json() == result.json()
+        assert not choices()
+        assert not gateway.exchange("dev-b", node.snapshot([])).tasks
+        (job,) = gateway.exchange("dev-b", snapshot).tasks
+        assert job.target_stamp == task["target_stamp"]
+        assert job.instruction == role["prefix"] + task["instruction"]
+        store.update_project(project, dict(directory="new", directory_key="new"))
+        assert node.execute(job, include_screenshot=False).status == "REJECTED"
+        assert not store.list_tasks() and not gateway.store.list_tasks()
+        gateway.update_tasks("dev-b", [TaskUpdate(task_id=job.task_id, status="COMPLETED")])
+        assert choices(role=ref)[0]["role_match"]
+        assert not choices()[0]["role_match"]
+        gateway.exchange("dev-b", node.snapshot([], scheduling=True))
+        assert not choices(role=ref)[0]["role_match"]

@@ -2,13 +2,20 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElButton, ElInput, ElMessage, ElOption, ElSelect, ElTag } from 'element-plus'
 import { message } from '../domain'
+import IntegrationBatch from './IntegrationBatch.vue'
+import RunGraph from './RunGraph.vue'
 import DeliveryReport from './DeliveryReport.vue'
 import RoadmapDraftPanel from './RoadmapDraftPanel.vue'
-import type { AutonomousRun, Project, RequestApi, RoadmapPlan, RoadmapSnapshot, TaskAgent, Terminal } from '../types'
+import RolePicker from './RolePicker.vue'
+import type { AgentRole, AutonomousRun, Project, RequestApi, RoadmapPlan, RoadmapSnapshot, TaskAgent, Terminal } from '../types'
 
+const role = ref<AgentRole | null>(null)
+const roleRef = computed(() => role.value ? { role_id: role.value.role_id, revision: role.value.revision } : undefined)
 const props = defineProps<{ projects: Project[]; terminals: Terminal[]; online: boolean; request: RequestApi }>()
 const runs = ref<AutonomousRun[]>([])
 const dependsOn = ref<string[]>([])
+const gate = ref('pass')
+watch(dependsOn, value => { if (!value.length) gate.value = 'pass' })
 const scheduledAt = ref('')
 const maxMinutes = ref('')
 function dispatchWindow() {
@@ -49,6 +56,7 @@ const selectedProject = computed(() => props.projects.find((project) => project.
 const roadmapSteps = computed(() => roadmap.value?.steps || [])
 watch(projectId, () => {
   clearPlanPoll()
+  role.value = null
   resetWindow()
   planningPlanId.value = ''
   dependsOn.value = []
@@ -178,7 +186,7 @@ async function start() {
   if (!projectId.value || !terminalId.value || steps.some((step) => !step.title.trim() || !step.instruction.trim())) { ElMessage.warning('请选择项目和终端，并填写每个版本的标题与需求'); return }
   submitting.value = true
   try {
-    await props.request<AutonomousRun>(`/api/projects/${encodeURIComponent(projectId.value)}/autonomous-runs`, { method: 'POST', body: JSON.stringify({ terminal_id: terminalId.value, agent: agent.value, steps, depends_on: dependsOn.value, ...dispatchWindow() }) })
+    await props.request<AutonomousRun>(`/api/projects/${encodeURIComponent(projectId.value)}/autonomous-runs`, { method: 'POST', body: JSON.stringify({ terminal_id: terminalId.value, agent: agent.value, steps, role: roleRef.value, dependency_gate: dependsOn.value.length ? gate.value : undefined, depends_on: dependsOn.value, ...dispatchWindow() }) })
     resetWindow()
     dependsOn.value = []
     ElMessage.success('计划已创建，验收通过后才会进入下一版')
@@ -208,6 +216,7 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
         <label>派发时长（分钟）<ElInput v-model="maxMinutes" type="number" min="1" max="10080" placeholder="不限" /></label>
       </div>
       <small class="autonomous-help">留空立即启动、不限时。到期只停止派发新版本，不中断当前任务。</small>
+      <RunGraph v-if="runs.length" :key="projectId" v-model="dependsOn" :runs="runs" :status-label="statusLabel" @retry="operate($event,'resume')" />
       <label v-if="predecessors.length" class="autonomous-help">前置计划（仅草案和手动计划，全部验收后启动，不自动合并）
         <ElSelect v-model="dependsOn" multiple collapse-tags :multiple-limit="20" placeholder="选择同项目的前置计划">
           <ElOption v-for="prior in predecessors" :key="prior.run_id" :value="prior.run_id"
@@ -231,6 +240,15 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
         <ol v-else class="roadmap-preview"><li v-for="step in roadmapSteps" :key="step.title"><span>{{ step.title }}</span><small>{{ step.status === 'IN_PROGRESS' ? '开发中' : '待开发' }}</small></li></ol>
       </div>
       <div class="manual-divider"><span>或手动输入版本</span></div>
+      <label v-if="dependsOn.length" class="autonomous-help">手动计划启动条件
+        <ElSelect v-model="gate" aria-label="手动计划启动条件">
+          <ElOption label="全部前置验收通过" value="pass" />
+          <ElOption label="额外要求前置提交证据" value="commit" />
+          <ElOption label="工作区已包含前置提交" value="included" />
+        </ElSelect>
+        <small v-if="gate !== 'pass'">传递前置计划末版的分支、提交及验收等级，需要 L2 或更高。不会自动合并。</small>
+      </label>
+      <RolePicker v-model="role" :request="request" :disabled="submitting || !online" />
       <div class="autonomous-steps">
         <div v-for="(step, index) in steps" :key="index" class="autonomous-step-editor">
           <div class="step-heading"><strong>版本 {{ index + 1 }}</strong><button v-if="steps.length > 1" class="text-action" @click="removeStep(index)">删除</button></div>
@@ -241,7 +259,7 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
       <div class="autonomous-actions"><ElButton @click="addStep">添加版本</ElButton><ElButton type="primary" :loading="submitting" :disabled="!online || !selectedProject" @click="start">{{ scheduledAt ? '定时启动手动计划' : '启动手动计划' }}</ElButton></div>
     </section>
     <section class="panel autonomous-runs">
-      <div class="section-heading"><h2>连续开发计划 <span class="section-meta">{{ runs.length }} 个</span></h2><ElButton text :loading="loading" @click="loadRuns()">刷新</ElButton></div>
+      <div class="section-heading"><h2>连续开发计划 <span class="section-meta">{{ runs.length }} 个</span></h2><IntegrationBatch v-if="projectId" :key="projectId" :project-id="projectId" :runs="runs" :request="request" /><ElButton text :loading="loading" @click="loadRuns()">刷新</ElButton></div>
       <div v-if="!runs.length" class="empty-state"><h3>还没有连续开发计划</h3><p>创建计划后，系统会自动按版本顺序推进。</p></div>
       <article v-for="run in runs" :key="run.run_id" class="autonomous-run-card">
         <div class="run-header"><div><strong>{{ runLabel(run) }}</strong><small>{{ run.agent }} · {{ run.run_id }}</small></div><ElTag :type="run.status === 'COMPLETED' ? 'success' : run.status === 'FAILED' ? 'danger' : run.status === 'WAITING_MANUAL' ? 'warning' : 'info'">{{ runLabel(run) }}</ElTag></div>

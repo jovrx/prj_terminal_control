@@ -12,7 +12,10 @@ import {
   ElSelect,
 } from 'element-plus'
 import { agentNames, canSend, isTaskAgent, message, taskAgents } from '../domain'
-import type { RequestApi, Task, TaskAgent, TaskPoolItem, Terminal } from '../types'
+import RolePicker from './RolePicker.vue'
+import type { AgentRole, RequestApi, Task, TaskAgent, TaskPoolItem, Terminal } from '../types'
+const role = ref<AgentRole | null>(null)
+const roleRef = computed(() => role.value ? { role_id: role.value.role_id, revision: role.value.revision } : undefined)
 const props = defineProps<{
   open: boolean
   terminals: Terminal[]
@@ -55,7 +58,7 @@ const submittable = computed(
     (target.value.agent === 'shell' || target.value.agent === form.agent) &&
     props.online &&
     !!form.instruction.trim() &&
-    form.instruction.length <= 1000 &&
+    form.instruction.length + (role.value?.prefix.length || 0) <= 1000 &&
     form.minutes >= 1 &&
     form.minutes <= 1440,
 )
@@ -63,6 +66,7 @@ watch(
   () => props.open,
   (open) => {
     if (!open) return
+    role.value = null
     submissionId.value = crypto.randomUUID()
     form.terminal_id = props.selected || available.value[0]?.terminal_id || ''
     form.instruction = ''
@@ -97,6 +101,7 @@ async function submit() {
       body: JSON.stringify({
         terminal_id: form.terminal_id,
         task_id: submissionId.value,
+        role: roleRef.value,
         agent: form.agent,
         instruction: form.instruction,
         ...(form.pool_id ? { pool_id: form.pool_id } : {}),
@@ -175,6 +180,7 @@ function selectDefaultPool() {
             controls-position="right"
         /></ElFormItem>
       </div>
+      <RolePicker v-model="role" :request="request" :disabled="busy" />
       <ElFormItem label="任务池模板" for="task-pool-select"
         ><ElSelect
           id="task-pool-select"
@@ -201,6 +207,9 @@ function selectDefaultPool() {
           :disabled="busy"
           placeholder="描述需要 Agent 完成的工作，可使用多行说明要求和验收标准。"
       /></ElFormItem>
+      <span v-if="role" :class="{ 'form-error': role.prefix.length + form.instruction.length > 1000 }">
+        含角色说明 {{ role.prefix.length + form.instruction.length }} / 1000
+      </span>
     </ElForm>
     <div v-if="target?.agent === 'shell'" class="inline-notice">
       提交后将先在此 Shell 中启动 {{ agentNames[form.agent] }}，确认就绪后再发送正文。

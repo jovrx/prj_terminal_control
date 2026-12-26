@@ -615,3 +615,73 @@ def test_confirmed_draft_runs_in_edited_order_and_stops_on_failure(client, roadm
     complete(store, task["task_id"], "TERMLOOPER: FAIL")
     manager.autonomous.reconcile()
     assert not manager.autonomous.detail(run["run_id"])["steps"][1]["task_id"]
+
+
+ROLE = {
+    "name": "接口工程师",
+    "scope": "src/api",
+    "responsibilities": "接口兼容",
+    "prompt": "先加测试",
+}
+
+
+def test_role_versions_auth_and_immutable_task(client):
+    session, store, _ = client
+    path = "/api/agent-roles"
+    assert session.get(path).status_code == 401
+    for changes in ({"name": " "}, {"scope": "\x1b[1m"}, {"agent": "claude"}):
+        assert session.post(path, headers=AUTH, json=ROLE | changes).status_code == 422
+    created = session.post(path, headers=AUTH, json=ROLE)
+    assert created.status_code == 201, created.text
+    role = created.json()
+    assert session.get(path, headers=AUTH).json() == [role]
+    assert session.post(path, headers=AUTH, json=ROLE).status_code == 409
+    url = f"{path}/{role['role_id']}"
+    changed = session.put(url, headers=AUTH, json=ROLE | {"revision": 1, "prompt": "检查回归"})
+    assert changed.json()["revision"] == 2
+    assert session.put(url, headers=AUTH, json=ROLE | {"revision": 1}).status_code == 409
+    task = dict(
+        terminal_id=store.list_terminals()[0]["terminal_id"],
+        agent="codex",
+        instruction="添加分页",
+        task_id="role-task",
+        role={"role_id": role["role_id"], "revision": 1},
+    )
+    assert session.post("/api/tasks", headers=AUTH, json=task).status_code == 409
+    task["role"]["revision"] = 2
+    for bad in ("/clear", "x" * 1000):
+        assert (
+            session.post("/api/tasks", headers=AUTH, json=task | {"instruction": bad}).status_code
+            == 422
+        )
+    result = session.post("/api/tasks", headers=AUTH, json=task)
+    assert result.status_code == 201, result.text
+    assert session.post("/api/tasks", headers=AUTH, json=task).status_code == 201
+    assert session.delete(url + "?revision=1", headers=AUTH).status_code == 409
+    assert session.delete(url + "?revision=2", headers=AUTH).status_code == 200
+    assert session.get(path, headers=AUTH).json() == []
+    assert store.get_task("role-task")["instruction"] == changed.json()["prefix"] + "添加分页"
+    assert (
+        session.post("/api/tasks", headers=AUTH, json=task | {"task_id": "new"}).status_code == 404
+    )
+
+
+def test_role_frozen_for_all_plan_steps(client, tmp_path):
+    session, store, _ = client
+    project = store.create_project("Example", str(tmp_path), str(tmp_path))["project_id"]
+    terminal = store.list_terminals()[0]["terminal_id"]
+    store.assign_project(terminal, project)
+    role = session.post("/api/agent-roles", headers=AUTH, json=ROLE).json()
+    body = dict(
+        terminal_id=terminal,
+        agent="codex",
+        role={"role_id": role["role_id"], "revision": 1},
+        steps=[{"title": title, "instruction": "添加分页"} for title in ("V1", "V2")],
+    )
+    path = f"/api/projects/{project}/autonomous-runs"
+    res = session.post(path, headers=AUTH, json=body)
+    assert res.status_code == 201, res.text
+    session.delete(f"/api/agent-roles/{role['role_id']}?revision=1", headers=AUTH)
+    run = session.get(path, headers=AUTH).json()[0]
+    assert all(step["instruction"] == role["prefix"] + "添加分页" for step in run["steps"])
+    assert "接口工程师" in store.get_task(run["steps"][0]["task_id"])["instruction"]

@@ -327,7 +327,9 @@ class Store:
         initialize(self)
         from .acceptance import initialize as initialize_acceptance
         from .autonomous import initialize as initialize_autonomous
+        from .roles import initialize as initialize_roles
 
+        initialize_roles(self)
         initialize_autonomous(self)
         initialize_acceptance(self)
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
@@ -1715,6 +1717,12 @@ class Store:
             )
 
     def recover(self):
+        with self.transaction():
+            self.db.execute(
+                "UPDATE development_merges SET status='failed',detail=? "
+                "WHERE bundle_json IS NOT NULL AND status='preparing'",
+                ("服务中断，请检查隔离工作区后重新预览集成。",),
+            )
         for task in self.active_tasks():
             if task["follow_up_to"] and task["status"] == Status.QUEUED:
                 continue

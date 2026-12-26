@@ -126,6 +126,8 @@ def initialize(store):
             "request_id": "TEXT", "branch": "TEXT", "title": "TEXT",
         },
         "development_merges": {
+            "bundle_json": "TEXT",
+            "bundle_repair_id": "TEXT",
             "stash_path": "TEXT",
             "stash_ref": "TEXT",
             "stash_sha": "TEXT",
@@ -658,6 +660,8 @@ class Development:
 
     def prepare(self, request_id, *, operation_id=None):
         r = self.request(request_id)
+        if r["bundle_json"]:
+            raise Conflict("多分支申请请在自动开发的多分支集成中处理。")
         with repository_lock(r["root"]):
             r = self.request(request_id)
             if r["status"] == "merged":
@@ -720,6 +724,8 @@ class Development:
 
     def repair(self, request_id, *, expected_attempt, guidance, guard, operation_id):
         r = self.request(request_id)
+        if r["bundle_json"]:
+            raise Conflict("多分支申请请在自动开发的多分支集成中处理。")
         with repository_lock(r["root"]):
             r = self.request(request_id)
             if r["attempt"] == expected_attempt and (
@@ -801,6 +807,8 @@ class Development:
     def recheck(self, request_id, *, operation_id=None, repair_summary=""):
         """Validate manual conflict repairs without discarding their integration worktree."""
         r = self.request(request_id)
+        if r["bundle_json"]:
+            raise Conflict("多分支申请请在自动开发的多分支集成中处理。")
         with repository_lock(r["root"]):
             r = self.request(request_id)
             if r["status"] == "merged":
@@ -893,8 +901,11 @@ class Development:
         expected_result_sha=None,
         expected_target_sha=None,
         guard=None,
+        batch_approval=False,
     ):
         r = self.request(request_id)
+        if r["bundle_json"] and not batch_approval:
+            raise Conflict("多分支申请请在自动开发的多分支集成中处理。")
         with repository_lock(r["root"]):
             r = self.request(request_id)
             if r["status"] == "merged":

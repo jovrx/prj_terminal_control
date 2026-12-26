@@ -13,7 +13,9 @@ import {
 } from 'element-plus'
 import { Monitor, RefreshCw, Send, TerminalSquare } from 'lucide-vue-next'
 import { agentNames, formatTime, message, statusNames, statusTone } from '../domain'
-import type { FleetMachine, FleetTask, FleetTaskDetail, RequestApi, TaskTimeRange } from '../types'
+import RolePicker from './RolePicker.vue'
+import PlacementPicker from './PlacementPicker.vue'
+import type { AgentRole, Placement, FleetMachine, FleetTask, FleetTaskDetail, RequestApi, TaskTimeRange } from '../types'
 import StatusBadge from './StatusBadge.vue'
 import TaskTimeline from './TaskTimeline.vue'
 
@@ -23,6 +25,15 @@ const machineId = ref('')
 const projectId = ref('')
 const terminalId = ref('')
 const instruction = ref('')
+const role = ref<AgentRole | null>(null)
+const pinned = ref<Placement | null>(null)
+watch([machineId, projectId, terminalId], () => { pinned.value = null }, { flush: 'sync' })
+function choose(candidate: Placement) {
+  machineId.value = candidate.machine_id
+  projectId.value = candidate.project_id
+  terminalId.value = candidate.terminal_id
+  pinned.value = candidate
+}
 const inventoryError = ref('')
 const refreshing = ref(false)
 const submitting = ref(false)
@@ -43,6 +54,8 @@ const draft = computed(() => {
     terminal_id: terminal.value.terminal_id,
     agent: terminal.value.agent,
     instruction: instruction.value.trim(),
+    target_stamp: pinned.value?.target_stamp,
+    role: role.value ? { role_id: role.value.role_id, revision: role.value.revision } : undefined,
   }
 })
 const retrying = computed(
@@ -51,6 +64,8 @@ const retrying = computed(
 const canSubmit = computed(
   () =>
     !!draft.value &&
+    (!pinned.value || pinned.value.agent === terminal.value?.agent) &&
+    instruction.value.trim().length + (role.value?.prefix.length || 0) <= 1000 &&
     (retrying.value ||
       (!inventoryError.value && !!machine.value?.online && !!terminal.value?.ready)),
 )
@@ -253,6 +268,8 @@ async function submit() {
     if (disposed) return
     submission.value = undefined
     instruction.value = ''
+    role.value = null
+    pinned.value = null
     openTask(task)
     recordMachine.value = ''
     page.value = 1
@@ -375,6 +392,9 @@ onBeforeUnmount(() => {
               : '等待节点首次接入'
           }}
         </p>
+        <RolePicker v-model="role" :request="request" :disabled="submitting" />
+        <PlacementPicker :role="role" :machines="machines" :request="request" :disabled="submitting || !!inventoryError" @choose="choose" />
+        <p v-if="pinned" class="fleet-muted">已锁定推荐工作区 · {{ pinned.agent }}，变更或离线时不会转派。</p>
         <form class="dispatch-form" @submit.prevent="submit">
           <div class="dispatch-target">
             <label>
@@ -424,7 +444,7 @@ onBeforeUnmount(() => {
               aria-label="任务内容"
               type="textarea"
               :rows="4"
-              :maxlength="1000"
+              :maxlength="1000 - (role?.prefix.length || 0)"
               show-word-limit
               :disabled="submitting"
             />

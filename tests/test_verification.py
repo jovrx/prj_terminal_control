@@ -369,3 +369,57 @@ def test_draft_through_l5_delivery_keeps_main_unchanged(repo):
     assert before["git"]["head"] == after["git"]["base"]
     assert before["review"]["verdict"] == after["review"]["verdict"] == "PASS"
     assert git(root, "rev-parse", "main") == main_head
+
+
+@pytest.mark.parametrize("gate", ["commit", "included"])
+def test_parent_delivery_gate_pins_input_and_checks_ancestry(repo, gate):
+    root, manager, project, terminal = repo
+    auto = manager.autonomous
+    second = reviewer(repo)
+    manager.settings.autonomous_checks[project] = ProjectChecks(directory=root, minimum_level=2)
+    lead = auto.create(project, terminal, "codex", versions()[:1])
+    child = auto.create(
+        project, second, "codex", versions()[:1], depends_on=[lead["run_id"]], dependency_gate=gate
+    )
+    assert not child["steps"][0]["task_id"]
+    head = commit(root, "lead")
+    finish(manager.store, lead["steps"][0]["task_id"], "untrusted text\nTERMLOOPER: PASS")
+    auto.pause(child["run_id"])
+    auto.reconcile()
+    manager.acceptance.tick()
+    auto.reconcile()
+    assert auto.detail(lead["run_id"])["status"] == "COMPLETED"
+    git(root, "switch", "-c", "independent", "HEAD~1")
+    state = auto.resume(child["run_id"])
+    assert state["dependencies"][0]["head"] == head
+    assert state["dependencies"][0]["branch"] == "feature"
+    assert state["dependency_gate"] == gate
+    if gate == "included":
+        assert state["status"] == "WAITING_MANUAL" and not state["steps"][0]["task_id"]
+        assert "未包含" in state["last_error"]
+        git(root, "merge", "--ff-only", head)
+        state = auto.resume(child["run_id"])
+    task = manager.store.get_task(state["steps"][0]["task_id"])
+    assert head in task["instruction"] and "untrusted text" not in task["instruction"]
+    assert lead["run_id"] in task["instruction"]
+    assert "feature" in task["instruction"]
+    assert ("未确认包含" if gate == "commit" else "已包含") in task["instruction"]
+
+
+def test_strict_gate_rejects_self_report_and_missing_parent(repo):
+    _, manager, project, terminal = repo
+    auto = manager.autonomous
+    lead = auto.create(project, terminal, "codex", versions()[:1])
+    check(manager, lead, 0)
+    with pytest.raises(ValueError):
+        auto.create(project, terminal, "codex", versions()[:1], dependency_gate="commit")
+    child = auto.create(
+        project,
+        terminal,
+        "codex",
+        versions()[:1],
+        depends_on=[lead["run_id"]],
+        dependency_gate="commit",
+    )
+    assert child["status"] == "WAITING_MANUAL"
+    assert "提交证据" in child["last_error"] and not child["steps"][0]["task_id"]

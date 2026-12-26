@@ -1,9 +1,17 @@
 """Persistent sequential development runs for unattended multi-version work."""
 
+import json
+import re
 import time
 import uuid
 
-from .acceptance import attempts, record_attempt, repair_hint, version_instruction
+from .acceptance import (
+    MissingUpstream,
+    attempts,
+    record_attempt,
+    repair_hint,
+    version_instruction,
+)
 from .models import STOPPED, Status, TaskRequest, now_iso
 from .storage import Conflict, NotFound
 
@@ -59,6 +67,7 @@ def initialize(store):
             "WHERE p.project_id=autonomous_runs.project_id)"
         )
     for name, definition in (
+        ("dependency_gate", "TEXT NOT NULL DEFAULT 'pass'"),
         ("scheduled_at", "REAL"), ("max_run_minutes", "INTEGER"), ("dispatch_until", "REAL"),
     ):
         if name not in columns:
@@ -113,13 +122,42 @@ class AutonomousDevelopment:
 
     def _dependencies(self, run_id):
         # A removed predecessor must not silently unblock its dependents.
-        return self.store._rows(
+        parents = self.store._rows(
             "SELECT d.requires AS run_id, COALESCE(r.status,'MISSING') AS status,"
-            "r.agent, r.terminal_id FROM autonomous_dependencies d "
-            "LEFT JOIN autonomous_runs r ON d.requires=r.run_id "
-            "WHERE d.run_id=? ORDER BY d.rowid",
+            "r.agent, r.terminal_id, a.verdict, e.minimum_level, e.git_json "
+            "FROM autonomous_dependencies d LEFT JOIN autonomous_runs r ON d.requires=r.run_id "
+            "LEFT JOIN autonomous_steps s ON s.run_id=r.run_id AND s.step_no=("
+            "SELECT MAX(step_no) FROM autonomous_steps WHERE run_id=r.run_id) "
+            "LEFT JOIN version_attempts a ON a.task_id=s.task_id AND a.run_id=s.run_id "
+            "AND a.step_no=s.step_no LEFT JOIN version_evidence e ON e.task_id=s.task_id "
+            "AND e.run_id=s.run_id AND e.step_no=s.step_no WHERE d.run_id=? ORDER BY d.rowid",
             (run_id,),
         )
+        for parent in parents:
+            data = parent.pop("git_json")
+            if (parent["status"] == "COMPLETED" and parent["verdict"] == "PASS"
+                    and (parent["minimum_level"] or 0) >= 2 and data):
+                try:
+                    delta = json.loads(data)
+                except ValueError:
+                    continue
+                if (isinstance(delta, dict) and isinstance(delta.get("branch"), str)
+                        and delta["branch"] and delta.get("commits") and delta.get("files")
+                        and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", str(delta.get("head")))):
+                    parent.update(branch=delta["branch"], head=delta["head"])
+        return parents
+
+    @staticmethod
+    def _handoff(parents, gate):
+        # Never forward upstream terminal output or executable expressions.
+        notice = "已包含" if gate == "included" else "未确认包含"
+        lines = [f"上游末版验收通过；本工作区{notice}下列提交。不要自动合并。"]
+        for parent in parents:
+            branch = parent["branch"]
+            if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", branch):
+                branch = "见计划记录"
+            lines.append(f"{parent['run_id']} L{parent['minimum_level']} {branch} {parent['head']}")
+        return "\n".join(lines) + "\n\n"
 
     def _report(self, run):
         run_id = run["run_id"]
@@ -147,8 +185,12 @@ class AutonomousDevelopment:
 
     def create(
         self, project_id, terminal_id, agent, steps, timeout_seconds=None, *, depends_on=(),
-        scheduled_at=None, max_run_minutes=None,
+        scheduled_at=None, max_run_minutes=None, dependency_gate="pass",
     ):
+        if dependency_gate not in {"pass", "commit", "included"}:
+            raise ValueError("未知前置条件。")
+        if dependency_gate != "pass" and not depends_on:
+            raise ValueError("提交条件需要至少一个前置计划。")
         start = self.wall_clock()
         if scheduled_at is not None:
             if scheduled_at <= start:
@@ -184,8 +226,8 @@ class AutonomousDevelopment:
             self.store.db.execute(
                 "INSERT INTO autonomous_runs(run_id,project_id,terminal_id,agent,status,"
                 "current_step,last_error,created_at,updated_at,timeout_seconds,directory_key,"
-                "target_stamp,scheduled_at,max_run_minutes,dispatch_until) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "target_stamp,scheduled_at,max_run_minutes,dispatch_until,dependency_gate) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     project_id,
@@ -202,6 +244,7 @@ class AutonomousDevelopment:
                     scheduled_at,
                     max_run_minutes,
                     start + max_run_minutes * 60 if max_run_minutes else None,
+                    dependency_gate,
                 ),
             )
             policy = self.acceptance.settings.autonomous_checks.get(project_id)
@@ -255,8 +298,13 @@ class AutonomousDevelopment:
                 run_id, "WAITING_MANUAL", last_error="验收配置变化，请恢复配置或重建计划。",
             )
             return
-        if pending["step_no"] == 0:
+        gate = run["dependency_gate"]
+        handoff, required_heads = "", ()
+        if pending["step_no"] == 0 or gate != "pass":
             dependencies = self._dependencies(run_id)
+            if gate != "pass" and not dependencies:
+                self._set_run(run_id, "WAITING_MANUAL", last_error="缺少前置计划。")
+                return
             for parent in dependencies:
                 state = parent["status"]
                 if state in {"FAILED", "CANCELLED", "MISSING", "WAITING_MANUAL"}:
@@ -275,22 +323,34 @@ class AutonomousDevelopment:
                     return
             if any(parent["status"] != "COMPLETED" for parent in dependencies):
                 return
+            if gate != "pass":
+                if any(not parent.get("head") for parent in dependencies):
+                    self._set_run(run_id, "WAITING_MANUAL", last_error="前置末版缺少 L2 提交证据。")
+                    return
+                handoff = self._handoff(dependencies, gate)
+                if gate == "included":
+                    required_heads = tuple(parent["head"] for parent in dependencies)
         instruction = version_instruction(
             pending["step_no"] + 1,
             len(steps),
             pending["title"],
-            pending["instruction"],
+            handoff + pending["instruction"],
             repair=repair_hint(self.store, pending),
         )
-        task = self.acceptance.dispatch(
-            TaskRequest(
-                agent=run["agent"],
-                terminal_id=run["terminal_id"],
-                instruction=instruction,
-                timeout_seconds=run["timeout_seconds"],
-            ),
-            source="autonomous", run_id=run_id, step_no=pending["step_no"],
-        )
+        try:
+            task = self.acceptance.dispatch(
+                TaskRequest(
+                    agent=run["agent"],
+                    terminal_id=run["terminal_id"],
+                    instruction=instruction,
+                    timeout_seconds=run["timeout_seconds"],
+                ),
+                required_heads=required_heads,
+                source="autonomous", run_id=run_id, step_no=pending["step_no"],
+            )
+        except MissingUpstream as exc:
+            self._set_run(run_id, "WAITING_MANUAL", last_error=str(exc))
+            return
         now = now_iso()
         self.store.db.execute(
             "UPDATE autonomous_steps SET status='RUNNING',task_id=?,updated_at=? WHERE run_id=? AND step_no=?",  # noqa: E501

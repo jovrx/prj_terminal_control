@@ -26,6 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
+from . import placement, roles
 from .acceptance import verdict
 from .command_catalog import input_kind
 from .feishu_chat import FeishuChat
@@ -150,6 +151,7 @@ class ControlResult(FleetMessage):
 
 
 class Snapshot(FleetMessage):
+    load: placement.Load | None = None
     terminal_control: ControlResult | None = None
     name: str = Field(min_length=1, max_length=100)
     projects: list[Project] = Field(max_length=500)
@@ -199,6 +201,8 @@ class DispatchBatch(FleetMessage):
 
 
 class FleetTaskCreate(FleetMessage):
+    role: roles.RoleRef | None = None
+    target_stamp: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     request_id: uuid.UUID
     machine_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     project_id: str = Field(min_length=1, max_length=80)
@@ -231,7 +235,7 @@ class ExecutionNode:
 
     def snapshot(
         self, updates, *, project_activity=True, project_assignment=False, terminal_controls=True,
-        target_stamps=True,
+        target_stamps=True, scheduling=False,
     ):
         with self.store.lock:
             if project_activity:
@@ -260,6 +264,7 @@ class ExecutionNode:
                 if t["visible"] and t["project_id"] in project_ids
             ][:1000]
         return Snapshot(
+            load=placement.sample(self.store, projects) if scheduling else None,
             name=self.store.machine_name, projects=projects, terminals=terminals, tasks=updates,
             has_ungrouped_terminals=(
                 project_assignment and any(t["visible"] and not t["project_id"] for t in present)
@@ -355,7 +360,10 @@ class ExecutionNode:
             return TaskUpdate(task_id=job.task_id, status="REJECTED", result=result[:2500])
 
     def _check_target(self, job):
-        if job.autonomous or job.roadmap_mode:
+        if job.target_stamp and not (job.autonomous or job.roadmap_mode):
+            if job.project_id in placement.busy_projects(self.store):
+                raise Conflict("目标项目已有任务或计划，已阻止推荐派发。")
+        if job.autonomous or job.roadmap_mode or job.target_stamp:
             stamp = self.store.automation_targets(job.terminal_id).get(job.terminal_id)
             if not stamp or stamp != job.target_stamp:
                 raise Conflict("无法确认项目目录或工作区，已阻止自动开发。")
@@ -496,6 +504,7 @@ class ExecutionNode:
                         ROADMAP_HEADER: "1",
                         ACCEPTANCE_HEADER: "1",
                         TARGET_HEADER: "1",
+                        placement.HEADER: "1",
                         PROJECT_GROUPS_HEADER: "1",
                         PROJECT_ACTIVITY_HEADER: "1",
                         PROJECT_ASSIGNMENT_HEADER: "1",
@@ -534,6 +543,7 @@ class ExecutionNode:
                         )
                         snapshot = self.snapshot(
                             reports, project_activity=activity,
+                            scheduling=socket.response.headers.get(placement.HEADER) == "1",
                             target_stamps=socket.response.headers.get(TARGET_HEADER) == "1",
                             project_assignment=assignment_enabled,
                             terminal_controls=terminal_controls,
@@ -639,6 +649,8 @@ class FleetGateway:
                 # Current gateways may already have task history and undelivered images.
                 for table, columns in (
                     ("fleet_tasks", {
+                        "web_stamp": "TEXT",
+                        "web_role": "TEXT",
                         "source": "TEXT NOT NULL DEFAULT 'feishu'",
                         "terminal_name": "TEXT NOT NULL DEFAULT ''",
                         "roadmap_mode": "TEXT NOT NULL DEFAULT ''",
@@ -830,16 +842,17 @@ class FleetGateway:
             rows = self.store._rows(
                 "SELECT t.task_id,project_id,terminal_id,agent,instruction,expires,roadmap_mode,"
                 "group_scoped,(source='fleet_autonomous' AND roadmap_mode='') AS autonomous,"
-                "(SELECT r.target_stamp FROM fleet_autonomous_steps a "
-                "JOIN fleet_autonomous_runs r USING(run_id) WHERE a.task_id=t.task_id) "
+                "COALESCE(t.web_stamp,(SELECT r.target_stamp FROM fleet_autonomous_steps a "
+                "JOIN fleet_autonomous_runs r USING(run_id) WHERE a.task_id=t.task_id)) "
                 "AS target_stamp,s.task_id IS NOT NULL AS stop_tracking FROM fleet_tasks t "
                 "LEFT JOIN fleet_stop_requests s USING(task_id) "
                 "WHERE machine_id=? AND finished=0 AND (? OR s.task_id IS NULL) "
                 "AND (? OR roadmap_mode='') "
                 "AND (? OR source!='fleet_autonomous') "
-                "AND (? OR group_scoped=0) "
+                "AND (? OR group_scoped=0) AND (? OR t.web_stamp IS NULL) "
                 "ORDER BY stop_tracking DESC,sent DESC,t.rowid LIMIT ?",
-                (machine_id, task_controls, roadmap, acceptance, project_groups, BATCH_SIZE),
+                (machine_id, task_controls, roadmap, acceptance, project_groups,
+                 snapshot.load is not None, BATCH_SIZE),
             )
             self.store.db.executemany(
                 "UPDATE fleet_tasks SET sent=1 WHERE task_id=?", [(r["task_id"],) for r in rows],
@@ -870,7 +883,7 @@ class FleetGateway:
             )
 
     def local_tick(self):
-        snapshot = self.node.snapshot([])
+        snapshot = self.node.snapshot([], scheduling=True)
         machine_id = self.store.machine_id
         batch = self.exchange(
             machine_id, snapshot, task_controls=True, roadmap=True, project_groups=True,
@@ -942,6 +955,8 @@ class FleetGateway:
             terminal_controls = websocket.headers.get(TERMINAL_HEADER) == "1" and task_controls
             if terminal_controls:
                 headers.append((TERMINAL_HEADER.encode(), b"1"))
+            if acceptance and websocket.headers.get(placement.HEADER) == "1":
+                headers.append((placement.HEADER.encode(), b"1"))
             if acceptance:
                 headers.append((ACCEPTANCE_HEADER.encode(), b"1"))
                 headers.append((TARGET_HEADER.encode(), b"1"))
@@ -1062,20 +1077,42 @@ class FleetGateway:
         return task_id, True
 
     def queue_web(self, body):
-        target = body.model_dump(exclude={"request_id", "instruction"})
+        target = body.model_dump(exclude={"request_id", "instruction", "role"})
         message_id = body.request_id.hex
+        role_key = f"{body.role.role_id}:{body.role.revision}" if body.role else None
         with self.store.transaction():
+            instruction = roles.prefix(self.store, body.role) + body.instruction
+            if body.role and (len(instruction) > 1000 or not body.instruction.strip()
+                              or input_kind(body.agent, body.instruction) != "task"):
+                raise Conflict("仅支持任务正文，含角色说明最多 1000 字符。")
             rows = self.store._rows(
-                "SELECT task_id,machine_id,project_id,terminal_id,agent,instruction "
+                "SELECT task_id,machine_id,project_id,terminal_id,agent,instruction,"
+                "web_stamp AS target_stamp,web_role "
                 "FROM fleet_tasks WHERE source='web' AND app_id='' AND message_id=?", (message_id,),
             )
             if rows:
                 existing = rows[0]
                 task_id = existing.pop("task_id")
-                if existing != (target | {"instruction": body.instruction}):
+                if existing != (target | {"instruction": instruction, "web_role": role_key}):
                     raise Conflict("此提交编号已用于不同任务。")
                 return self.console_task(task_id)
-            task_id = self.enqueue("web", ("", "", ""), message_id, body.instruction, target)
+            if body.target_stamp:
+                if body.agent in {Agent.UNKNOWN, Agent.SHELL}:
+                    raise Conflict("推荐派发仅支持 Agent 终端。")
+                choices = placement.recommend(self, placement.Preferences(
+                    projects=[placement.CandidateProject(machine_id=body.machine_id,
+                                                        project_id=body.project_id)],
+                    agent=body.agent,
+                ))
+                if not any(c["terminal_id"] == body.terminal_id
+                           and c["target_stamp"] == body.target_stamp for c in choices):
+                    raise Conflict("推荐目标已变化或被占用，请重新匹配。")
+            task_id = self.enqueue("web", ("", "", ""), message_id, instruction, target)
+            if body.target_stamp or role_key:
+                self.store.db.execute(
+                    "UPDATE fleet_tasks SET web_stamp=?,web_role=? WHERE task_id=?",
+                    (body.target_stamp, role_key, task_id),
+                )
             return self.console_task(task_id)
 
     def enqueue(self, source, key, message_id, instruction, selection, *, roadmap_mode=""):

@@ -2402,3 +2402,214 @@ test('roadmap draft waits for editing and explicit confirmation', async ({ page 
   expect(submitted?.max_run_minutes).toBe(60)
   await expect(editor).toHaveCount(0)
 })
+
+test('role template can be created and applied without changing the agent', async ({ page }) => {
+  await backend(page, { terminalDraft: true })
+  await page.route('**/api/agent-roles', (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: [] })
+    return route.fulfill({
+      json: {
+        ...route.request().postDataJSON(),
+        role_id: 'role-123456abcdef',
+        revision: 1,
+        prefix: '【角色：测试工程师】\n范围：tests',
+      },
+    })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '发送任务', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建任务', exact: true })
+  await dialog.getByRole('button', { name: '选择角色' }).click({ timeout: 3000 })
+  const roles = page.getByRole('dialog', { name: 'Agent 角色模板' })
+  await roles.getByRole('button', { name: '新增角色' }).click()
+  await roles.getByLabel('角色名称').fill('测试工程师')
+  await roles.getByLabel('工作范围').fill('tests')
+  await roles.getByLabel('角色职责').fill('编写回归测试')
+  await roles.getByLabel('提示词').fill('先确认复现条件')
+  await roles.getByRole('button', { name: '保存并使用' }).click()
+  await expect(dialog).toContainText('范围：tests')
+  await dialog.getByLabel('任务内容').fill('覆盖注册流程')
+  const submitted = page.waitForRequest(
+    (r) => r.url().endsWith('/api/tasks') && r.method() === 'POST',
+  )
+  await dialog.getByRole('button', { name: '提交任务' }).click()
+  expect((await submitted).postDataJSON()).toMatchObject({
+    agent: 'codex',
+    instruction: '覆盖注册流程',
+    role: { role_id: 'role-123456abcdef', revision: 1 },
+  })
+})
+
+test('plan graph selects upstream delivery and submits a guarded downstream', async ({ page }) => {
+  const state = await backend(page)
+  state.projects.push({ project_id: 'dag', name: '协作项目', directory: 'C:/work' })
+  await page.route('**/api/terminals', (route) =>
+    route.fulfill({ json: [{ ...terminal, project_id: 'dag' }] }),
+  )
+  const runs = ['接口', '后端', '前端', '集成'].map((title, i) => ({
+    run_id: `run-${i}`,
+    agent: 'codex',
+    status: 'COMPLETED',
+    steps: [{ title, step_no: 0, status: 'COMPLETED', instruction: '验证' }],
+    dependencies: (i === 0 ? [] : i === 3 ? [1, 2] : [0]).map((n) => ({
+      run_id: `run-${n}`,
+      status: 'COMPLETED',
+      branch: `work/${n}`,
+      head: 'a'.repeat(40),
+      verdict: 'PASS',
+    })),
+  }))
+  let submitted: unknown
+  await page.route('**/api/projects/dag/autonomous-runs', (route) => {
+    if (route.request().method() === 'POST') submitted = route.request().postDataJSON()
+    return route.fulfill({ json: runs })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '自动开发', exact: true }).click()
+  await page.locator('.autonomous-form .el-select').first().click()
+  await page.getByRole('option', { name: '协作项目' }).click()
+  const graph = page.getByRole('region', { name: '计划依赖图' })
+  await graph.getByRole('button', { name: /接口/ }).click({ timeout: 3500 })
+  await expect(graph).toContainText('下游 3')
+  await graph.getByRole('button', { name: /集成/ }).click()
+  await expect(graph).toContainText('上游 3')
+  await expect(graph).toContainText('work/1')
+  await graph.getByRole('button', { name: '设为前置' }).click()
+  await page.getByText('全部前置验收通过', { exact: true }).first().click()
+  await page.getByRole('option', { name: '工作区已包含前置提交' }).click()
+  const steps = page.locator('.autonomous-step-editor')
+  await steps.last().getByText('删除').click()
+  await steps.locator('input').fill('回归')
+  await steps.locator('textarea').fill('验证所有接口')
+  await page.getByRole('button', { name: '启动手动计划', exact: true }).click()
+  await expect
+    .poll(() => submitted)
+    .toMatchObject({ depends_on: ['run-3'], dependency_gate: 'included' })
+})
+
+test('fleet placement requires explicit scope and pins recommended terminal', async ({ page }) => {
+  await backend(page, { fleet: true })
+  const machine = {
+    machine_id: 'second',
+    name: '开发机 B',
+    local: false,
+    online: true,
+    projects: [{ project_id: 'orders', name: '订单' }],
+    terminals: [
+      { project_id: 'orders', terminal_id: 't1', agent: 'codex', ready: true, name: '终端 B' },
+    ],
+  }
+  let submission: unknown
+  await page.route('**/api/fleet/**', (route) => {
+    const url = new URL(route.request().url()).pathname
+    if (url.endsWith('/machines')) return route.fulfill({ json: [machine] })
+    if (url.endsWith('/recommendations')) {
+      expect(route.request().postDataJSON().projects).toEqual([
+        { machine_id: 'second', project_id: 'orders', priority: 10 },
+      ])
+      return route.fulfill({
+        json: [
+          {
+            ...machine.terminals[0],
+            machine_id: 'second',
+            machine_name: machine.name,
+            project_name: '订单',
+            target_stamp: 'a'.repeat(64),
+            active: 0,
+            cpu: 32,
+            memory: 18,
+          },
+        ],
+      })
+    }
+    if (route.request().method() === 'POST') {
+      submission = route.request().postDataJSON()
+      return route.fulfill({ status: 409, json: { detail: '推荐目标已变化' } })
+    }
+    return route.fulfill({ json: { tasks: [], total: 0 } })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '多机管理' }).click()
+  await page.getByText('智能匹配空闲终端').click({ timeout: 3500 })
+  const match = page.getByRole('button', { name: '匹配终端' })
+  await expect(match).toBeDisabled()
+  await page.getByText('开发机 B · 订单').click()
+  await match.click()
+  await page.getByRole('button', { name: /采用推荐/ }).click()
+  await page.getByRole('textbox', { name: '任务内容' }).fill('检查订单')
+  await page.getByRole('button', { name: '提交任务' }).click()
+  await expect
+    .poll(() => submission)
+    .toMatchObject({ terminal_id: 't1', target_stamp: 'a'.repeat(64) })
+  await expect(page.getByText('推荐目标已变化')).toBeVisible()
+})
+
+test('integration preview waits for separate explicit approval', async ({ page }) => {
+  const state = await backend(page)
+  state.projects.push({ project_id: 'team', name: '联调', directory: 'C:/work' })
+  const root = '**/api/projects/team'
+  const runs = ['服务', '页面'].map((title, i) => ({
+    run_id: `run-${i}`,
+    minimum_level: 2,
+    status: 'COMPLETED',
+    agent: 'codex',
+    steps: [{ title, step_no: 0, status: 'COMPLETED' }],
+  }))
+  const plan = {
+    sources: runs.map((r, i) => ({
+      run_id: r.run_id,
+      branch: `feature/${i}`,
+      head: 'a'.repeat(40),
+      minimum_level: 2,
+    })),
+    target: 'master',
+    target_sha: 'b'.repeat(40),
+    token: 'c'.repeat(64),
+    overlap: ['shared.ts'],
+    overlap_count: 1,
+    check_count: 1,
+  }
+  let prepared = false,
+    confirmed = false
+  const batch = {
+    ...plan,
+    request_id: 'test',
+    status: 'ready',
+    result_sha: 'd'.repeat(40),
+    detail: 'tests: exit 0',
+  }
+  await page.route(`${root}/autonomous-runs`, (r) => r.fulfill({ json: runs }))
+  await page.route(`${root}/integrations/preview`, (r) => r.fulfill({ json: plan }))
+  await page.route(`${root}/integrations`, (r) => {
+    if (r.request().method() === 'GET') return r.fulfill({ json: [] })
+    expect(r.request().postDataJSON().token).toBe(plan.token)
+    prepared = true
+    return r.fulfill({ json: batch })
+  })
+  await page.route(`${root}/integrations/test/confirm`, (r) => {
+    expect(r.request().postDataJSON()).toEqual({
+      target_sha: plan.target_sha,
+      result_sha: batch.result_sha,
+    })
+    confirmed = true
+    return r.fulfill({ json: { ...batch, status: 'merged' } })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '自动开发', exact: true }).click()
+  await page.locator('.autonomous-form .el-select').first().click()
+  await page.getByRole('option', { name: '联调' }).click()
+  await page.getByRole('button', { name: '多分支集成' }).click({ timeout: 4000 })
+  const dialog = page.getByRole('dialog', { name: '多分支集成' })
+  await dialog.getByRole('checkbox').first().check()
+  await dialog.getByRole('checkbox').last().check()
+  await dialog.getByRole('button', { name: '预览集成' }).click()
+  await expect(dialog).toContainText('shared.ts')
+  expect(prepared).toBe(false)
+  await dialog.getByRole('button', { name: '试合并并检查' }).click()
+  await expect(dialog).toContainText('tests: exit 0')
+  await dialog.getByRole('button', { name: '确认合入' }).click()
+  expect(confirmed).toBe(false)
+  await page.getByRole('button', { name: '更新主分支' }).click()
+  await expect(dialog).toContainText('已合入')
+  expect(confirmed).toBe(true)
+})

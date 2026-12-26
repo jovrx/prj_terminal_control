@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
-from . import delivery
+from . import delivery, integration_batch, placement, roles
 from .appearance import Appearance, public_appearance
 from .channel_api import channel_router
 from .channel_runtime import ChannelService
@@ -33,7 +33,7 @@ from .feishu_ws import FeishuWebsocket
 from .hook_registration import ConfirmRegistration, RegistrationRequest
 from .hook_store import HookEvent
 from .machine_fleet import SOCKET_PATH, ExecutionNode, FleetGateway, FleetTaskCreate
-from .models import Status, TaskRequest
+from .models import Status
 from .projects import (
     ProjectPatch,
     ProjectRequest,
@@ -100,6 +100,8 @@ class DispatchWindow(BaseModel):
 
 
 class AutonomousRunCreate(DispatchWindow):
+    role: roles.RoleRef | None = None
+    dependency_gate: Literal["pass", "commit", "included"] = "pass"
     depends_on: list[str] = Field(default_factory=list, max_length=20)
     terminal_id: str = Field(min_length=1, max_length=80)
     agent: Literal["codex", "claude", "deepseek"]
@@ -260,6 +262,8 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     protected = [Depends(authorize)]
     backup_lock = threading.Lock()
+    app.include_router(roles.router(store, protected))
+    app.include_router(integration_batch.router(manager, protected))
     app.include_router(channel_router(channels, protected))
 
     @app.exception_handler(RequestValidationError)
@@ -461,6 +465,10 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                 machine_id, limit, offset, status=status, time_range=time_range,
             )
 
+        @app.post("/api/fleet/recommendations", dependencies=protected)
+        def recommend_placement(body: placement.Preferences):
+            return placement.recommend(gateway, body)
+
         @app.post("/api/fleet/tasks", status_code=201, dependencies=protected)
         def create_fleet_task(body: FleetTaskCreate):
             return gateway.queue_web(body)
@@ -582,14 +590,21 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.post("/api/projects/{project_id}/autonomous-runs", status_code=201, dependencies=protected)
     def create_autonomous_run(project_id: str, body: AutonomousRunCreate):
         try:
-            with manager.lock:
+            with manager.lock, store.transaction():
+                prefix = roles.prefix(store, body.role)
+                steps = []
+                for step in body.steps:
+                    if not step.instruction.strip():
+                        raise ValueError("版本需求不能为空。")
+                    steps.append({"title": step.title, "instruction": prefix + step.instruction})
                 return manager.autonomous.create(
                     project_id,
                     body.terminal_id,
                     body.agent,
-                    [step.model_dump() for step in body.steps],
+                    steps,
                     body.timeout_seconds,
                     depends_on=body.depends_on,
+                    dependency_gate=body.dependency_gate,
                     **body.window(),
                 )
         except ValueError as exc:
@@ -859,8 +874,11 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             return store.delete_task_pool(pool_id)
 
     @app.post("/api/tasks", status_code=201, dependencies=protected)
-    def create_task(task: TaskRequest):
-        return store.create_task(task, pool_id=task.pool_id)[0]
+    def create_task(task: roles.WebTask):
+        try:
+            return roles.submit(store, task)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.get("/api/tasks/{task_id}", dependencies=protected)
     def task(task_id: str, response: Response):
