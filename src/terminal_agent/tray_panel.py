@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 
-from .appearance import PRESETS, TRAY_PALETTES
+from .appearance import PRESETS
 from .tray_ui import SIGNAL_COLORS
 
 
@@ -71,11 +71,9 @@ class TrayPanel(QQuickView):
         self.current = (state, theme)
         counts = state.counts
         data = {
-            **PRESETS[theme],
-            "trayAccent": TRAY_PALETTES.get(theme, TRAY_PALETTES["termlooper"])["accent"],
+            "dark": PRESETS[theme]["dark"],
             "label": state.label,
-            "online": state.state == "running" and not state.detail,
-            "dot": SIGNAL_COLORS["online" if counts else state.signal],
+            "dot": SIGNAL_COLORS[state.signal],
             "error": state.signal == "error",
             "retry": state.state in ("error", "stopped"),
             "terminals": str(counts.terminals) if counts else "—",
@@ -88,4 +86,3 @@ class TrayPanel(QQuickView):
         self.resize(self.rootObject().size().toSize())
         if self.isVisible():
             self._place()
-

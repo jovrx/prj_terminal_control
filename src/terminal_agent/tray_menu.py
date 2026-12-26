@@ -6,6 +6,17 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickView
 
+from .tray_ui import SIGNAL_COLORS
+from .tray_windows import WindowsTray
+
+ICONS = {
+    WindowsTray.OPEN: "terminal",
+    WindowsTray.STATUS: "pulse",
+    WindowsTray.RETRY: "retry",
+    WindowsTray.LOGS: "folder",
+    WindowsTray.EXIT: "power",
+}
+
 
 class TrayMenuPopup(QQuickView):
     def __init__(self, command):
@@ -22,7 +33,6 @@ class TrayMenuPopup(QQuickView):
         )
         self.setColor(Qt.transparent)
         assets = Path(__file__).parent / "assets"
-        self.setInitialProperties({"menuItems": [], "palette": {}, "menuHeight": 80})
         self.setSource(QUrl.fromLocalFile(str(assets / "TrayMenu.qml")))
         if not self.rootObject():
             raise RuntimeError("Unable to load tray menu")
@@ -43,35 +53,31 @@ class TrayMenuPopup(QQuickView):
         else:
             super().keyPressEvent(event)
 
-    def present(self, items, palette, anchor):
+    def set_theme(self, theme):
+        self.rootObject().setProperty("dark", theme == "dark")
+
+    def present(self, items, theme, signal, anchor):
         self.anchor = anchor
         menu_items = []
         for command, label in items:
-            if command == 1005:
-                menu_items.append({"separator": True})
             main, _, detail = label.partition("\t")
             menu_items.append(
                 {
                     "command": command,
                     "label": main,
                     "detail": detail,
-                    "glyph": {
-                        1001: "\ue8a7",
-                        1002: "\ue9d9",
-                        1003: "\ue72c",
-                        1004: "\ue7b8",
-                        1005: "\ue7e8",
-                    }.get(command, ""),
-                    "separator": False,
-                    "disabled": False,
+                    "icon": ICONS[command],
+                    "status": command == WindowsTray.STATUS,
+                    "divider": command == WindowsTray.EXIT,
                 }
             )
-        height = 16 + sum(13 if item["separator"] else 42 for item in menu_items) + 8
         root = self.rootObject()
+        self.set_theme(theme)
+        root.setProperty("dot", SIGNAL_COLORS[signal])
+        root.setProperty("error", signal == "error")
         root.setProperty("menuItems", menu_items)
-        root.setProperty("palette", palette)
-        root.setProperty("menuHeight", height)
-        self.resize(304, height)
+        root.forceActiveFocus()
+        self.resize(root.size().toSize())
         screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
         self.setScreen(screen)
         area = screen.availableGeometry()
@@ -88,5 +94,3 @@ class TrayMenuPopup(QQuickView):
         self.show()
         self.raise_()
         self.requestActivate()
-
-

@@ -1,105 +1,102 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
 
 Item {
     id: root
     property var menuItems: []
-    property var palette: ({})
-    property int menuHeight: 80
+    property bool dark: true
+    property color dot: "transparent"
+    property bool error: false
     signal action(int command)
-    readonly property color surface: palette.background || "#1c1d20"
-    readonly property color text: palette.text || "#f5f5f7"
-    readonly property color muted: palette.muted || "#a7abb5"
-    readonly property color accent: palette.accent || "#8ab4f8"
-    readonly property color hover: palette.hover || "#2a2d34"
-    readonly property color danger: palette.danger || "#ff9b9b"
-    // Keep the popup readable while allowing the desktop to show through.
-    readonly property real surfaceOpacity: 0.92
+    readonly property int padding: 7
+    readonly property int rowHeight: 38
+    readonly property int dividerHeight: 12
+    focus: true
+    Keys.onDownPressed: Window.activeFocusItem.nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocusReason)
+    Keys.onUpPressed: Window.activeFocusItem.nextItemInFocusChain(false).forceActiveFocus(Qt.BacktabFocusReason)
     width: 304
-    height: menuHeight
+    height: (surface.inset + padding) * 2 + menuItems.length * rowHeight + dividerHeight
 
-    component TextLabel: Text {
-        font.family: "Segoe UI Variable"
-        font.weight: Font.Medium
-        color: root.text
+    component Label: Text {
+        font.family: "Microsoft YaHei UI"
+        font.pixelSize: 14
         verticalAlignment: Text.AlignVCenter
         textFormat: Text.PlainText
-        renderType: Text.NativeRendering
-    }
-    component Symbol: TextLabel {
-        font.family: "Segoe MDL2 Assets"
-        font.pixelSize: 15
+        elide: Text.ElideRight
     }
 
-    Repeater {
-        model: 8
-        Rectangle {
-            required property int index
-            anchors.fill: parent
-            anchors.margins: 2 + index
-            anchors.topMargin: index
-            radius: 17 + index
-            color: Qt.rgba(0, 0, 0, .006 * (9 - index))
-        }
-    }
-
-    Rectangle {
-        anchors.fill: parent
-        anchors.margins: 8
-        radius: 16
-        color: Qt.alpha(root.surface, root.surfaceOpacity)
-        border.color: Qt.alpha(root.text, .12)
-        border.width: 1
-
+    TraySurface {
+        id: surface
+        dark: root.dark
         Column {
             anchors.fill: parent
-            anchors.margins: 8
-            spacing: 0
+            anchors.margins: root.padding
             Repeater {
                 model: root.menuItems
                 delegate: Item {
+                    id: entry
                     required property var modelData
                     width: parent.width
-                    height: modelData.separator ? 13 : 42
+                    height: root.rowHeight + (modelData.divider ? root.dividerHeight : 0)
 
                     Rectangle {
-                        visible: modelData.separator
-                        x: 8; y: 6; width: parent.width - 16; height: 1
-                        color: Qt.alpha(root.text, .12)
+                        visible: entry.modelData.divider
+                        x: 10; y: root.dividerHeight / 2
+                        width: parent.width - 20; height: 1
+                        color: surface.hairline
                     }
 
                     T.AbstractButton {
                         id: row
-                        visible: !modelData.separator
-                        anchors.fill: parent
+                        readonly property bool selected: (hovered && activeFocus) || visualFocus || down
+                        anchors.bottom: parent.bottom
+                        width: parent.width; height: root.rowHeight
                         hoverEnabled: true
                         focusPolicy: Qt.StrongFocus
+                        text: entry.modelData.label
+                        Accessible.description: entry.modelData.detail
                         Keys.onReturnPressed: click()
-                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onHoveredChanged: if (hovered) forceActiveFocus(Qt.MouseFocusReason)
+                        onClicked: root.action(entry.modelData.command)
                         background: Rectangle {
-                            radius: 10
-                            color: row.down ? Qt.tint(root.hover, Qt.alpha(root.text, .10))
-                                 : row.hovered ? root.hover : "transparent"
+                            radius: 8
+                            color: row.down ? "#0055bd" : row.selected ? "#0969da" : "transparent"
                         }
-                        onClicked: root.action(modelData.command)
                         contentItem: Item {
-                            Symbol {
-                                x: 10; width: 23; height: parent.height
-                                text: modelData.glyph
-                                color: row.hovered ? root.accent : root.muted
-                                horizontalAlignment: Text.AlignHCenter
+                            TrayGlyph {
+                                id: glyph
+                                x: 10; anchors.verticalCenter: parent.verticalCenter
+                                name: entry.modelData.icon
+                                ink: row.selected ? "white" : Qt.alpha(surface.ink, .88)
                             }
-                            TextLabel {
-                                x: 43; y: 0; width: parent.width - 145; height: parent.height
-                                text: modelData.label
-                                font.pixelSize: 13
+                            Label {
+                                anchors.left: glyph.right; anchors.leftMargin: 10
+                                anchors.right: hint.left; anchors.rightMargin: 8
+                                height: parent.height
+                                text: row.text
+                                color: row.selected ? "white" : surface.ink
                             }
-                            TextLabel {
-                                x: parent.width - 97; y: 0; width: 88; height: parent.height
-                                text: modelData.detail
-                                color: modelData.command === 1002 && modelData.detail === "服务异常" ? root.danger : root.muted
-                                font.pixelSize: 11
-                                horizontalAlignment: Text.AlignRight
+                            Row {
+                                id: hint
+                                anchors.right: parent.right; anchors.rightMargin: 12
+                                height: parent.height
+                                spacing: 6
+                                Rectangle {
+                                    visible: entry.modelData.status
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 8; height: 8; radius: 4
+                                    color: root.dot
+                                    border.color: row.selected ? "#66ffffff" : surface.hairline
+                                }
+                                Label {
+                                    height: parent.height
+                                    text: entry.modelData.detail
+                                    font.pixelSize: 12
+                                    color: row.selected ? "white" : entry.modelData.status && root.error
+                                           ? surface.danger : surface.muted
+                                }
                             }
                         }
                     }

@@ -106,6 +106,57 @@ def test_rounded_popup_draws_and_dismisses_without_running_a_command(caplog, the
             icon.menu_popup.hide()
 
 
+def test_popup_follows_taskbar_and_resizes_for_retry(monkeypatch):
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtTest import QTest
+
+    from terminal_agent import tray_windows
+    from terminal_agent.tray import TrayStatus
+    from terminal_agent.tray_ui import SIGNAL_COLORS
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    state = TrayStatus("running", False)
+    theme = "light"
+    monkeypatch.setattr(tray_windows, "taskbar_theme", lambda: theme)
+    tray = tray_windows.WindowsTray(SimpleNamespace(snapshot=lambda: state, theme=lambda: "purple"))
+    commands = []
+    tray.command = commands.append
+    tray.popup()
+    popup = tray.menu_popup
+    try:
+        app.processEvents()
+        root = popup.rootObject()
+        assert root.property("dark") is False
+        assert root.property("dot").name() == SIGNAL_COLORS["online"]
+        height = popup.height()
+        QTest.keyClick(popup, Qt.Key_Escape)
+        assert not popup.isVisible() and not commands
+
+        theme = "dark"
+        state = TrayStatus("error", False)
+        tray.popup()
+        app.processEvents()
+        assert root.property("dark")
+        assert root.property("dot").name() == SIGNAL_COLORS["error"]
+        assert popup.height() > height
+        assert popup.screen().availableGeometry().contains(popup.geometry())
+        center = QPoint(popup.width() // 2, popup.height() // 2)
+        QTest.mouseClick(popup, Qt.LeftButton, pos=center)
+        assert commands == [tray.RETRY] and not popup.isVisible()
+
+        tray.popup()
+        app.processEvents()
+        QTest.keyClick(popup, Qt.Key_Down)
+        QTest.keyClick(popup, Qt.Key_Down)
+        QTest.keyClick(popup, Qt.Key_Return)
+        assert commands == [tray.RETRY, tray.STATUS] and not popup.isVisible()
+    finally:
+        popup.hide()
+
+
 def test_tray_menu_and_badge_reflect_status(monkeypatch):
     from types import SimpleNamespace
 

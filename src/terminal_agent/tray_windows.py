@@ -9,7 +9,7 @@ import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
-from .appearance import TRAY_PALETTES, resolved_theme, taskbar_theme, tray_palette
+from .appearance import resolved_theme, taskbar_theme, tray_palette
 from .tray_ui import dpi_aware, show_dialog, status_icon
 
 log = logging.getLogger(__name__)
@@ -160,7 +160,7 @@ class WindowsTray:
                 "retry": self.RETRY,
             }
             self.panel = TrayPanel(lambda action: self.command(actions[action]))
-        self.panel.present(self.controller.snapshot(), self.theme(), self.click_anchor)
+        self.panel.present(self.controller.snapshot(), taskbar_theme(), self.click_anchor)
         self._network(self.controller.refresh)
 
     def _cancel_click(self):
@@ -215,7 +215,8 @@ class WindowsTray:
         self.menu_style = self.menu_popup
         self.menu_popup.present(
             self.menu_items(state),
-            TRAY_PALETTES.get(self.theme(), TRAY_PALETTES["termlooper"]),
+            taskbar_theme(),
+            state.signal,
             QCursor.pos(),
         )
 
@@ -272,8 +273,10 @@ class WindowsTray:
                     win32gui.DestroyWindow(hwnd)
                 else:
                     self.show_icon()
+                    if self.menu_popup and self.menu_popup.isVisible():
+                        self.menu_popup.set_theme(self.icon_theme)
                     if self.panel and self.panel.isVisible():
-                        self.panel.refresh(self.controller.snapshot(), self.theme())
+                        self.panel.refresh(self.controller.snapshot(), self.icon_theme)
                     if time.monotonic() - self.last_refresh >= 3:
                         self.last_refresh = time.monotonic()
                         self._network(self.controller.refresh)
