@@ -4,6 +4,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+FLEET_GROUP_SOURCE = "fleet_project_group"
+
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="milliseconds")

@@ -48,6 +48,7 @@ const form = ref({
   event_callback_url: props.data.event_callback_url || '',
   allowed_users: (props.data.allowed_users || []).join('\n'),
   allowed_chats: (props.data.allowed_chats || []).join('\n'),
+  project_group_admins: (props.data.project_group_admins || []).join('\n'),
   receive_id: props.data.receive_id,
   receive_id_type: props.data.receive_id_type || 'chat_id',
 })
@@ -182,6 +183,7 @@ async function save() {
     ...form.value,
     allowed_users: ids(form.value.allowed_users),
     allowed_chats: ids(form.value.allowed_chats),
+    project_group_admins: ids(form.value.project_group_admins),
   }
   for (const field of secretFields.value) {
     if (clear.value[field.key]) values[field.key] = ''
@@ -201,6 +203,7 @@ async function save() {
       event_callback_url: saved.event_callback_url,
       allowed_users: saved.allowed_users.join('\n'),
       allowed_chats: saved.allowed_chats.join('\n'),
+      project_group_admins: (saved.project_group_admins || []).join('\n'),
       receive_id: saved.receive_id,
       receive_id_type: saved.receive_id_type,
     })
@@ -370,6 +373,16 @@ async function copyCommand() {
               placeholder="oc_…，每行一个或用逗号分隔"
             />
             <span class="field-help">可选。填写后，发送人和群聊须同时满足授权名单。</span>
+          </ElFormItem>
+          <ElFormItem label="项目群绑定管理员 open_id" for="feishu-project-group-admins">
+            <ElInput
+              id="feishu-project-group-admins"
+              v-model="form.project_group_admins"
+              type="textarea"
+              :rows="3"
+              placeholder="ou_…，每行一个或用逗号分隔"
+            />
+            <span class="field-help">名单内的成员可在飞书群里首次绑定执行项目。</span>
           </ElFormItem>
         </div>
         <p v-if="!websocket" class="inline-notice">

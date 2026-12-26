@@ -12,11 +12,13 @@ from terminal_agent.config import FeishuSettings, FleetSettings, Settings
 from terminal_agent.machine_fleet import (
     CONTROLS_HEADER,
     SOCKET_PATH,
+    TASK_HISTORY_HEADER,
+    TASK_TIMING_HEADER,
     DispatchBatch,
     ExecutionNode,
     TaskUpdate,
 )
-from terminal_agent.models import Agent, Observation, Screen, ScreenState, Status
+from terminal_agent.models import Agent, Observation, Screen, ScreenState, Status, TaskRequest
 from terminal_agent.service import Manager
 from terminal_agent.storage import Store
 from terminal_agent.storage_maintenance import prune_screenshots, screenshot_preview, usage
@@ -89,7 +91,9 @@ def test_feishu_dispatches_on_selected_node_and_delivers_result(tmp_path, monkey
             assert len(choices) == 2
             choices[1]["text"]["content"] = "Remote project"
             terminals = click(runtime.cards, settings.feishu, projects, "Remote project")
-            selected = click(runtime.cards, settings.feishu, terminals["card"]["data"], "选择终端")
+            selected = click(
+                runtime.cards, settings.feishu, terminals["card"]["data"], "选择此终端",
+            )
             assert "Developer B" in json.dumps(selected)
             assert "已排队" in incoming(runtime, 2, "多机任务：检查项目")
             assert "已受理" in incoming(runtime, 2, "多机任务：检查项目")
@@ -337,12 +341,24 @@ def test_web_console_dispatches_to_selected_machine_and_keeps_results(tmp_path):
                 break
         update = node.execute(job, include_screenshot=True)
         assert update.screenshot == TEST_PNG
+        assert not node.task_history().task_history
         gateway.exchange("dev-b", node.snapshot([update]), task_controls=True)
         assert gateway.pending_notice("") is None
         assert gateway.pending_image("") is None
         completed = client.get(task_path, headers=headers).json()
         assert completed["status"] == Status.COMPLETED and "远程检查完成" in completed["result"]
         assert completed["has_screenshot"]
+        executed = store.get_task(job.task_id)
+        started_at = datetime.fromisoformat(executed["started_at"]).timestamp()
+        completed_at = datetime.fromisoformat(executed["completed_at"]).timestamp()
+        assert (completed["started_at"], completed["completed_at"]) == (started_at, completed_at)
+        period = {"from_time": started_at, "to_time": completed_at + 1, "status": "COMPLETED"}
+        timeline = client.get(route, params=period, headers=headers).json()
+        assert timeline["total"] == 1 and timeline["tasks"][0]["started_at"] == started_at
+        after = period | {"from_time": completed_at + 1, "to_time": completed_at + 2}
+        assert client.get(route, params=after, headers=headers).json()["total"] == 0
+        incomplete_period = client.get(route, params={"from_time": started_at}, headers=headers)
+        assert incomplete_period.status_code == 422
         assert client.get(f"{task_path}/screenshot").status_code == 401
         assert client.get(f"{task_path}/screenshot", headers=headers).content == TEST_PNG
         assert client.get(f"{route}?machine_id=dev-a", headers=headers).json()["total"] == 0
@@ -363,3 +379,64 @@ def test_web_console_dispatches_to_selected_machine_and_keeps_results(tmp_path):
         stopped = client.post(cancel_path, headers=headers).json()["task"]
         assert stopped["status"] == Status.CANCELLED
         assert not gateway.exchange("dev-b", node.snapshot([]), task_controls=True).tasks
+
+
+def test_gateway_shows_node_created_tasks_after_disconnect(tmp_path):
+    settings = Settings(
+        machine_id="dev-a", database_path=str(tmp_path / "a.db"), api_token=ADMIN_TOKEN,
+        fleet=FleetSettings(role="gateway", node_tokens={"dev-b": NODE_TOKEN}),
+    )
+    app = create_app(settings, background=False)
+    headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+    node_headers = {
+        "Authorization": f"Bearer {NODE_TOKEN}",
+        "X-TermLooper-Node": "dev-b",
+        TASK_HISTORY_HEADER: "1",
+        TASK_TIMING_HEADER: "1",
+    }
+    with TestClient(app) as client, closing(
+        Store(tmp_path / "b.db", machine_id="dev-b", machine_name="远程节点")
+    ) as store:
+        backend = FakeWindows()
+        project, terminal = register_project(store, backend, "订单系统", tmp_path / "orders")
+        node = ExecutionNode(Manager(Settings(), store, backend))
+        task, _ = store.create_task(TaskRequest(
+            task_id="node-task", terminal_id=terminal, agent=Agent.CODEX, instruction="检查订单",
+        ))
+        store.assign_project(terminal, None)
+        store.delete_project(project)
+
+        with client.websocket_connect(SOCKET_PATH, headers=node_headers) as socket:
+            assert (TASK_HISTORY_HEADER.encode(), b"1") in socket.extra_headers
+            assert (TASK_TIMING_HEADER.encode(), b"1") in socket.extra_headers
+            socket.send_text(node.snapshot([]).model_dump_json(exclude_defaults=True))
+            assert socket.receive_json() == {"tasks": []}
+
+            socket.send_text(node.task_history().model_dump_json())
+            assert socket.receive_text() == "ok"
+            for status in (Status.LOCATING, Status.READY, Status.SENDING):
+                store.transition(task["task_id"], status, "正在启动")
+            store.mark_sent(task["task_id"])
+            store.transition(task["task_id"], Status.FAILED, "检查失败")
+            socket.send_text(node.task_history().model_dump_json())
+            assert socket.receive_text() == "ok"
+
+        route = "/api/fleet/tasks"
+        assert client.get(route).status_code == 401
+        listed = client.get(f"{route}?machine_id=dev-b", headers=headers).json()
+        assert listed["total"] == 1
+        record, = listed["tasks"]
+        assert (record["task_id"], record["project_name"], record["status"], record["source"]) == (
+            "node-task", "订单系统", "FAILED", "node",
+        )
+        assert record["started_at"] <= record["completed_at"]
+        legacy_history = node.task_history(include_timing=False).model_dump(exclude_none=True)
+        assert "started_at" not in legacy_history["task_history"][0]
+        assert "completed_at" not in legacy_history["task_history"][0]
+        assert client.get(f"{route}?machine_id=dev-a", headers=headers).json()["total"] == 0
+        detail_path = "/api/fleet/nodes/dev-b/tasks/node-task"
+        assert client.get(detail_path).status_code == 401
+        assert client.get(detail_path, headers=headers).json()["result"] == "检查失败"
+
+    with TestClient(create_app(settings, background=False)) as client:
+        assert client.get(detail_path, headers=headers).json()["project_name"] == "订单系统"

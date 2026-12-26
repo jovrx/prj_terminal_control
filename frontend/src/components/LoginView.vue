@@ -12,8 +12,7 @@ const value = ref('')
     <div class="login-theme"><ThemePicker /></div>
     <main class="login-form panel">
       <div class="brand">
-        <img class="brand-icon" src="/assets/termlooper-logo.png" alt="TermLooper Logo" />
-        <span>Term<span class="brand-light">Looper</span></span>
+        <img class="brand-logo" src="/assets/termlooper-logo.svg" alt="TermLooper Logo" />
       </div>
       <h1>连接本地工作台</h1>
       <p class="muted">输入访问令牌，管理这台电脑上的终端与任务。</p>

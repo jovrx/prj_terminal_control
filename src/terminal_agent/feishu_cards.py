@@ -33,13 +33,18 @@ from .windows import SCREENSHOT_FAILURE_MESSAGES, InputError, ScreenshotFailure
 log = logging.getLogger(__name__)
 PAGE_SIZE = 4
 # Navigation and task cards remain usable; every action still checks current authority.
-PERSISTENT_CARD_KINDS = {"list", "workspace", "result", "fixed_terminal", "project_unavailable"}
+PERSISTENT_CARD_KINDS = {
+    "list", "workspace", "result", "fixed_terminal", "project_unavailable",
+    "group_console", "group_management",
+    "group_setup",
+}
 CONFIRMATION_CARD_KINDS = {
-    "release", "clear_confirmation", "unbind_confirmation",
+    "release", "clear_confirmation", "unbind_confirmation", "group_unbind_confirmation",
     "close_terminal_confirmation", "recover_close_confirmation", "fleet_stop_confirmation",
 }
 QUEUED_CARD_KINDS = {
     "create_terminal_request", "development_request", "project_request", "project_suggestion_scan",
+    "fleet_project_suggestions", "fleet_project_suggestion_scan",
     "resume_form", "terminal_menu",
 }
 MENU_KEYS = {"up": "↑ 上移", "down": "↓ 下移", "enter": "确认", "esc": "取消"}
@@ -172,13 +177,14 @@ def collapsed(title, elements, *, expanded=False):
     }
 
 
-def button(label, token, action, *, type="default", **values):
+def button(label, token, action, *, type="default", disabled=False, **values):
     return {
         "tag": "button",
         "text": plain(label),
         "type": type,
         "width": "fill",
         "size": "large",
+        **({"disabled": True} if disabled else {}),
         "behaviors": [{"type": "callback", "value": {"action": action, "token": token, **values}}],
     }
 
@@ -245,6 +251,133 @@ def instruction_input(label, placeholder, default=""):
         "rows": 3,
         "width": "fill",
     }
+
+
+def task_entry(
+    token, placeholder, *, default="", label="发送任务", operation="submit", disabled=False,
+):
+    return [
+        instruction_input("任务内容", placeholder, default),
+        form_button(label, token, operation, type="primary_filled", disabled=disabled),
+    ]
+
+
+def terminal_workspace(summary, form_controls, controls):
+    return card("终端操作", [
+        *summary,
+        {
+            "tag": "form",
+            "name": "task_form",
+            "vertical_spacing": "8px",
+            "elements": form_controls,
+        },
+        *controls,
+    ])
+
+
+def terminal_summary(project, terminal, agent):
+    project = " ".join(project.split())
+    project = project if len(project) <= 16 else project[:15] + "…"
+    return f"{project} · {terminal}\n{AGENTS.get(agent, '未识别')}"
+
+
+def terminal_preview(token, *, prefix="", enabled=True):
+    return row(
+        button("查看截图", token, prefix + "screenshot", disabled=not enabled),
+        button("查看当前终端文字", token, prefix + "terminal_text", disabled=not enabled),
+    )
+
+
+def terminal_keys(token, agent, *, prefix="", enabled=True):
+    menu = [button("操作终端菜单", token, prefix + "menu_open", disabled=bool(prefix))]
+    if agent == "codex":
+        menu.append(button("恢复 Codex 会话", token, prefix + "resume_open", disabled=bool(prefix)))
+    return collapsed("终端按键", [
+        row(*menu),
+        text_block("直接操作终端，点击后立即执行。", muted=True),
+        *actions(*(
+            button(label, token, prefix + "key", key=key, disabled=not enabled)
+            for key, label in (
+                ("enter", "回车"), ("esc", "Esc"), ("ctrl_c", "Ctrl+C 中断"),
+                ("up", "↑ 上一条历史"), ("down", "↓ 下一条历史"),
+            )
+        )),
+    ])
+
+
+def completed_result_card(image_key, new_task, text_result, *, history=None, extra=()):
+    content = card("", [
+        {
+            "tag": "img", "img_key": image_key,
+            "alt": plain("终端执行结果截图"), "preview": True,
+            "scale_type": "fit_horizontal",
+        },
+        row(history, new_task) if history else row(new_task),
+        *extra,
+        row(text_result),
+    ])
+    content.pop("header")
+    return content
+
+
+def terminal_list_row(index, name, agent, state, control):
+    return row(text_block(f"{index}. {name}\n{AGENTS.get(agent, '未识别')} · {state}"), control)
+
+
+def terminal_list_card(elements, page, pages):
+    title = "终端控制台" if pages == 1 else f"终端控制台 · {page + 1}/{pages}"
+    return card(title, elements)
+
+
+def shortcut_controls(token, catalog, category, menu, *, available, prefix=""):
+    controls = [row(
+        form_button(
+            CATEGORIES["favorites"], token, prefix + "shortcut_menu", "_0",
+            type="primary" if menu == "favorites" else "default",
+        ),
+        form_button(
+            "更多命令", token, prefix + "shortcut_menu", "_1",
+            type="primary" if menu == "more" else "default",
+        ),
+    )]
+    if menu == "more":
+        controls.extend(actions(*(
+            form_button(
+                CATEGORIES[key], token, prefix + "category", f"_{index}",
+                type="primary" if key == category else "default",
+            )
+            for index, key in enumerate(catalog) if key != "favorites"
+        )))
+    if menu == "closed" or (menu == "more" and category == "favorites"):
+        return controls
+
+    shortcuts = catalog[category]
+    if shortcuts:
+        hint = "点击快捷项立即发送。" if prefix else "点击快捷项立即发送；清空会话命令需确认。"
+    else:
+        hint = {
+            "favorites": "在后台共用快捷命令中勾选常用命令。",
+            "native": "当前终端不支持此分类的快捷项。",
+        }.get(category, "此分类暂无快捷项。")
+    controls.append(text_block(hint, muted=True))
+    controls.extend(actions(*(
+        form_button(item["label"], token, prefix + "shortcut", f"_{index}", disabled=not available)
+        for index, item in enumerate(shortcuts) if not item.get("more") and not item.get("reset")
+    )))
+    more = [(str(index), item["label"]) for index, item in enumerate(shortcuts) if item.get("more")]
+    if more:
+        label = {"favorites": "更多常用命令", "tasks": "更多任务"}.get(category, "更多命令")
+        controls.append(row(
+            select("more_command", label, more),
+            form_button("发送所选内容", token, prefix + "more", disabled=not available),
+        ))
+    for index, item in enumerate(shortcuts):
+        if item.get("reset"):
+            controls.append(row(form_button(
+                item["label"], token, prefix + "shortcut", f"_{index}",
+                type="danger", disabled=not available,
+            )))
+    return controls
 
 
 def select(name, label, options, initial=None):
@@ -344,11 +477,8 @@ class FeishuCards:
         return terminal.get("display_name") or terminal["title"] or terminal["terminal_id"]
 
     def _summary(self, terminal, *, agent=None):
-        project = " ".join(self._project_name(terminal).split())
-        project = project if len(project) <= 16 else project[:15] + "…"
-        return (
-            f"{project} · {self._terminal_name(terminal)}\n"
-            f"{AGENTS.get(agent or terminal['agent'], '未识别')}"
+        return terminal_summary(
+            self._project_name(terminal), self._terminal_name(terminal), agent or terminal["agent"],
         )
 
     def _management(self, target, token, *, can_release):
@@ -372,26 +502,6 @@ class FeishuCards:
         if can_release:
             controls.append(row(button("强制释放占用", token, "force_release", type="danger")))
         return collapsed("终端管理", controls)
-
-    @staticmethod
-    def _terminal_keys(token, agent):
-        menu = [button("操作终端菜单", token, "menu_open")]
-        if agent == "codex":
-            menu.append(button("恢复 Codex 会话", token, "resume_open"))
-        return collapsed(
-            "终端按键",
-            [
-                row(*menu),
-                text_block("直接操作终端，点击后立即执行。", muted=True),
-                *actions(
-                    button("回车", token, "key", key="enter"),
-                    button("Esc", token, "key", key="esc"),
-                    button("Ctrl+C 中断", token, "key", key="ctrl_c"),
-                    button("↑ 上一条历史", token, "key", key="up"),
-                    button("↓ 下一条历史", token, "key", key="down"),
-                ),
-            ],
-        )
 
     def _details(self, target, *, task=None):
         text = f"{self._project_text(target)}\n终端：{self._terminal_name(target)}"
@@ -474,8 +584,8 @@ class FeishuCards:
                 else STATES.get(item["screen_state"], "待识别")
             )
             elements.append(
-                row(
-                    text_block(f"{index}. {name}\n{AGENTS.get(item['agent'], '未识别')} · {label}"),
+                terminal_list_row(
+                    index, name, item["agent"], label,
                     button(
                         "改用此终端" if replace_fixed else "选择此终端",
                         token, "select", terminal_id=item["terminal_id"],
@@ -522,8 +632,7 @@ class FeishuCards:
             ]
         )
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
-        title = "终端控制台" if pages == 1 else f"终端控制台 · {page + 1}/{pages}"
-        return card(title, elements)
+        return terminal_list_card(elements, page, pages)
 
     def _project_listing(self, settings, user_id, chat_id, page=0):
         projects = self.store.list_projects()
@@ -747,7 +856,6 @@ class FeishuCards:
         )
         if category not in catalog:
             category = next(iter(catalog))
-        shortcuts = catalog[category]
         pool_items = self.store.list_task_pool(terminal_id=target["terminal_id"])
         if pool_id and pool_id not in {item["pool_id"] for item in pool_items}:
             raise Conflict("任务池模板已失效，请刷新卡片重新选择。")
@@ -812,87 +920,21 @@ class FeishuCards:
             elements.append(
                 text_block(f"最近任务 · {TASK_STATES.get(task['status'], '处理中')}", muted=True)
             )
-        category_buttons = {
-            key: form_button(
-                CATEGORIES[key], token, "category", f"_{index}",
-                type="primary" if key == category else "default",
-            )
-            for index, key in enumerate(catalog)
-        }
-        controls = []
-        if shortcuts:
-            controls.append(text_block("点击快捷项立即发送；清空会话命令需确认。", muted=True))
-        quick = [
-            form_button(item["label"], token, "shortcut", f"_{index}", disabled=not available)
-            for index, item in enumerate(shortcuts)
-            if not item.get("more") and not item.get("reset")
-        ]
-        if not shortcuts:
-            controls.append(text_block(
-                "在后台共用快捷命令中勾选常用命令。"
-                if category == "favorites" else "此分类暂无快捷项。",
-                muted=True,
-            ))
-        controls.extend(actions(*quick))
-        more = [
-            (str(index), item["label"]) for index, item in enumerate(shortcuts) if item.get("more")
-        ]
-        if more:
-            more_label = {"favorites": "更多常用命令", "tasks": "更多任务"}.get(
-                category, "更多命令"
-            )
-            controls.append(
-                row(
-                    select("more_command", more_label, more),
-                    form_button("发送所选内容", token, "more", disabled=not available),
-                )
-            )
-        for index, item in enumerate(shortcuts):
-            if item.get("reset"):
-                controls.append(
-                    row(
-                        form_button(
-                            item["label"], token, "shortcut", f"_{index}",
-                            type="danger", disabled=not available,
-                        )
-                    )
-                )
         # Keep the panel in the form to receive category drafts and the selected more option.
-        form_controls = [
-            instruction_input(
-                "任务内容",
-                "可现在提交追加需求，提交后立即排队" if follow_up
-                else "填写任务或原生命令；快捷项点击后立即发送",
-                default,
-            ),
-            form_button("追加需求", token, "follow_up", type="primary_filled") if follow_up
-            else form_button(
-                "发送命令" if input_kind(target["agent"], default) == "command" else "发送任务",
-                token,
-                type="primary_filled",
-                disabled=not available,
-            ),
-        ]
-        form_controls.append(
-            row(
-                form_button(
-                    CATEGORIES["favorites"], token, "shortcut_menu", "_0",
-                    type="primary" if shortcut_menu == "favorites" else "default",
-                ),
-                form_button(
-                    "更多命令", token, "shortcut_menu", "_1",
-                    type="primary" if shortcut_menu == "more" else "default",
-                ),
+        if follow_up:
+            form_controls = task_entry(
+                token, "可现在提交追加需求，提交后立即排队", default=default,
+                label="追加需求", operation="follow_up",
             )
-        )
-        if shortcut_menu == "favorites":
-            form_controls.extend(controls)
-        elif shortcut_menu == "more":
-            form_controls.extend(actions(*(
-                control for key, control in category_buttons.items() if key != "favorites"
-            )))
-            if category != "favorites":
-                form_controls.extend(controls)
+        else:
+            label = "发送命令" if input_kind(target["agent"], default) == "command" else "发送任务"
+            form_controls = task_entry(
+                token, "填写任务或原生命令；快捷项点击后立即发送", default=default,
+                label=label, disabled=not available,
+            )
+        form_controls.extend(shortcut_controls(
+            token, catalog, category, shortcut_menu, available=available,
+        ))
         if pool_items or pool_id:
             form_controls.insert(
                 0,
@@ -915,41 +957,30 @@ class FeishuCards:
             elements.append(
                 text_block(f"已选任务池：{chosen['title']} · 正文可修改，提交成功后移除")
             )
-        elements.append(
-            {
-                "tag": "form",
-                "name": "task_form",
-                "vertical_spacing": "8px",
-                "elements": form_controls,
-            }
-        )
-        elements.append(row(
-            button("查看截图", token, "screenshot"),
-            button("查看当前终端文字", token, "terminal_text"),
-        ))
+        controls = [terminal_preview(token)]
         if development_entry := self.development.entry(target["terminal_id"], token):
-            elements.append(development_entry)
+            controls.append(development_entry)
         if autonomous_entry := self.autonomous.entry(target, token):
-            elements.append(autonomous_entry)
-        elements.append(self._terminal_keys(token, target["agent"]))
+            controls.append(autonomous_entry)
+        controls.append(terminal_keys(token, target["agent"]))
         if self.store.closing_terminal(target["terminal_id"]):
-            elements.extend(self.terminal_controls.close_controls(target, token))
-        elements.append(self._management(target, token, can_release=bool(current_task_id)))
-        elements.append(
+            controls.extend(self.terminal_controls.close_controls(target, token))
+        controls.append(self._management(target, token, can_release=bool(current_task_id)))
+        controls.append(
             self._details(target, task=self.store.get_task(task_id) if task_id else None)
         )
         if not is_fixed and not project:
-            elements.append(row(button(
+            controls.append(row(button(
                 "绑定此项目" if target.get("project_id") else "固定到此机器人",
                 token, "pin_terminal",
             )))
         if fixed:
-            elements.append(row(button("更换固定终端", token, "change_fixed")))
-        elements.append(row(
+            controls.append(row(button("更换固定终端", token, "change_fixed")))
+        controls.append(row(
             button("查看状态", token, "status"),
             button("最近任务", token, "tasks"),
         ))
-        return card("终端操作", elements)
+        return terminal_workspace(elements, form_controls, controls)
 
     def _submit_task(
         self,
@@ -1067,21 +1098,59 @@ class FeishuCards:
                 r"project_open|project_location|project_up|project_jump|project_page|"
                 r"project_drive|project_create|project_create_folder|"
                 r"project_sort_save|development_submit|development_next|development_repair|resume_submit|"
-                r"autonomous_plan_submit|autonomous_manual_submit|fleet_autonomous_submit)"
+                r"autonomous_plan_submit|autonomous_manual_submit|fleet_autonomous_submit|"
+                r"fleet_submit|fleet_group_submit|fleet_shortcut_menu|fleet_category|"
+                r"fleet_shortcut|fleet_more)"
                 r"_([0-9a-f]{32})(?:_(\d+))?",
                 action.get("name") or "",
             )
             operation = form_action[1] if form_action else value.get("action")
             token = form_action[2] if form_action else value.get("token")
+            if form_action and operation.startswith("fleet_") and form_action[3] is not None:
+                value = {**value, "index": int(form_action[3])}
             if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
                 raise ValueError("invalid token")
             context = self.store.feishu_card(token, self.clock())
+            if operation == "group_initialize" and self.chat.fleet:
+                message_id = event["context"]["open_message_id"]
+                if not isinstance(message_id, str) or not 1 <= len(message_id) <= 200:
+                    raise ValueError("invalid message id")
+                return self.chat.fleet.group_initialize_action(
+                    settings, (settings.app_id, user_id, chat_id), context, message_id,
+                )
+            if operation == "group_unbind_confirm" and self.chat.fleet:
+                return self.chat.fleet.group_unbind_action(
+                    settings, (settings.app_id, user_id, chat_id), context,
+                )
+            if operation == "group_console_open" and self.chat.fleet:
+                return self.chat.fleet.group_console_action(
+                    settings, (settings.app_id, user_id, chat_id), context, value, header,
+                )
+            if (
+                isinstance(operation, str) and operation.startswith("group_bind_")
+                and self.chat.fleet
+            ):
+                return self.chat.fleet.group_binding_action(
+                    settings, (settings.app_id, user_id, chat_id), context, operation, value,
+                    event["context"].get("open_message_id"),
+                )
             if context and (context["app_id"], context["user_id"], context["chat_id"]) != (
                 settings.app_id, user_id, chat_id,
             ):
                 return response(
-                    "此卡片不属于当前用户或会话，请在自己的机器人私聊中打开。", error=True,
+                    "此卡片不属于当前用户或会话，请重新发送「终端」打开自己的卡片。", error=True,
                 )
+            if context and context.get("group_route_id"):
+                if (
+                    isinstance(operation, str) and operation.startswith("fleet_")
+                    and self.chat.fleet
+                ):
+                    with self.store.transaction():
+                        return self.chat.fleet.action(
+                            settings, context, operation, value, action.get("form_value") or {},
+                            token, event_id=header.get("event_id"),
+                        )
+                return response("请重新打开项目群卡片。", error=True)
             if not self._bound(settings, user_id, chat_id):
                 return response(
                     "此私聊未获授权或授权已撤销，请在本机重新生成绑定码完成授权。", error=True,
@@ -1758,21 +1827,12 @@ class FeishuCards:
             merge_entry = self.development.result_entry(
                 settings, user_id, chat_id, task["terminal_id"], task
             )
-            content = card("", [
-                {
-                    "tag": "img", "img_key": image_key,
-                    "alt": plain("终端执行结果截图"), "preview": True,
-                    "scale_type": "fit_horizontal",
-                },
-                row(
-                    button("截取最近3屏", token, "history_screenshot"),
-                    button("新任务", token, "new_task", type="primary_filled"),
-                ),
-                *([merge_entry] if merge_entry else []),
-                row(button("查看任务结果", token, "terminal_text")),
-            ])
-            content.pop("header")
-            return content
+            return completed_result_card(
+                image_key, button("新任务", token, "new_task", type="primary_filled"),
+                button("查看任务结果", token, "terminal_text"),
+                history=button("截取最近3屏", token, "history_screenshot"),
+                extra=(merge_entry,) if merge_entry else (),
+            )
         if task["status"] == "COMPLETED":
             controls = [
                 button("继续任务", token, "new_task", type="primary_filled"),
@@ -1911,7 +1971,7 @@ class FeishuCards:
         elements.extend(actions(*secondary))
         if screenshot:
             elements.append(collapsed("结果截图 · 点击展开", screenshot))
-        elements.append(self._terminal_keys(token, task["agent"]))
+        elements.append(terminal_keys(token, task["agent"]))
         if self.store.closing_terminal(terminal["terminal_id"]):
             elements.extend(self.terminal_controls.close_controls(terminal, token))
         elements.append(self._management(terminal, token, can_release=task["reserved"]))
@@ -2038,34 +2098,31 @@ class FeishuCards:
     def deliver_terminal_key(self, settings, payload, notifier, manager):
         now = self.clock()
         context = self.store.feishu_card(payload["terminal_key"], now)
-        if (
-            not context
-            or context.get("kind") not in {"workspace", "result"}
-            or context["app_id"] != settings.app_id
-            or not self._bound(settings, context["user_id"], context["chat_id"])
-            or not 0 <= now - payload["queued_at"] <= 120
-        ):
+
+        def authorized():
+            if not context or not 0 <= self.clock() - payload["queued_at"] <= 120:
+                return False
+            if context.get("group_route_id"):
+                return self.group_terminal_allowed(settings, context, payload["terminal_key"])
+            return (
+                context.get("kind") in {"workspace", "result"}
+                and context["app_id"] == settings.app_id
+                and self.store.feishu_card(payload["terminal_key"], self.clock())
+                and self._bound(settings, context["user_id"], context["chat_id"])
+                and self._matches_fixed(settings, context)
+            )
+
+        if not authorized():
             return
         if not self.store.claim_capture_request(
             f"terminal-key:{settings.app_id}:{payload['request_id']}", now
         ):
             return
         try:
-
-            def authorized():
-                return (
-                    self.store.feishu_card(payload["terminal_key"], self.clock())
-                    and self._bound(settings, context["user_id"], context["chat_id"])
-                    and self._matches_fixed(settings, context)
-                    and 0 <= self.clock() - payload["queued_at"] <= 120
-                )
-
             manager.send_key(
                 context["terminal_id"], context["agent"], payload["key"], guard=authorized
             )
-            if not self.store.feishu_card(payload["terminal_key"], self.clock()) or not self._bound(
-                settings, context["user_id"], context["chat_id"]
-            ):
+            if not authorized():
                 return
             # The key already succeeded. A later busy/unknown sample is not a key
             # failure, and a task form is unrelated to navigating terminal history.
@@ -2080,7 +2137,7 @@ class FeishuCards:
                 uuid="terminal-key:" + payload["request_id"],
             )
         except Exception as exc:
-            if self._bound(settings, context["user_id"], context["chat_id"]):
+            if authorized():
                 notifier.send_text(
                     context["chat_id"], str(exc), uuid="terminal-key-error:" + payload["request_id"]
                 )
@@ -2268,10 +2325,21 @@ class FeishuCards:
             raise Conflict("当前未读到终端文字，请使用「查看截图」。")
         return target, text
 
+    def group_terminal_allowed(self, settings, context, token):
+        return (
+            settings.enabled and context["app_id"] == settings.app_id
+            and context["kind"] == "fleet_workspace" and self.chat.fleet
+            and self.store.feishu_card(token, self.clock()) == context
+            and self.chat.fleet.local_terminal_allowed(context)
+        )
+
     def deliver_terminal_text(self, settings, payload, notifier, backend):
         context = payload["terminal_text"]
+        group_token = payload.get("group_terminal_token")
 
         def authorized():
+            if group_token:
+                return self.group_terminal_allowed(settings, context, group_token)
             return settings.enabled and context["app_id"] == settings.app_id and self._bound(
                 settings, context["user_id"], context["chat_id"]
             )
@@ -2312,9 +2380,17 @@ class FeishuCards:
                     description += "\n这条旧记录只保留了最后 12,000 个字符。"
                 display = present_result_text(text, truncated=saved["truncated"])
             else:
-                target, text = self._read_current_terminal_text(
-                    context, backend, command_response=command_response,
-                )
+                if group_token:
+                    with self.store.lock:
+                        if not authorized():
+                            return
+                        target, text = self._read_current_terminal_text(
+                            context, backend, command_response=False,
+                        )
+                else:
+                    target, text = self._read_current_terminal_text(
+                        context, backend, command_response=command_response,
+                    )
                 title = "当前终端文字"
                 description = (
                     f"{self._project_text(target)}\n"
@@ -2338,6 +2414,7 @@ class FeishuCards:
                     context["chat_id"],
                     card(title + segment, elements, "green"),
                     uuid=f"terminal-text:{request_id}:{index}",
+                    **({"valid": authorized} if group_token else {}),
                 )
             links = terminal_links(text)
             if links and authorized():
@@ -2351,6 +2428,7 @@ class FeishuCards:
                 notifier.send_card(
                     context["chat_id"], card("终端中的链接", elements),
                     uuid="terminal-text-links:" + request_id,
+                    **({"valid": authorized} if group_token else {}),
                 )
         except Exception as exc:
             if not authorized():
@@ -2365,9 +2443,16 @@ class FeishuCards:
 
     def deliver_screenshot(self, settings, payload, notifier, backend):
         context = payload["screenshot"]
-        if context["app_id"] != settings.app_id or not self._bound(
-            settings, context["user_id"], context["chat_id"]
-        ):
+        group_token = payload.get("group_terminal_token")
+
+        def authorized():
+            if group_token:
+                return self.group_terminal_allowed(settings, context, group_token)
+            return context["app_id"] == settings.app_id and self._bound(
+                settings, context["user_id"], context["chat_id"],
+            )
+
+        if not authorized():
             return
         uploading = False
         try:
@@ -2389,6 +2474,14 @@ class FeishuCards:
             snapshot_unavailable = False
             if saved_result:
                 screenshot = self.store.task_screenshot(task_id)
+            elif group_token:
+                with self.store.lock:
+                    if not authorized():
+                        return
+                    target = self._target(context["terminal_id"], context["agent"])
+                    if context["terminal_id"] in self.store.capturing_windows:
+                        raise Conflict("目标终端正在截图，请稍后重试。")
+                    screenshot = backend.screenshot(raw_window(target))
             else:
                 if command_response:
                     # Native input invalidates recognition; screenshot still validates the
@@ -2419,12 +2512,12 @@ class FeishuCards:
                 finally:
                     with self.store.lock:
                         self.store.capturing_windows.discard(context["terminal_id"])
-            if not self._bound(settings, context["user_id"], context["chat_id"]):
+            if not authorized():
                 return
             uploading = True
             key = notifier.upload_image(screenshot)
             uploading = False
-            if not self._bound(settings, context["user_id"], context["chat_id"]):
+            if not authorized():
                 return
             controls = []
             if saved_result or (snapshot and snapshot.cursor and not snapshot.reached_top):
@@ -2469,7 +2562,7 @@ class FeishuCards:
                     text_block(
                         "已保存的任务结果；继续查阅将另起终端当前历史（含当前底部），单独累计。"
                         if saved_result
-                        else "当前终端画面 · 已查看 1 页"
+                        else "当前终端画面" if group_token else "当前终端画面 · 已查看 1 页"
                     ),
                     {
                         "tag": "img",
@@ -2488,10 +2581,11 @@ class FeishuCards:
                 ],
             )
             notifier.send_card(
-                context["chat_id"], content, uuid="screenshot:" + payload["request_id"]
+                context["chat_id"], content, uuid="screenshot:" + payload["request_id"],
+                **({"valid": authorized} if group_token else {}),
             )
         except Exception as exc:
-            if not self._bound(settings, context["user_id"], context["chat_id"]):
+            if not authorized():
                 return
             notifier.send_text(
                 context["chat_id"],

@@ -120,6 +120,8 @@ export interface TerminalLaunch {
 export interface Task {
   task_id: string
   terminal_id: string
+  project_id?: string | null
+  project_name?: string
   agent: TaskAgent
   instruction: string
   status: TaskStatus
@@ -160,6 +162,7 @@ export interface Task {
   pool_snapshot?: { instruction: string; title: string; project_name: string; at: string } | null
 }
 export interface AutonomousStep {
+  check_status?: string | null
   run_id: string
   step_no: number
   title: string
@@ -180,6 +183,8 @@ export interface AutonomousRun {
   created_at: string
   updated_at: string
   steps: AutonomousStep[]
+  attempts?: { task_id: string; step_no: number; verdict: string; evidence: string }[]
+  dependencies?: { run_id: string; status: AutonomousRun['status'] | 'MISSING' }[]
 }
 export interface RoadmapStep {
   title: string
@@ -200,7 +205,7 @@ export interface RoadmapPlan {
   task_id: string
   version_count: number
   timeout_seconds: number | null
-  status: 'PLANNING' | 'RUNNING' | 'WAITING_MANUAL' | 'FAILED' | 'COMPLETED' | 'CANCELLED'
+  status: 'PLANNING' | 'RUNNING' | 'PAUSED' | 'WAITING_MANUAL' | 'FAILED' | 'COMPLETED' | 'CANCELLED'
   run_id: string | null
   last_error: string
   created_at: string
@@ -257,8 +262,14 @@ export interface FleetTask {
   instruction: string
   agent: TaskAgent
   status: TaskStatus | 'PENDING' | 'REJECTED'
-  source: 'feishu' | 'web' | 'fleet_autonomous'
+  source: 'feishu' | 'web' | 'fleet_autonomous' | 'node'
   created_at: number
+  started_at?: number | null
+  completed_at?: number | null
+}
+export interface TaskTimeRange {
+  start: number
+  end: number
 }
 export interface FleetTaskDetail extends FleetTask {
   terminal_id: string
@@ -352,6 +363,7 @@ export interface Preferences {
     event_callback_url: string
     allowed_users: string[]
     allowed_chats: string[]
+    project_group_admins?: string[]
     app_secret_configured: boolean
     verification_token_configured: boolean
     encrypt_key_configured: boolean

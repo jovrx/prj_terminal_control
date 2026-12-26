@@ -93,9 +93,11 @@ class Manager:
         from .recovery import AutomaticRecovery
 
         self.recovery = AutomaticRecovery(self, wall_clock)
+        from .acceptance import Acceptance
         from .autonomous import AutonomousDevelopment
 
-        self.autonomous = AutonomousDevelopment(store)
+        self.acceptance = Acceptance(store, settings)
+        self.autonomous = AutonomousDevelopment(store, self.acceptance)
         from .roadmap import RoadmapAutomation
 
         self.roadmap = RoadmapAutomation(store, self.autonomous)
@@ -804,6 +806,10 @@ class Manager:
 
         now = self.clock()
         observation = observations.get(task["terminal_id"])
+        terminal = self.store.get_terminal(task["terminal_id"])
+        if runtime.sent is None and not self.store.task_target_matches(task, terminal):
+            change(Status.NEEDS_MANUAL_CHECK, "终端项目已变化或无法确认，已阻止输入。")
+            return
         if self.recovery.handle(task, runtime, observation):
             return
         # Once input is sent, the deadline is a reminder; keep observing the same task.
@@ -812,7 +818,6 @@ class Manager:
         ):
             change(Status.TIMEOUT, "task time limit reached before input was sent")
             return
-        terminal = self.store.get_terminal(task["terminal_id"])
         if not terminal["present"]:
             change(Status.FAILED, "target terminal closed")
             return
@@ -1232,6 +1237,11 @@ class Manager:
 
     def _dispatch(self, task, terminal, runtime, observation):
         task_id = task["task_id"]
+        if not self.store.task_target_matches(task, self.store.get_terminal(task["terminal_id"])):
+            self.store.transition(
+                task_id, Status.NEEDS_MANUAL_CHECK, "终端项目已变化，已阻止输入。"
+            )
+            return
         self.store.transition(task_id, Status.READY, "requested agent is ready")
         self.store.transition(
             task_id, Status.SENDING, "input attempt started; never automatically retry"

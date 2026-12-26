@@ -964,6 +964,109 @@ test('login, real terminal card and navigation', async ({ page }, testInfo) => {
   await expect(page.getByLabel('访问令牌')).toBeVisible()
 })
 
+test('task records show project names and filter tasks by project', async ({ page }) => {
+  const api = await backend(page)
+  for (const [project, instruction] of [
+    ['订单系统', '检查订单处理'],
+    ['库存系统', '检查库存余额'],
+  ]) {
+    api.tasks.push({
+      task_id: project,
+      project_id: project,
+      project_name: project,
+      terminal_id: 'terminal-codex',
+      instruction,
+      agent: 'codex',
+      status: 'COMPLETED',
+      created_at: '2026-11-10T20:00:00+08:00',
+      duration_seconds: 3,
+    })
+  }
+  await login(page)
+  await page.getByRole('button', { name: '任务记录', exact: true }).click()
+  await expect(page.getByRole('row').filter({ hasText: '检查订单处理' })).toContainText('订单系统')
+  await expect(page.getByRole('row').filter({ hasText: '检查库存余额' })).toContainText('库存系统')
+  await page.getByRole('combobox', { name: '筛选任务项目' }).press('Enter')
+  await page.getByRole('option', { name: '库存系统' }).click()
+  await expect(page.getByRole('button', { name: '检查订单处理' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '检查库存余额' })).toBeVisible()
+})
+
+test('execution timeline clips overnight tasks and marks legacy submissions', async ({ page }) => {
+  const api = await backend(page)
+  const midnight = new Date()
+  midnight.setHours(0, 0, 0, 0)
+  const completed = new Date(midnight.getTime() + 10 * 60_000).toISOString()
+  const started = new Date(midnight.getTime() - 10 * 60_000).toISOString()
+  api.tasks.push(
+    {
+      task_id: 'task-test',
+      project_id: 'inventory',
+      project_name: '库存系统',
+      terminal_id: 'terminal-codex',
+      instruction: '跨午夜检查库存',
+      agent: 'codex',
+      status: 'COMPLETED',
+      created_at: started,
+      started_at: started,
+      completed_at: completed,
+      reserved: 0,
+      updated_at: completed,
+      screenshot_status: 'not_captured',
+    },
+    {
+      task_id: 'legacy-task',
+      project_id: 'inventory',
+      project_name: '库存系统',
+      terminal_id: 'terminal-codex',
+      instruction: '历史库存检查',
+      agent: 'codex',
+      status: 'COMPLETED',
+      created_at: completed,
+    },
+  )
+  for (let index = 0; index < 25; index++) {
+    const submitted = new Date(midnight)
+    submitted.setDate(submitted.getDate() - index - 2)
+    submitted.setHours(14)
+    api.tasks.push({
+      task_id: `older-${index}`,
+      project_name: '库存系统',
+      terminal_id: 'terminal-codex',
+      instruction: `以往库存检查 ${index + 1}`,
+      agent: 'codex',
+      status: 'COMPLETED',
+      created_at: submitted.toISOString(),
+    })
+  }
+  await login(page)
+  await page.getByRole('button', { name: '任务记录', exact: true }).click()
+  await page.getByRole('button', { name: '执行时间轴' }).click()
+  const chart = page.getByRole('region', { name: '任务执行时间轴' })
+  await expect(chart.getByText('共 27 条任务')).toBeVisible()
+  await expect(chart.getByText('显示第 1–24 条')).toBeVisible()
+  await expect(chart.getByRole('button', { name: /以往库存检查 1 已完成/ })).toBeVisible()
+  await chart.locator('.el-pager').getByText('2', { exact: true }).click()
+  await expect(chart.getByText('显示第 25–27 条')).toBeVisible()
+  await expect(chart.getByRole('button', { name: /以往库存检查 25/ })).toBeVisible()
+  await page.getByRole('combobox', { name: '时间轴范围' }).press('Enter')
+  await page.getByRole('option', { name: '当天' }).click()
+  const overnight = chart.getByRole('button', { name: /跨午夜检查库存/ })
+  await expect(overnight).toContainText('20 分 0 秒')
+  await expect(overnight.locator('.chart-mark.is-bar')).toHaveCSS('left', '0px')
+  const legacy = chart.getByRole('button', { name: /历史库存检查/ })
+  await expect(legacy).toContainText('已提交')
+  await expect(legacy.locator('.chart-mark.is-bar')).toHaveCount(0)
+  await page.getByRole('combobox', { name: '时间轴范围' }).press('Enter')
+  await page.getByRole('option', { name: '单小时' }).click()
+  await page.getByRole('combobox', { name: '选择小时' }).press('Enter')
+  await page.getByRole('option', { name: '00:00', exact: true }).click()
+  await expect(chart.getByText('00:15', { exact: true })).toBeVisible()
+  await expect(overnight.locator('.chart-mark.is-bar')).toHaveCSS('left', '0px')
+  await overnight.click()
+  await expect(page.getByRole('dialog', { name: '任务详情' })).toBeVisible()
+})
+
 test('gateway console dispatches to the chosen machine and opens shared task results', async ({
   page,
 }) => {
@@ -1004,8 +1107,21 @@ test('gateway console dispatches to the chosen machine and opens shared task res
     stopping: 0,
     has_screenshot: 1,
   }
-  const tasks = [archived]
+  const nodeTask: FleetTaskDetail = {
+    ...archived,
+    task_id: 'node-task',
+    source: 'node',
+    status: 'RUNNING',
+    instruction: '节点本机的检查',
+    result: '检查订单',
+    started_at: Date.now() / 1000 - 120,
+    finished: 0,
+    has_screenshot: 0,
+  }
+  const tasks = [archived, nodeTask]
   const submitted: Record<string, unknown>[] = []
+  let allRecordsRequested = false
+  let timelineRequested = false
   await page.route('**/api/fleet/**', async (route) => {
     expect(route.request().headers().authorization).toBe('Bearer browser-test-token')
     const url = new URL(route.request().url())
@@ -1029,9 +1145,14 @@ test('gateway console dispatches to the chosen machine and opens shared task res
     }
     if (url.pathname === '/api/fleet/tasks') {
       const machine = url.searchParams.get('machine_id')
+      allRecordsRequested ||=
+        url.searchParams.get('limit') === '24' && !url.searchParams.has('from_time')
+      timelineRequested ||= url.searchParams.has('from_time') && url.searchParams.has('to_time')
       const visible = tasks.filter((task) => !machine || task.machine_id === machine)
       return route.fulfill({ json: { tasks: visible, total: visible.length } })
     }
+    if (url.pathname === '/api/fleet/nodes/dev-b/tasks/node-task')
+      return route.fulfill({ json: nodeTask })
     if (url.pathname.endsWith('/screenshot')) return route.fallback()
     const task = tasks.find((entry) => entry.task_id === url.pathname.split('/')[4])!
     if (url.pathname.endsWith('/stop-tracking')) {
@@ -1076,6 +1197,23 @@ test('gateway console dispatches to the chosen machine and opens shared task res
   await expect(drawer.getByText(archived.result)).toBeVisible()
   await drawer.getByRole('button', { name: '查看结果截图' }).click()
   await expect(drawer.getByRole('img', { name: '任务结果截图' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(drawer).toBeHidden()
+  await page.getByRole('button', { name: nodeTask.instruction }).click()
+  await expect(drawer.getByRole('heading', { name: '结果摘要' })).toBeVisible()
+  await expect(drawer.getByText(nodeTask.result, { exact: true })).toBeVisible()
+  await expect(drawer.getByRole('button', { name: '停止跟踪' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(drawer).toBeHidden()
+  await page.getByRole('button', { name: '执行时间轴' }).click()
+  const timeline = page.getByRole('region', { name: '任务执行时间轴' })
+  const nodeRow = timeline.getByRole('button', { name: /节点本机的检查/ })
+  await expect(nodeRow.locator('.chart-mark.is-ongoing')).toBeVisible()
+  expect(allRecordsRequested).toBe(true)
+  await timeline.getByRole('button', { name: '查看当天' }).first().click()
+  await expect.poll(() => timelineRequested).toBe(true)
+  await nodeRow.click()
+  await expect(drawer.getByRole('heading', { name: '结果摘要' })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(drawer).toBeHidden()
   await page.setViewportSize({ width: 390, height: 844 })
@@ -1577,6 +1715,7 @@ test('configure Feishu task reception, keep secrets blank and build terminal mes
   await page.getByText('授权名单与回调说明', { exact: true }).click()
   await page.getByLabel('授权用户 open_id').fill('ou_alice\nou_bob')
   await page.getByLabel('授权群 chat_id').fill('oc_team')
+  await page.getByLabel('项目群绑定管理员 open_id').fill('ou_alice,ou_alice\nou_admin')
   await page.getByLabel('公网 HTTPS 回调地址').fill('https://agent.example.com/feishu/events')
   await page.getByRole('button', { name: '保存飞书配置', exact: true }).click()
   await expect(page.getByText('飞书配置已保存并生效', { exact: true })).toBeVisible()
@@ -1586,6 +1725,7 @@ test('configure Feishu task reception, keep secrets blank and build terminal mes
     encrypt_key: 'browser-encrypt-secret',
     allowed_users: ['ou_alice', 'ou_bob'],
     allowed_chats: ['oc_team'],
+    project_group_admins: ['ou_alice', 'ou_admin'],
   })
   await expect(page.getByLabel('Verification Token', { exact: true })).toHaveValue('')
   await expect(page.getByLabel('Verification Token', { exact: true })).toHaveAttribute(
@@ -1794,6 +1934,59 @@ test('failed shortcut save preserves the edited draft', async ({ page }) => {
   await expect(page.getByLabel('快捷项 1 内容', { exact: true })).toHaveValue('/compact 保留错误')
 })
 
+test('one Feishu bot manages project group bindings', async ({ page }) => {
+  await backend(page)
+  const feishu = { ...preferences.feishu, app_id: 'cli_groups', app_secret_configured: true }
+  await page.route('**/api/settings', (route) =>
+    route.fulfill({ json: { ...preferences, feishu } }),
+  )
+  const projects = [
+    {
+      machine_id: 'dev-a',
+      machine_name: '开发机 A',
+      project_id: 'project-a',
+      project_name: '项目 A',
+      online: true,
+      supported: true,
+    },
+  ]
+  let groups: Record<string, unknown>[] = []
+  await page.route('**/api/settings/feishu/bots/default/project-groups**', (route) => {
+    const request = route.request()
+    if (request.method() === 'GET') return route.fulfill({ json: { groups, projects } })
+    const chat_id = new URL(request.url()).pathname.split('/').at(-1)
+    groups = request.method() === 'PUT' ? [{ ...request.postDataJSON(), chat_id }] : []
+    return route.fulfill({ json: { chat_id } })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '渠道', exact: true }).click()
+  await page.getByRole('button', { name: '项目群', exact: true }).click()
+  await page.getByRole('button', { name: '绑定群聊', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '绑定项目群' })
+  await dialog.getByLabel('飞书群聊 ID').fill('oc_project_a')
+  await dialog.getByRole('combobox').click()
+  await page.getByRole('option', { name: '开发机 A · 项目 A' }).click()
+  await dialog.getByLabel('操作者 Open ID').fill('ou_owner\nou_other')
+  await dialog.getByRole('button', { name: '保存绑定' }).click()
+  const list = page.getByRole('list', { name: '已绑定项目群' })
+  await expect(list).toContainText('oc_project_a · 2 位操作者')
+  expect(groups).toEqual([
+    {
+      chat_id: 'oc_project_a',
+      machine_id: 'dev-a',
+      project_id: 'project-a',
+      operators: ['ou_owner', 'ou_other'],
+    },
+  ])
+  await list.getByRole('button', { name: '解绑' }).click()
+  await page
+    .getByRole('dialog', { name: '解除项目群绑定' })
+    .getByRole('button', { name: '确定' })
+    .click()
+  await expect(page.getByText('此机器人暂无已绑定项目群。')).toBeVisible()
+  expect(groups).toEqual([])
+})
+
 test('multiple Feishu bots preserve independent drafts and manage a second bot', async ({
   page,
 }, testInfo) => {
@@ -1928,15 +2121,29 @@ test('TermLooper branding defaults to cyan, follows system on request, and saves
   ])
   await expect(picker).toHaveValue('termlooper')
   await expect(page).toHaveTitle('TermLooper · 本地控制台')
-  await expect(page.getByRole('img', { name: 'TermLooper Logo' })).toBeVisible()
+  const logo = page.getByRole('img', { name: 'TermLooper Logo' })
+  await expect(logo).toBeVisible()
+  await expect(logo).toHaveJSProperty(
+    'currentSrc',
+    new URL('/assets/termlooper-logo.svg', page.url()).href,
+  )
+  await expect(logo).toHaveCSS('filter', 'brightness(0) invert(1)')
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/favicon.svg')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'termlooper')
   await picker.selectOption('system')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await page.emulateMedia({ colorScheme: 'light' })
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+  await expect(logo).toHaveCSS('filter', 'none')
   await page.getByLabel('访问令牌').fill('browser-test-token')
   await page.getByRole('button', { name: '进入控制台' }).click()
   await expect(page.getByRole('heading', { name: '工作台总览' })).toBeVisible()
+  await page.setViewportSize({ width: 900, height: 1000 })
+  await expect(logo).toHaveJSProperty(
+    'currentSrc',
+    new URL('/assets/termlooper-symbol.svg', page.url()).href,
+  )
+  await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('combobox', { name: '界面配色' }).selectOption('blue')
   await expect(page.getByRole('combobox', { name: '界面配色' })).toBeEnabled()
   await page.evaluate(() => localStorage.removeItem('terminal-agent-theme'))
@@ -2020,4 +2227,34 @@ test('theme remains usable without local storage and on narrow screens', async (
   await page.getByRole('combobox', { name: '界面配色' }).selectOption('dark')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
+test('autonomous plan shows dependencies and command evidence', async ({ page }) => {
+  const state = await backend(page)
+  state.projects.push({ project_id: 'verify', name: '验收项目', directory: 'C:/verify' })
+  await page.route('**/api/projects/verify/roadmap', (route) =>
+    route.fulfill({ json: { exists: false, steps: [] } }),
+  )
+  await page.route('**/api/projects/verify/autonomous-runs', (route) =>
+    route.fulfill({
+      json: [
+        {
+          run_id: 'run-review',
+          agent: 'claude',
+          status: 'FAILED',
+          dependencies: [{ run_id: 'run-impl', status: 'COMPLETED' }],
+          steps: [{ title: '检查接口', step_no: 0, status: 'RUNNING' }],
+          attempts: [{ task_id: 'task-1', step_no: 0, verdict: 'FAIL', evidence: '#1 exit 5' }],
+        },
+      ],
+    }),
+  )
+  await login(page)
+  await page.getByRole('button', { name: '自动开发', exact: true }).click()
+  await page.locator('.autonomous-form .el-select').first().click()
+  await page.getByRole('option', { name: '验收项目' }).click()
+  const report = page.locator('.autonomous-run-card')
+  await expect(report).toContainText('run-impl')
+  await report.locator('summary').click()
+  await expect(report.getByText('#1 exit 5')).toBeVisible()
 })

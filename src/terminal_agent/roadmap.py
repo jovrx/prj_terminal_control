@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .acceptance import REPORT, task_verdict
 from .models import STOPPED, Status, TaskRequest, now_iso
 from .storage import Conflict, NotFound
 
@@ -147,6 +148,7 @@ def planning_instruction(version_count: int) -> str:
         "每个版本使用二级标题（##），并包含“状态：待开发”、开发内容、验收标准和测试要求；"
         "按依赖关系排序，结合当前代码真实情况，不要编造已有功能。"
         "如果已有 ROADMAP.md，请在其基础上完善；保存后汇报版本标题列表。"
+        + REPORT
     )
 
 
@@ -245,22 +247,27 @@ class RoadmapAutomation:
             (*fields.values(), plan_id),
         )
 
-    def _start_from_completed_task(self, plan):
+    def _start_from_completed_task(self, plan, task):
+        terminal = self.store.get_terminal(plan["terminal_id"])
+        if not self.store.task_target_matches(task, terminal):
+            raise Conflict("规划期间终端绑定或项目目录已变化。")
         project = self.store.get_project(plan["project_id"])
         roadmap = read_roadmap(project["directory"])
-        run = self.autonomous.create(
-            plan["project_id"],
-            plan["terminal_id"],
-            plan["agent"],
-            roadmap["steps"],
-            plan["timeout_seconds"],
-        )
+        # A restart must not leave a successfully created run attached to a PLANNING row.
         with self.store.transaction():
+            terminal = self.store.get_terminal(plan["terminal_id"])
+            if not self.store.task_target_matches(task, terminal):
+                raise Conflict("规划期间终端绑定或项目目录已变化。")
+            run = self.autonomous.create(
+                plan["project_id"], plan["terminal_id"], plan["agent"], roadmap["steps"],
+                plan["timeout_seconds"],
+            )
             self._set_plan(plan["plan_id"], "RUNNING", run_id=run["run_id"], last_error="")
 
     def reconcile(self):
         for plan in self.store._rows(
-            "SELECT * FROM roadmap_plans WHERE status IN ('PLANNING','RUNNING') "
+            "SELECT * FROM roadmap_plans WHERE status='PLANNING' OR "
+            "(run_id IS NOT NULL AND status NOT IN ('COMPLETED','CANCELLED')) "
             "ORDER BY created_at"
         ):
             if plan["status"] == "PLANNING":
@@ -269,8 +276,10 @@ class RoadmapAutomation:
                     continue
                 if task["status"] == Status.COMPLETED:
                     try:
-                        self._start_from_completed_task(plan)
-                    except (Conflict, RoadmapError, ValueError) as exc:
+                        if task_verdict(self.store, task) != "PASS":
+                            raise RoadmapError("规划结果未确认通过，未启动版本。")
+                        self._start_from_completed_task(plan, task)
+                    except (Conflict, NotFound, OSError, RoadmapError, ValueError) as exc:
                         with self.store.transaction():
                             self._set_plan(
                                 plan["plan_id"],
@@ -291,12 +300,14 @@ class RoadmapAutomation:
 
             run = self.autonomous.detail(plan["run_id"])
             mapped = {
+                "RUNNING": "RUNNING",
+                "PAUSED": "PAUSED",
                 "COMPLETED": "COMPLETED",
                 "WAITING_MANUAL": "WAITING_MANUAL",
                 "FAILED": "FAILED",
                 "CANCELLED": "CANCELLED",
             }.get(run["status"])
-            if mapped:
+            if mapped and (mapped != plan["status"] or run["last_error"] != plan["last_error"]):
                 with self.store.transaction():
                     self._set_plan(
                         plan["plan_id"], mapped, last_error=run["last_error"] or ""

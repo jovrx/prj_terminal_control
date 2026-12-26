@@ -94,6 +94,7 @@ class FeishuSettings(BaseModel):
     webhook_secret: str = Field(default="", repr=False)
     allowed_users: list[str] = Field(default_factory=list)
     allowed_chats: list[str] = Field(default_factory=list)
+    project_group_admins: list[str] = Field(default_factory=list, max_length=200)
     receive_id: str = ""
     receive_id_type: str = "chat_id"
     quick_tasks: list[QuickTask] = Field(default_factory=default_quick_tasks, max_length=6)
@@ -153,6 +154,22 @@ class FleetSettings(BaseModel):
         return self
 
 
+class ProjectChecks(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    directory: Path
+    commands: list[list[str]] = Field(min_length=1, max_length=20, repr=False)
+    timeout_seconds: int = Field(default=300, ge=1, le=3600)
+
+    @model_validator(mode="after")
+    def validate_checks(self):
+        if not self.directory.is_absolute():
+            raise ValueError("验收目录必须是绝对路径")
+        if any(not argv or any(not part.strip() or "\0" in part for part in argv)
+               for argv in self.commands):
+            raise ValueError("验收命令必须是非空参数数组")
+        return self
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     database_path: str = "data/terminal-agent.db"
@@ -182,6 +199,9 @@ class Settings(BaseModel):
     codex_command: str = "codex --no-alt-screen"
     claude_command: str = "claude"
     deepseek_command: str = "dsh"
+    screenshot_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    autonomous_checks: dict[str, ProjectChecks] = Field(default_factory=dict, repr=False)
+    autonomous_max_repairs: int = Field(default=0, ge=0, le=5)
     development_target_branch: str = ""
     development_check_commands: list[list[str]] = Field(default_factory=list)
     development_check_timeout: int = Field(default=300, ge=1, le=3600)

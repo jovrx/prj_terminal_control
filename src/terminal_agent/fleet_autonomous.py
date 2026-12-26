@@ -2,8 +2,9 @@
 
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .acceptance import attempts, record_attempt, repair_hint, verdict, version_instruction
 from .autonomous import ATTENTION_TASK_STATES
 from .models import Status, TaskRequest, now_iso
 from .roadmap import MAX_INSTRUCTION_LENGTH, MAX_STEPS, MAX_TITLE_LENGTH, planning_instruction
@@ -55,13 +56,16 @@ class FleetAutonomous:
                 );
             """)
 
-    def authorized(self, key):
-        app = key[0]
-        return (
-            self.store.feishu_bound(*key)
-            and not self.store.feishu_project(app)
-            and not self.store.feishu_terminal(app)
-        )
+    def authorized(self, key, target=None):
+        return self.gateway.feishu_authorized(key, target)
+
+    def revoke_group_runs(self, app_id, chat_id):
+        for run in self.store._rows(
+            "SELECT * FROM fleet_autonomous_runs WHERE app_id=? AND chat_id=? AND " + ACTIVE,
+            (app_id, chat_id),
+        ):
+            if not self.authorized(tuple(run[field] for field in OWNER), run):
+                self._change(run["run_id"], "CANCELLED", "项目群绑定或操作权限已变更。")
 
     def _run(self, run_id):
         rows = self.store._rows("SELECT * FROM fleet_autonomous_runs WHERE run_id=?", (run_id,))
@@ -74,6 +78,7 @@ class FleetAutonomous:
             run = self._run(run_id)
             if tuple(run[field] for field in OWNER) != key:
                 raise Conflict("此自动开发计划不属于当前飞书会话。")
+            run["attempts"] = attempts(self.store, run_id)
             run["steps"] = self.store._rows(
                 "SELECT s.*,t.status AS task_status FROM fleet_autonomous_steps s "
                 "LEFT JOIN fleet_tasks t USING(task_id) WHERE s.run_id=? AND s.step_no>=0 "
@@ -101,15 +106,15 @@ class FleetAutonomous:
         if terminal.agent != target["agent"]:
             raise Conflict("目标终端的 Agent 已变化，请重新选择。")
         if machine != self.store.machine_id:
-            _, _, controls, roadmap = self.gateway.snapshots[machine]
-            if not controls or (roadmap_mode and not roadmap):
+            _, _, controls, roadmap, _, _, acceptance = self.gateway.snapshots[machine]
+            if not controls or not acceptance or (roadmap_mode and not roadmap):
                 raise Conflict("目标执行节点需要更新后才能执行此自动开发计划。")
         return name, project, terminal
 
     def create(self, key, selection, submission, *, steps=(), roadmap_mode="", count=None):
         run_id = f"fleet-run-{submission}"
         with self.store.transaction():
-            if not self.authorized(key):
+            if not self.authorized(key, selection):
                 raise Conflict("飞书授权或机器人绑定已变化。")
             try:
                 return self.detail(run_id, key)
@@ -166,6 +171,11 @@ class FleetAutonomous:
         if not 1 <= len(steps) <= MAX_STEPS:
             raise Conflict(f"版本数量必须是 1 到 {MAX_STEPS} 个。")
         versions = [RoadmapStep.model_validate(step) for step in steps]
+        for number, step in enumerate(versions, 1):
+            try:
+                version_instruction(number, len(versions), step.title, step.instruction)
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
         self.store.db.executemany(
             "INSERT INTO fleet_autonomous_steps(run_id,step_no,title,instruction) VALUES(?,?,?,?)",
             [(run_id, index, step.title, step.instruction) for index, step in enumerate(versions)],
@@ -191,12 +201,16 @@ class FleetAutonomous:
         prep = step["step_no"] == -1
         instruction = step["instruction"]
         if not prep:
-            instruction = (
-                f"自动开发版本 {step['step_no'] + 1}：{step['title']}\n请完成开发、测试和验收。\n\n"
-                f"{instruction}"
+            total = self.store.db.execute(
+                "SELECT COUNT(*) FROM fleet_autonomous_steps WHERE run_id=? AND step_no>=0",
+                (run["run_id"],),
+            ).fetchone()[0]
+            instruction = version_instruction(
+                step["step_no"] + 1, total, step["title"], instruction,
+                repair=repair_hint(self.store, step),
             )
         key = tuple(run[field] for field in OWNER)
-        if not self.authorized(key):
+        if not self.authorized(key, run):
             raise Conflict("飞书授权或机器人绑定已变化。")
         task_id = self.gateway.enqueue(
             SOURCE,
@@ -222,7 +236,10 @@ class FleetAutonomous:
             (report.task_id,),
         )
         if rows:
-            self._insert_steps(rows[0]["run_id"], report.roadmap)
+            try:
+                self._insert_steps(rows[0]["run_id"], report.roadmap)
+            except (Conflict, ValueError) as exc:
+                self._change(rows[0]["run_id"], "FAILED", str(exc)[:500])
 
     def reconcile(self, machine_id):
         for run in self.store._rows(
@@ -239,6 +256,28 @@ class FleetAutonomous:
         if step and step["task_id"]:
             task = self.gateway.console_task(step["task_id"])
             if task["status"] == Status.COMPLETED:
+                if step["step_no"] >= 0:
+                    result = verdict(task["result"])
+                    evidence = task["result"].rpartition("本机验收：")[2] or f"Agent: {result}"
+                    repair = record_attempt(
+                        self.store, step, result, evidence[-1500:],
+                        self.gateway.node.manager.settings.autonomous_max_repairs,
+                    )
+                    if result != "PASS":
+                        if repair:
+                            self.store.db.execute(
+                                "UPDATE fleet_autonomous_steps SET status='PENDING',task_id=NULL "
+                                "WHERE run_id=? AND step_no=?", (run_id, step["step_no"]),
+                            )
+                            if not paused:
+                                self._change(run_id, "RUNNING", force=True)
+                                self._advance(self._run(run_id))
+                        elif not paused:
+                            state = "FAILED" if result == "FAIL" else "WAITING_MANUAL"
+                            self._change(
+                                run_id, state, f"版本未确认通过，请核对后重试。{evidence[-300:]}"
+                            )
+                        return
                 if step["step_no"] == -1 and not self.store._rows(
                     "SELECT 1 FROM fleet_autonomous_steps WHERE run_id=? AND step_no>=0",
                     (run_id,),
@@ -276,14 +315,14 @@ class FleetAutonomous:
             )
             if terminal.ready and not occupied:
                 self._dispatch(run, step)
-        except (Conflict, ValidationError, NotFound) as exc:
+        except (Conflict, ValueError, NotFound) as exc:
             self._change(run_id, "FAILED", str(exc))
 
     def control(self, key, run_id, operation):
         with self.store.transaction():
-            if not self.authorized(key):
-                raise Conflict("飞书授权或机器人绑定已变化。")
             run = self.detail(run_id, key)
+            if not self.authorized(key, run):
+                raise Conflict("飞书授权或机器人绑定已变化。")
             if operation == "refresh" or run["status"] in {"COMPLETED", "CANCELLED"}:
                 return run
             step = self._current(run_id)
@@ -300,7 +339,10 @@ class FleetAutonomous:
                 if step and step["task_id"]:
                     task = self.gateway.console_task(step["task_id"])
                     needs_roadmap = step["step_no"] == -1 and not run["steps"]
-                    if task["finished"] and (task["status"] != Status.COMPLETED or needs_roadmap):
+                    unaccepted = step["step_no"] >= 0 and verdict(task["result"]) != "PASS"
+                    if task["finished"] and (
+                        task["status"] != Status.COMPLETED or needs_roadmap or unaccepted
+                    ):
                         self.store.db.execute(
                             "UPDATE fleet_autonomous_steps SET status='PENDING',task_id=NULL "
                             "WHERE run_id=? AND step_no=?",

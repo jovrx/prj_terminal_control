@@ -5,7 +5,7 @@ import re
 from datetime import UTC, datetime
 
 from .detector import TOOL_PROGRESS
-from .models import Agent, RawWindow, ScreenState, Status
+from .models import FLEET_GROUP_SOURCE, Agent, RawWindow, ScreenState, Status
 
 CONTINUE_PROMPT = (
     "继续刚才因模型请求错误中断的任务。先核对已完成的步骤和当前执行结果，"
@@ -71,6 +71,8 @@ def recovery_text(payload):
 
 def record_notice(store, task_id, event, summary, occurred_at):
     task = store.get_task(task_id)
+    if task["source"] == FLEET_GROUP_SOURCE:
+        return
     terminal = store.get_terminal(task["terminal_id"])
     project = store.get_project(terminal["project_id"]) if terminal["project_id"] else None
     payload = task | {
@@ -460,6 +462,9 @@ class AutomaticRecovery:
                 or self.store.closing_terminal(task["terminal_id"])
                 or task["terminal_id"] in self.store.capturing_windows
             ):
+                continue
+            if not self.store.task_target_matches(task, terminal):
+                self._stop(task, "终端项目已变化，已停止自动恢复。")
                 continue
             # Commit intent before input; a restart requires inspection, never replay.
             self.store.transition(

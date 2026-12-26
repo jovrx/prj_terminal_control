@@ -41,7 +41,7 @@ def test_autonomous_run_advances_versions_until_complete(tmp_path):
         assert run["status"] == "RUNNING"
         assert store.get_task(first)["source"] == "autonomous"
 
-        finish(store, first, "V1 passed")
+        finish(store, first, "V1 passed\nTERMLOOPER: PASS")
         manager.autonomous.reconcile()
         middle = manager.autonomous.detail(run["run_id"])
         assert middle["steps"][0]["status"] == "COMPLETED"
@@ -49,7 +49,7 @@ def test_autonomous_run_advances_versions_until_complete(tmp_path):
         assert second and second != first
         assert store.get_task(second)["instruction"].startswith("【自动开发版本 2/2：V2】")
 
-        finish(store, second, "V2 passed")
+        finish(store, second, "V2 passed\nTERMLOOPER: PASS")
         manager.autonomous.reconcile()
         done = manager.autonomous.detail(run["run_id"])
         assert done["status"] == "COMPLETED"
@@ -79,5 +79,106 @@ def test_autonomous_run_pauses_on_failure_and_resume_retries_same_version(tmp_pa
         assert resumed["status"] == "RUNNING"
         assert resumed["steps"][0]["task_id"] != task_id
         assert resumed["steps"][0]["status"] == "RUNNING"
+    finally:
+        store.close()
+
+
+def versions():
+    return [dict(title=v, instruction="实现并测试") for v in ("V1", "V2")]
+
+
+def test_rebind_before_input_stops_task(tmp_path):
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        run = manager.autonomous.create(project, terminal, "codex", versions())
+        store.assign_project(terminal, None)
+        for _ in range(4):
+            manager.tick()
+        assert not manager.backend.sent
+        assert manager.autonomous.detail(run["run_id"])["status"] == "WAITING_MANUAL"
+    finally:
+        store.close()
+
+
+def test_rebind_and_restore_paused_run_keeps_timeout_and_activity(tmp_path):
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        auto = manager.autonomous
+        run = auto.create(project, terminal, "codex", versions(), timeout_seconds=123)
+        task_id = run["steps"][0]["task_id"]
+        auto.pause(run["run_id"])
+        manager.tick()
+        manager.tick()
+        assert store.get_task(task_id)["sent_at"]
+        finish(store, task_id, "TERMLOOPER: PASS")
+        other = store.create_project("B", str(tmp_path / "b"), str(tmp_path / "b"))
+        store.assign_project(terminal, other["project_id"])
+        paused = auto.resume(run["run_id"])
+        assert paused["status"] == "WAITING_MANUAL" and not paused["steps"][1]["task_id"]
+        assert store.fleet_projects_by_activity()[0]["project_id"] == project
+        store.assign_project(terminal, project)
+        resumed = auto.resume(run["run_id"])
+        assert store.get_task(resumed["steps"][1]["task_id"])["timeout_seconds"] == 123
+    finally:
+        store.close()
+
+
+def test_unaccepted_completion_requires_retry_not_skip(tmp_path):
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        auto = manager.autonomous
+        run = auto.create(project, terminal, "codex", versions(), timeout_seconds=123)
+        for answer in (
+            "测试未通过，未完成实现。",
+            "请确认是否允许修改数据库结构？",
+            "",
+            "TERMLOOPER: FAIL",
+        ):
+            first = run["steps"][0]["task_id"]
+            finish(store, first, answer)
+            auto.reconcile()
+            blocked = auto.detail(run["run_id"])
+            assert blocked["status"] in {"WAITING_MANUAL", "FAILED"}
+            run = auto.resume(run["run_id"])
+            assert run["steps"][0]["task_id"] != first and not run["steps"][1]["task_id"]
+        finish(store, run["steps"][0]["task_id"], "TERMLOOPER: PASS")
+        auto.reconcile()
+        next_task = auto.detail(run["run_id"])["steps"][1]["task_id"]
+        assert store.get_task(next_task)["timeout_seconds"] == 123
+    finally:
+        store.close()
+
+
+def test_validate_all_steps_before_start_and_handle_legacy_invalid_step(tmp_path):
+    import pytest
+
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        steps = versions()
+        steps[1] = {"title": "t" * 120, "instruction": "x" * 850}
+        with pytest.raises(ValueError, match="1000"):
+            manager.autonomous.create(project, terminal, "codex", steps)
+        assert not store.list_tasks()
+        run = manager.autonomous.create(project, terminal, "codex", versions())
+        store.db.execute("UPDATE autonomous_steps SET instruction=? WHERE step_no=1", ("x" * 1000,))
+        finish(store, run["steps"][0]["task_id"], "TERMLOOPER: PASS")
+        manager.autonomous.reconcile()
+        result = manager.autonomous.detail(run["run_id"])
+        assert result["status"] == "FAILED" and result["steps"][0]["status"] == "COMPLETED"
+    finally:
+        store.close()
+
+
+def test_directory_change_blocks_next_version(tmp_path):
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        auto = manager.autonomous
+        run = auto.create(project, terminal, "codex", versions())
+        finish(store, run["steps"][0]["task_id"], "TERMLOOPER: PASS")
+        other = str(tmp_path / "other")
+        store.update_project(project, dict(directory=other, directory_key=other))
+        auto.reconcile()
+        assert auto.detail(run["run_id"])["status"] == "WAITING_MANUAL"
+        assert not auto.resume(run["run_id"])["steps"][1]["task_id"]
     finally:
         store.close()

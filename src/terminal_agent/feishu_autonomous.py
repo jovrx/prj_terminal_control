@@ -2,6 +2,7 @@
 
 import re
 
+from .acceptance import attempt_summary
 from .roadmap import (
     MAX_INSTRUCTION_LENGTH,
     MAX_STEPS,
@@ -13,6 +14,46 @@ from .storage import Conflict, NotFound
 
 SUPPORTED_AGENTS = {"codex", "claude", "deepseek"}
 SEPARATOR = re.compile(r"^[ \t]*---+[ \t]*\r?$", re.MULTILINE)
+
+
+def autonomous_menu(token, project, terminal, *, read, plan, manual):
+    from .feishu_cards import button, card, row, text_block
+
+    return card("自动开发", [
+        text_block(f"项目：{project}"),
+        text_block(f"终端：{terminal}"),
+        text_block("按版本顺序执行。遇到审批、识别异常或失败时会暂停。", muted=True),
+        row(button("读取 ROADMAP 并启动", token, read, type="primary_filled")),
+        row(button("让 Agent 规划并启动", token, plan)),
+        row(button("手动填写版本", token, manual)),
+    ])
+
+
+def autonomous_form_card(token, mode, operation):
+    from .feishu_cards import card, form_button, plain, text_block
+
+    if mode == "plan":
+        title, label = "规划并启动自动开发", "开始规划"
+        description = "Agent 会先生成项目根目录的 ROADMAP.md，规划任务完成后自动开始执行。"
+        field = {
+            "tag": "input", "name": "version_count", "required": True,
+            "default_value": "5", "label": plain("版本数量"),
+            "placeholder": plain(f"1 到 {MAX_STEPS}"),
+        }
+    else:
+        title, label = "手动填写自动开发版本", "启动自动开发"
+        description = "每个版本用 --- 分隔。每段第一行是标题，后面填写开发内容、测试和验收标准。"
+        field = {
+            "tag": "input", "name": "steps", "input_type": "multiline_text",
+            "required": True, "max_length": 8000, "rows": 8, "label": plain("版本列表"),
+            "placeholder": plain("V1 终端优化\n实现内容和验收标准\n---\nV2 ..."),
+        }
+    return card(title, [
+        text_block(description),
+        {"tag": "form", "name": f"autonomous_{mode}_form", "elements": [
+            field, form_button(label, token, operation, type="primary_filled"),
+        ]},
+    ])
 
 
 def initialize(store):
@@ -38,6 +79,7 @@ def initialize(store):
 class FeishuAutonomousControls:
     def __init__(self, cards):
         self.cards = cards
+        self.route_cursor = {}
         self.store = cards.store
         with self.store.lock:
             initialize(self.store)
@@ -179,8 +221,8 @@ class FeishuAutonomousControls:
         plan = snapshot["plan"]
         run = snapshot["run"]
         terminal_id = run["terminal_id"] if run else plan["terminal_id"]
-        terminal = self._terminal(terminal_id)
-        project = self._project(terminal)
+        terminal = self.store.get_terminal(terminal_id)
+        project = self.store.get_project((run or plan)["project_id"])
         token = self._token(
             settings,
             route["user_id"],
@@ -197,7 +239,10 @@ class FeishuAutonomousControls:
         if plan and not run:
             elements.append(text_block(f"规划版本数：{plan['version_count']}"))
         if run:
-            elements.append(text_block(f"当前版本：{run['current_step'] + 1}/{len(run['steps'])}"))
+            total = len(run["steps"])
+            elements.append(text_block(f"当前版本：{min(run['current_step'] + 1, total)}/{total}"))
+            if summary := attempt_summary(run):
+                elements.append(text_block(summary))
             if run["last_error"]:
                 elements.append(text_block(f"需要处理：{run['last_error']}"))
             elements.append(text_block(self._step_text(run["steps"]), muted=True))
@@ -231,23 +276,14 @@ class FeishuAutonomousControls:
         )
         if existing:
             return self._status_card(settings, existing[0], self._plan_snapshot(existing[0]))
-        from .feishu_cards import button, card, row, text_block
-
         token = self._token(settings, user_id, chat_id, terminal_id=terminal_id)
         project = self._project(terminal)
-        elements = [
-            text_block(f"项目：{project['name']}"),
-            text_block(f"终端：{self.cards._terminal_name(terminal)}"),
-            text_block("按版本顺序执行。遇到审批、识别异常或失败时会暂停。", muted=True),
-            row(button("读取 ROADMAP 并启动", token, "autonomous_roadmap", type="primary_filled")),
-            row(button("让 Agent 规划并启动", token, "autonomous_plan_open")),
-            row(button("手动填写版本", token, "autonomous_manual_open")),
-        ]
-        return card("自动开发", elements)
+        return autonomous_menu(
+            token, project["name"], self.cards._terminal_name(terminal),
+            read="autonomous_roadmap", plan="autonomous_plan_open", manual="autonomous_manual_open",
+        )
 
     def plan_form(self, settings, user_id, chat_id, context):
-        from .feishu_cards import card, form_button, plain, text_block
-
         token = self._token(
             settings,
             user_id,
@@ -255,33 +291,9 @@ class FeishuAutonomousControls:
             terminal_id=context["terminal_id"],
             kind="autonomous_form",
         )
-        return card(
-            "规划并启动自动开发",
-            [
-                text_block("Agent 会先生成项目根目录的 ROADMAP.md，规划任务完成后自动开始执行。"),
-                {
-                    "tag": "form",
-                    "name": "autonomous_plan_form",
-                    "elements": [
-                        {
-                            "tag": "input",
-                            "name": "version_count",
-                            "required": True,
-                            "default_value": "5",
-                            "label": plain("版本数量"),
-                            "placeholder": plain("1 到 100"),
-                        },
-                        form_button(
-                            "开始规划", token, "autonomous_plan_submit", type="primary_filled"
-                        ),
-                    ],
-                },
-            ],
-        )
+        return autonomous_form_card(token, "plan", "autonomous_plan_submit")
 
     def manual_form(self, settings, user_id, chat_id, context):
-        from .feishu_cards import card, form_button, plain, text_block
-
         token = self._token(
             settings,
             user_id,
@@ -289,33 +301,7 @@ class FeishuAutonomousControls:
             terminal_id=context["terminal_id"],
             kind="autonomous_form",
         )
-        return card(
-            "手动填写自动开发版本",
-            [
-                text_block(
-                    "每个版本用 --- 分隔。每段第一行是标题，后面填写开发内容、测试和验收标准。"
-                ),
-                {
-                    "tag": "form",
-                    "name": "autonomous_manual_form",
-                    "elements": [
-                        {
-                            "tag": "input",
-                            "name": "steps",
-                            "input_type": "multiline_text",
-                            "required": True,
-                            "max_length": 8000,
-                            "rows": 8,
-                            "label": plain("版本列表"),
-                            "placeholder": plain("V1 终端优化\n实现内容和验收标准\n---\nV2 ..."),
-                        },
-                        form_button(
-                            "启动自动开发", token, "autonomous_manual_submit", type="primary_filled"
-                        ),
-                    ],
-                },
-            ],
-        )
+        return autonomous_form_card(token, "manual", "autonomous_manual_submit")
 
     @staticmethod
     def _parse_manual(raw):
@@ -341,13 +327,16 @@ class FeishuAutonomousControls:
     def _create_run(self, settings, user_id, chat_id, terminal_id, steps):
         terminal = self._terminal(terminal_id)
         project = self._project(terminal)
-        with self.manager.lock:
-            run = self.manager.autonomous.create(
-                project["project_id"],
-                terminal_id,
-                terminal["agent"],
-                steps,
-            )
+        try:
+            with self.manager.lock:
+                run = self.manager.autonomous.create(
+                    project["project_id"],
+                    terminal_id,
+                    terminal["agent"],
+                    steps,
+                )
+        except ValueError as exc:
+            raise Conflict(str(exc)) from exc
         route_id = self._register(settings, user_id, chat_id, run_id=run["run_id"])
         snapshot = {"kind": "run", "run": run, "plan": None}
         with self.store.transaction():
@@ -496,12 +485,17 @@ class FeishuAutonomousControls:
         return self._plan_snapshot(route)
 
     def flush(self, settings, notifier):
+        # Rotate through bounded pages, including unchanged and revoked routes.
+        app = settings.app_id
         routes = self.store._rows(
-            "SELECT * FROM feishu_autonomous_routes WHERE app_id=? AND next_attempt<=? "
-            "ORDER BY updated_at LIMIT 10",
-            (settings.app_id, self.cards.clock()),
+            "SELECT rowid AS position,* FROM feishu_autonomous_routes WHERE app_id=? "
+            "AND next_attempt<=? AND rowid>? ORDER BY rowid LIMIT 10",
+            (app, self.cards.clock(), self.route_cursor.get(app, 0)),
         )
-        for route in routes:
+        self.route_cursor[app] = 0
+        for index, route in enumerate(routes):
+            more = index + 1 < len(routes) or len(routes) == 10
+            self.route_cursor[app] = route["position"] if more else 0
             if not self.store.feishu_bound(settings.app_id, route["user_id"], route["chat_id"]):
                 continue
             try:

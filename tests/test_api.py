@@ -326,7 +326,7 @@ def test_roadmap_api_plans_and_imports_versions(client, tmp_path):
     with store.transaction():
         store.db.execute(
             "UPDATE tasks SET status='COMPLETED', reserved=0, "
-            "completed_at=updated_at WHERE task_id=?",
+            "result_summary='TERMLOOPER: PASS', completed_at=updated_at WHERE task_id=?",
             (planning_task_id,),
         )
     manager.tick()
@@ -353,3 +353,84 @@ def test_roadmap_api_plans_and_imports_versions(client, tmp_path):
     run = created.json()
     assert [step["title"] for step in run["steps"]] == ["V1 连接优化"]
     assert run["steps"][0]["task_id"]
+
+
+def test_dependencies_gate_other_agent_and_block_on_failure(client, tmp_path):
+    from terminal_agent.models import RawWindow
+
+    from .test_autonomous_development import finish, versions
+
+    session, store, manager = client
+    manager.backend.windows.append(RawWindow(11, 101, "WindowsTerminal.exe", 1.0, "Claude"))
+    manager.refresh()
+    first, second = [t["terminal_id"] for t in store.list_terminals()]
+    project = store.create_project("Team", str(tmp_path), str(tmp_path))["project_id"]
+    for terminal in [first, second]:
+        store.assign_project(terminal, project)
+    endpoint = f"/api/projects/{project}/autonomous-runs"
+    lead = manager.autonomous.create(project, first, "codex", versions()[:1])
+    body = dict(terminal_id=second, agent="claude", steps=versions()[:1])
+    assert (
+        session.post(endpoint, headers=AUTH, json=body | dict(depends_on=["missing"])).status_code
+        == 409
+    )
+    result = session.post(endpoint, headers=AUTH, json=body | dict(depends_on=[lead["run_id"]]))
+    assert result.status_code == 201
+    review = result.json()
+    assert not review["steps"][0]["task_id"] and review["dependencies"][0]["status"] == "RUNNING"
+    finish(store, lead["steps"][0]["task_id"], "TERMLOOPER: FAIL")
+    auto = manager.autonomous
+    auto.reconcile()
+    auto.reconcile()
+    assert auto.detail(review["run_id"])["status"] == "WAITING_MANUAL"
+    assert not auto.resume(review["run_id"])["steps"][0]["task_id"]
+    retry = auto.resume(lead["run_id"])
+    finish(store, retry["steps"][0]["task_id"], "TERMLOOPER: PASS")
+    auto.reconcile()
+    reviewer = auto.resume(review["run_id"])
+    task = store.get_task(reviewer["steps"][0]["task_id"])
+    assert task["terminal_id"] == second and task["agent"] == "claude"
+
+
+def test_runtime_diagnostics_are_protected_and_aggregate_only(client):
+    from terminal_agent.models import TaskRequest
+
+    session, store, manager = client
+    terminal = store.list_terminals()[0]["terminal_id"]
+    store.create_task(TaskRequest(terminal_id=terminal, agent="codex", instruction="private task"))
+    endpoint = "/api/diagnostics/runtime"
+    assert session.get(endpoint).status_code == 401
+    result = session.get(endpoint, headers=AUTH)
+    assert result.status_code == 200
+    assert "private task" not in result.text and manager.settings.api_token not in result.text
+    assert result.json()["local_tasks"]["by_status"] == {"RECEIVED": 1}
+    assert result.json()["nodes"][0]["acceptance"] is True
+    assert result.json()["screenshot_retention_days"] is None
+
+
+def test_auto_retention_is_opt_in_and_preserves_pending_delivery(client):
+    from terminal_agent.models import TaskRequest
+    from terminal_agent.storage_maintenance import run_retention
+
+    _, store, manager = client
+    terminal = store.list_terminals()[0]["terminal_id"]
+    for task_id in ("done", "pending"):
+        store.create_task(
+            TaskRequest(task_id=task_id, terminal_id=terminal, agent="codex", instruction="work")
+        )
+        store.db.execute(
+            "UPDATE tasks SET status='COMPLETED',reserved=0,screenshot_status='captured',"
+            "screenshot_at='2020-01-01T00:00:00+00:00' WHERE task_id=?",
+            (task_id,),
+        )
+        store.db.execute("INSERT INTO task_screenshots VALUES(?,?)", (task_id, b"png"))
+    store.db.execute(
+        "INSERT INTO feishu_task_routes(task_id,app_id,user_id,chat_id) "
+        "VALUES('pending','a','u','c')"
+    )
+    assert run_retention(store, manager.settings) is None
+    assert store.task_screenshot("done") == b"png"
+    manager.settings.screenshot_retention_days = 30
+    assert run_retention(store, manager.settings)["count"] == 1
+    assert store.task_screenshot("pending") == b"png"
+    assert store.get_task("done")["screenshot_status"] == "pruned"

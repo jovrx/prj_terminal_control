@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from queue import Empty, Full, Queue
 from types import SimpleNamespace
 
+import httpx
 from fastapi import HTTPException
 from pydantic import ValidationError
 
@@ -86,6 +87,10 @@ class FeishuRuntime:
     @staticmethod
     def _read_key(content):
         if isinstance(content, dict):
+            if "group_setup" in content:
+                return "group_setup", content["group_setup"]
+            if content.get("group_console") and content.get("initialize"):
+                return "group_initialize", content["key"][2]
             for operation in ("rescan", "screenshot", "history_screenshot", "terminal_text"):
                 if operation in content:
                     target = content[operation]
@@ -176,10 +181,34 @@ class FeishuRuntime:
             self.chat.fleet.flush(self.settings, self.notifier)
 
     def _deliver_reply(self, config, message_id, content):
-        if isinstance(content, dict) and "incoming_image" in content:
+        if isinstance(content, dict) and "group_binding" in content:
+            self.chat.fleet.deliver_group_binding(config, message_id, content, self.notifier)
+        elif isinstance(content, dict) and "group_setup" in content:
+            self.chat.fleet.deliver_group_setup(config, message_id, content, self.notifier)
+        elif isinstance(content, dict) and "group_console" in content:
+            self.chat.fleet.deliver_group_console(config, message_id, content, self.notifier)
+        elif isinstance(content, dict) and "group_rename" in content:
+            self.chat.fleet.deliver_group_rename(message_id, content, self.notifier)
+        elif isinstance(content, dict) and "group_panel" in content:
+            self.notifier.send_card(
+                content["key"][2], content["group_panel"], uuid=content["uuid"],
+                valid=lambda: self.chat.fleet.group_panel_allowed(config, content),
+            )
+        elif isinstance(content, dict) and "group_reply" in content:
+            self.notifier.reply(
+                message_id, content["group_reply"],
+                valid=lambda: self.chat.fleet.group_reply_allowed(
+                    content["key"], content["route_id"],
+                ),
+            )
+        elif isinstance(content, dict) and "incoming_image" in content:
             self.images.deliver(config, content["incoming_image"], self.notifier)
         elif isinstance(content, dict) and "project_suggestions" in content:
             self.cards.project_suggestions.deliver(config, content, self.notifier, self.manager)
+        elif isinstance(content, dict) and "group_project_suggestions" in content:
+            self.chat.fleet.project_suggestions.deliver(config, content, self.notifier)
+        elif isinstance(content, dict) and "group_task_image" in content:
+            self.chat.fleet.deliver_group_task_image(config, content, self.notifier)
         elif isinstance(content, dict) and "project_control" in content:
             self.cards.projects.deliver(config, content, self.notifier)
         elif isinstance(content, dict) and "force_release" in content:
@@ -208,6 +237,8 @@ class FeishuRuntime:
             self.notifier.send_card(content["chat_id"], content["card"], uuid=content["uuid"])
         else:
             self.notifier.reply(message_id, content)
+        if isinstance(content, dict) and content.get("scan_project"):
+            self.chat.fleet.project_suggestions.auto(config, content["key"], content["route_id"])
 
     def start_delivery(self, *, global_notifications=False):
         if self.worker is not None or self.stop.is_set():
@@ -261,11 +292,14 @@ class FeishuRuntime:
 
 
 class FeishuFleet:
-    def __init__(self, settings, store, manager, websocket_factory, *, gateway=None):
+    def __init__(
+        self, settings, store, manager, websocket_factory, *, gateway=None, project_gateway=None,
+    ):
         self.settings, self.store, self.manager = settings, store, manager
         self.lock, self.notification_lock = threading.RLock(), threading.RLock()
         self.websocket_factory = websocket_factory
         self.gateway = gateway
+        self.project_gateway = project_gateway or gateway
         self.network = NetworkState()
         self.runtimes = {bot_id: self._runtime(config) for bot_id, config in self.configs().items()}
         self.retired = []
@@ -278,8 +312,11 @@ class FeishuFleet:
 
     def _runtime(self, config):
         runtime = FeishuRuntime(config, self.store, self.manager, self.lock, self.websocket_factory)
-        if self.gateway and config is self.settings.feishu:
-            runtime.chat.fleet = FeishuFleetControls(self.gateway, runtime.cards)
+        if self.project_gateway:
+            runtime.chat.fleet = FeishuFleetControls(
+                self.project_gateway, runtime.cards,
+                private_enabled=self.gateway is not None and config is self.settings.feishu,
+            )
         if isinstance(runtime.websocket, FeishuWebsocket):
             runtime.websocket.network = self.network
         return runtime
@@ -289,6 +326,62 @@ class FeishuFleet:
         if runtime is None:
             raise NotFound("飞书机器人不存在")
         return runtime
+
+    def project_groups(self, bot_id):
+        with self.lock:
+            app_id = self.get(bot_id).settings.app_id
+            gateway = self.project_gateway
+            projects = [
+                {
+                    "machine_id": machine_id, "machine_name": snapshot.name,
+                    "project_id": project.project_id, "project_name": project.name,
+                    "online": gateway.online(machine_id),
+                    "supported": gateway.project_groups_supported(machine_id),
+                }
+                for machine_id, snapshot in gateway.inventory().items()
+                for project in snapshot.projects
+            ]
+            projects.sort(key=lambda project: (project["machine_name"], project["project_name"]))
+            return {"groups": gateway.groups.list(app_id), "projects": projects}
+
+    def set_project_group(self, bot_id, chat_id, target):
+        gateway = self.project_gateway
+        with self.lock:
+            runtime = self.get(bot_id)
+            config = runtime.settings
+            if not config.enabled or not config.app_id or not config.app_secret:
+                raise Conflict("请先启用应用机器人并配置 App ID 和 App Secret。")
+            current = gateway.groups.get(config.app_id, chat_id)
+        if current:
+            bot_open_id = current["bot_open_id"]
+        else:
+            with runtime.delivery_lock:
+                if runtime.settings is not config:
+                    raise Conflict("机器人配置已变化，请刷新后重试。")
+                try:
+                    bot_open_id = runtime.notifier.bot_open_id()
+                except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                    raise Conflict("无法读取机器人 Open ID，请核对应用凭证和飞书连接。") from exc
+        with self.delivery_guard(), self.store.transaction():
+            if self.get(bot_id).settings is not config:
+                raise Conflict("机器人配置已变化，请刷新后重试。")
+            current = gateway.groups.get(config.app_id, chat_id)
+            if not current or not current["operators"] or (
+                current["machine_id"], current["project_id"],
+            ) != (
+                target.machine_id, target.project_id,
+            ):
+                gateway.target(target.machine_id, target.project_id)
+                if not gateway.project_groups_supported(target.machine_id):
+                    raise Conflict("请先更新目标机器的执行节点。")
+            gateway.groups.set(config.app_id, chat_id, bot_open_id, target)
+            gateway.autonomous.revoke_group_runs(config.app_id, chat_id)
+
+    def remove_project_group(self, bot_id, chat_id):
+        with self.delivery_guard(), self.store.transaction():
+            app_id = self.get(bot_id).settings.app_id
+            self.project_gateway.groups.remove(app_id, chat_id)
+            self.project_gateway.autonomous.revoke_group_runs(app_id, chat_id)
 
     def guard(self):
         if self.store.active_tasks():
@@ -365,7 +458,19 @@ class FeishuFleet:
                 for current_id, config in new_configs.items():
                     if current_id not in self.runtimes:
                         allocated[current_id] = self._runtime(config)
-                persist_fleet(candidate, self.store, revoke_app_ids=revoked)
+                with self.store.transaction():
+                    persist_fleet(candidate, self.store, revoke_app_ids=revoked)
+                    if self.project_gateway:
+                        for current_id, runtime in self.runtimes.items():
+                            new = new_configs.get(current_id)
+                            app_id = runtime.settings.app_id
+                            if new is None or new.app_id != app_id:
+                                routes = self.project_gateway.groups.list(app_id)
+                                self.project_gateway.groups.remove_app(app_id)
+                                for route in routes:
+                                    self.project_gateway.autonomous.revoke_group_runs(
+                                        app_id, route["chat_id"],
+                                    )
             except BaseException:
                 for runtime in allocated.values():
                     runtime.notifier.close()

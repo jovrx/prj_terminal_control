@@ -9,7 +9,15 @@ from pathlib import Path
 
 from .agent_discovery import AGENTS
 from .command_catalog import DEVELOPMENT_RESET_COMMAND, input_kind
-from .models import STOPPED, TRANSITIONS, RawWindow, Status, TaskRequest, now_iso
+from .models import (
+    FLEET_GROUP_SOURCE,
+    STOPPED,
+    TRANSITIONS,
+    RawWindow,
+    Status,
+    TaskRequest,
+    now_iso,
+)
 
 FEISHU_CARD_NO_EXPIRY = -1
 # Only workspaces launched with the creation-time default use a fixed title.
@@ -282,6 +290,9 @@ class Store:
             ("pool_title", "TEXT"),
             ("pool_project_id", "TEXT"),
             ("pool_project_name", "TEXT"),
+            ("task_project_id", "TEXT"),
+            ("task_directory_key", "TEXT"),
+            ("task_project_name", "TEXT"),
             ("source", "TEXT NOT NULL DEFAULT 'manual'"),
             ("completion_source", "TEXT NOT NULL DEFAULT ''"),
             ("recovery_started_at", "REAL"),
@@ -312,9 +323,11 @@ class Store:
         from .development import initialize
 
         initialize(self)
+        from .acceptance import initialize as initialize_acceptance
         from .autonomous import initialize as initialize_autonomous
 
         initialize_autonomous(self)
+        initialize_acceptance(self)
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
         for name in ("development_workspace", "development_branch"):
             if name not in columns:
@@ -509,6 +522,32 @@ class Store:
     def list_projects(self):
         return self._rows("SELECT * FROM projects ORDER BY sort_order, created_at, project_id")
 
+    def fleet_projects_by_activity(self):
+        return self._rows("""
+            WITH project_activity(project_id,used_at) AS (
+                SELECT CASE WHEN tasks.task_project_name IS NULL THEN terminals.project_id
+                            ELSE tasks.task_project_id END AS activity_project,
+                       max(unixepoch(tasks.sent_at)) AS used_at
+                FROM tasks JOIN terminals USING (terminal_id)
+                WHERE tasks.sent_at IS NOT NULL
+                GROUP BY activity_project
+                UNION ALL
+                SELECT project_id, max(unixepoch(created_at))
+                FROM terminal_launches WHERE status='opened' AND project_id IS NOT NULL
+                GROUP BY project_id
+            ), latest AS (
+                SELECT project_id, max(used_at) AS last_used_at
+                FROM project_activity GROUP BY project_id
+            )
+            SELECT projects.project_id, projects.name, unixepoch(projects.created_at) AS created_at,
+                   latest.last_used_at
+            FROM projects LEFT JOIN latest USING (project_id)
+            WHERE projects.machine_id=?
+            ORDER BY latest.last_used_at DESC, unixepoch(projects.created_at) DESC,
+                     projects.project_id
+            LIMIT 500
+        """, (self.machine_id,))
+
     def claim_capture_request(self, request_id, timestamp, *, ttl_seconds=86400):
         with self.transaction():
             self.db.execute(
@@ -653,6 +692,20 @@ class Store:
             )
             self.db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
         return {"deleted": True}
+
+    def task_target_matches(self, task, terminal):
+        # Old rows have no snapshot; never guess the destination of an unsent task.
+        if (task["terminal_id"] != terminal["terminal_id"]
+                or task["task_project_name"] is None
+                or task["task_project_id"] != terminal["project_id"]):
+            return False
+        if not task["task_project_id"]:
+            return True
+        project = self.get_project(task["task_project_id"])
+        return (
+            project["machine_id"] == self.machine_id
+            and task["task_directory_key"] == project["directory_key"]
+        )
 
     def assign_project(self, terminal_id, project_id):
         with self.transaction():
@@ -964,6 +1017,12 @@ class Store:
                     return previous, False
             terminal = self.get_terminal(request.terminal_id)
             if self._rows(
+                "SELECT 1 FROM version_checks c JOIN tasks t USING(task_id) "
+                "WHERE t.terminal_id=? AND c.status IN ('PENDING','RUNNING','CANCELLING')",
+                (request.terminal_id,),
+            ):
+                raise Conflict("终端正在验收，请稍后再发送任务。")
+            if self._rows(
                 "SELECT 1 FROM development_terminal_locks WHERE terminal_id=?",
                 (request.terminal_id,),
             ):
@@ -1022,6 +1081,9 @@ class Store:
                 if pool["project_id"] != terminal["project_id"] and pool["project_id"] is not None:
                     raise Conflict("任务池模板不属于当前终端项目，请刷新后重试")
             source = source or ("task_pool" if pool else "manual")
+            project_id = terminal["project_id"]
+            project = self.get_project(project_id) if project_id else {}
+            project_name = project.get("name", "")
             task_id = request.task_id or uuid.uuid4().hex
             timestamp = now_iso()
             status = Status.QUEUED if follow_up_to is not None else Status.RECEIVED
@@ -1030,7 +1092,8 @@ class Store:
                     "INSERT INTO tasks(task_id,terminal_id,agent,instruction,status,"
                     "created_at,updated_at,timeout_seconds,feishu_managed,input_kind,"
                     "pool_id,pool_title,pool_project_id,pool_project_name,source,reserved,"
-                    "follow_up_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "follow_up_to,task_project_id,task_project_name,task_directory_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         task_id,
                         request.terminal_id,
@@ -1049,6 +1112,9 @@ class Store:
                         source,
                         int(follow_up_to is None),
                         follow_up_to,
+                        project_id,
+                        project_name,
+                        project.get("directory_key"),
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -1340,15 +1406,27 @@ class Store:
         )
         self.db.execute("DELETE FROM feishu_task_routes WHERE app_id=?", (app_id,))
 
-    def list_tasks(self, *, status=None, terminal_id=None, limit=100):
+    def list_tasks(self, *, status=None, terminal_id=None, limit=100, local_only=False):
         conditions, parameters = [], []
         for column, value in (("status", status), ("terminal_id", terminal_id)):
             if value:
-                conditions.append(f"{column}=?")
+                conditions.append(f"k.{column}=?")
                 parameters.append(value)
+        if local_only:
+            conditions.append("k.source NOT IN (?,?)")
+            parameters.extend(("fleet", FLEET_GROUP_SOURCE))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         return self._rows(
-            "SELECT * FROM tasks" + where + " ORDER BY created_at DESC LIMIT ?",
+            "SELECT k.*,CASE WHEN k.task_project_name IS NULL "
+            "THEN COALESCE(k.pool_project_id,t.project_id) "
+            "ELSE k.task_project_id END AS project_id,"
+            "COALESCE(k.task_project_name,"
+            "CASE WHEN k.pool_project_id IS NOT NULL THEN k.pool_project_name END,p.name,'') "
+            "AS project_name,"
+            "COALESCE(NULLIF(t.display_name,''),NULLIF(t.title,''),k.terminal_id) AS terminal_name "
+            "FROM tasks k LEFT JOIN terminals t ON t.terminal_id=k.terminal_id "
+            "LEFT JOIN projects p ON p.project_id=t.project_id"
+            + where + " ORDER BY k.created_at DESC,k.rowid DESC LIMIT ?",
             (*parameters, limit),
         )
 
@@ -1392,7 +1470,7 @@ class Store:
             (task_id, status, timestamp, reason),
         )
         self.audit(task_id, task["terminal_id"], "state_changed", f"{status}: {reason}")
-        if not notify:
+        if not notify or task["source"] == FLEET_GROUP_SOURCE:
             return
         # Fixed status summaries only: no instruction, terminal output, or exception text.
         payload = {

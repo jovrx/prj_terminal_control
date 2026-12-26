@@ -95,17 +95,32 @@ def screenshot_preview(path, retention_days):
     return {"cutoff": cutoff.isoformat(), "count": count, "bytes": size}
 
 
-def prune_screenshots(store, cutoff):
+def run_retention(store, settings):
+    if settings.screenshot_retention_days is None:
+        return None
+    cutoff = datetime.now(UTC) - timedelta(days=settings.screenshot_retention_days)
+    return prune_screenshots(store, cutoff, automatic=True)
+
+
+def prune_screenshots(store, cutoff, *, automatic=False):
     if cutoff > datetime.now(UTC) - timedelta(days=1):
         raise Conflict("截图至少需要保留一天，请重新预览清理范围。")
     count = size = 0
+    candidates = SCREENSHOT_CANDIDATES
+    if automatic:
+        candidates += (
+            " AND NOT EXISTS (SELECT 1 FROM feishu_task_routes r WHERE r.task_id=t.task_id "
+            "AND r.last_status!=t.status)"
+            " AND NOT EXISTS (SELECT 1 FROM version_checks c WHERE c.task_id=t.task_id "
+            "AND c.status IN ('PENDING','RUNNING','CANCELLING'))"
+        )
     last_id = ""
     while True:
         # Commit each batch so long histories do not hold the scheduler's write lock throughout.
         with store.transaction():
             rows = store.db.execute(
                 "SELECT s.task_id, length(s.png) AS size"
-                + SCREENSHOT_CANDIDATES
+                + candidates
                 + " AND s.task_id>? ORDER BY s.task_id LIMIT 25",
                 (cutoff.isoformat(), last_id),
             ).fetchall()

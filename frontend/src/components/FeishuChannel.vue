@@ -1,9 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ElButton, ElDialog, ElForm, ElFormItem, ElInput, ElMessageBox } from 'element-plus'
+import {
+  ElButton,
+  ElDialog,
+  ElForm,
+  ElFormItem,
+  ElInput,
+  ElMessageBox,
+  ElOption,
+  ElSelect,
+} from 'element-plus'
 import type { ChannelContext } from '../channels'
 import type { FeishuBot, Preferences } from '../types'
 import { message } from '../domain'
+import FeishuProjectGroups from './FeishuProjectGroups.vue'
 import FeishuSettings from './FeishuSettings.vue'
 import FeishuSharedSettings from './FeishuSharedSettings.vue'
 import StatusBadge from './StatusBadge.vue'
@@ -24,7 +34,7 @@ const bots = computed<FeishuBot[]>(
     ],
 )
 const selectedId = ref('default')
-const section = ref<'bots' | 'shortcuts'>('bots')
+const section = ref<'bots' | 'groups' | 'shortcuts'>('bots')
 const selected = computed(
   () => bots.value.find((bot) => bot.bot_id === selectedId.value) || bots.value[0]!,
 )
@@ -133,6 +143,14 @@ async function remove(bot: FeishuBot) {
       </button>
       <button
         type="button"
+        :aria-pressed="section === 'groups'"
+        aria-controls="feishu-groups-panel"
+        @click="section = 'groups'"
+      >
+        项目群
+      </button>
+      <button
+        type="button"
         :aria-pressed="section === 'shortcuts'"
         aria-controls="feishu-shortcuts-panel"
         @click="section = 'shortcuts'"
@@ -205,6 +223,18 @@ async function remove(bot: FeishuBot) {
           :connection="connection"
           @saved="saved"
       /></KeepAlive>
+    </div>
+    <div v-if="section === 'groups'" id="feishu-groups-panel" class="channel-detail">
+      <ElSelect v-model="selectedId" aria-label="项目群使用的机器人">
+        <ElOption v-for="bot in bots" :key="bot.bot_id" :label="bot.name" :value="bot.bot_id" />
+      </ElSelect>
+      <FeishuProjectGroups
+        :key="selected.bot_id"
+        :bot-id="selected.bot_id"
+        :configured="selected.enabled && !!selected.app_id && selected.app_secret_configured"
+        :online="online"
+        :request="request"
+      />
     </div>
     <FeishuSharedSettings
       v-show="section === 'shortcuts'"

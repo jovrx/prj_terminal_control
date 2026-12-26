@@ -28,6 +28,7 @@ defineEmits<{ inspect: [id: string] }>()
             ><small v-if="task.source === 'task_pool'"
               >任务池 · {{ task.pool_project_name || '未分组' }}</small
             >
+            <small v-if="!compact">{{ task.project_name || '未分组' }}</small>
           </td>
           <td><StatusBadge :label="statusNames[task.status]" :tone="statusTone(task.status)" /></td>
           <td v-if="!compact">

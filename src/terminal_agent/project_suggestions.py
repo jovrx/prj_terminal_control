@@ -1,5 +1,7 @@
 """Read-only directory suggestions; project assignment always requires confirmation."""
 
+import hashlib
+import json
 from pathlib import Path
 
 from .models import RawWindow
@@ -14,9 +16,11 @@ def directory_key(manager, terminal):
     return normalize_directory(directory)
 
 
-def _project_roots(store):
+def _project_roots(store, *, local_only=False):
     roots = []
     for project in store.list_projects():
+        if local_only and project["machine_id"] != store.machine_id:
+            continue
         try:
             _, key = normalize_directory(project["directory"])
             roots.append((Path(key), project))
@@ -36,7 +40,15 @@ def _match(roots, key):
     return best[0][1], ""
 
 
-def detect(manager, *, terminal_ids=None, guard=None):
+def _fingerprint(terminal, key):
+    window = raw_window(terminal)
+    return hashlib.sha256(json.dumps([
+        window.hwnd, window.pid, window.process_created, window.process_name.lower(),
+        window.window_token, key,
+    ]).encode()).hexdigest()
+
+
+def detect(manager, *, terminal_ids=None, guard=None, project_id=None):
     with manager.lock:
         terminals = [
             t
@@ -46,7 +58,7 @@ def detect(manager, *, terminal_ids=None, guard=None):
             and not t["project_id"]
             and (terminal_ids is None or t["terminal_id"] in terminal_ids)
         ]
-        roots = _project_roots(manager.store)
+        roots = _project_roots(manager.store, local_only=project_id is not None)
         result = {
             "checked": len(terminals),
             "unmatched": 0,
@@ -72,6 +84,10 @@ def detect(manager, *, terminal_ids=None, guard=None):
                 result["unmatched"] += 1
                 result["issues"].append({**item, "directory": directory, "reason": reason})
                 continue
+            if project_id and project["project_id"] != project_id:
+                continue
+            if project_id:
+                item["fingerprint"] = _fingerprint(terminal, key)
             result["suggestions"].append(
                 {
                     **item,
@@ -88,7 +104,8 @@ def detect(manager, *, terminal_ids=None, guard=None):
 
 
 def confirm(
-    manager, terminal_id, project_id, *, guard=None, identity=None, expected_directory=None
+    manager, terminal_id, project_id, *, guard=None, identity=None, expected_directory=None,
+    fingerprint=None,
 ):
     with manager.lock:
         if guard and not guard():
@@ -104,6 +121,10 @@ def confirm(
             _, actual = directory_key(manager, terminal)
             if expected_directory and actual != normalize_directory(expected_directory)[1]:
                 raise Conflict("终端目录已变化，请重新检测。")
+            if fingerprint and (
+                not terminal["visible"] or _fingerprint(terminal, actual) != fingerprint
+            ):
+                raise Conflict("终端窗口或目录已变化，请重新检测。")
         except Conflict:
             raise
         except Exception as exc:
@@ -118,7 +139,8 @@ def confirm(
                 or manager.store.closing_terminal(terminal_id)
             ):
                 raise Conflict("终端已关闭、正在关闭或已归入项目，请重新检测。")
-            project, _ = _match(_project_roots(manager.store), actual)
+            roots = _project_roots(manager.store, local_only=fingerprint is not None)
+            project, _ = _match(roots, actual)
             if not project or project["project_id"] != project_id:
                 raise Conflict("终端目录或项目配置已变化，请重新检测。")
             return manager.store.assign_project(terminal_id, project_id)

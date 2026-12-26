@@ -118,3 +118,22 @@ def test_planning_card_creates_roadmap_plan_and_status_push_is_idempotent(autono
     assert cards.autonomous.flush(settings, notifier) is True
     assert "失败，可恢复" in str(sent[-1])
     assert cards.autonomous.flush(settings, notifier) is None
+
+
+def test_old_routes_do_not_starve_new_plan_notifications(autonomous_context):
+    store, _, settings, cards, *_ = autonomous_context
+    store.db.executemany(
+        "INSERT INTO feishu_autonomous_routes("
+        "route_id,app_id,user_id,chat_id,created_at,updated_at) "
+        "VALUES(?,?,'unpaired','old','2000','2000')",
+        [(f"old-{i}", settings.app_id) for i in range(12)],
+    )
+    opened = click(cards, settings, workspace(autonomous_context), "自动开发")["card"]["data"]
+    form = click(cards, settings, opened, "让 Agent 规划并启动")["card"]["data"]
+    click(cards, settings, form, "开始规划", fields={"version_count": "3"})
+    store.db.execute("UPDATE roadmap_plans SET status='FAILED',last_error='规划失败'")
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kwargs: sent.append(content))
+    for _ in range(3):
+        cards.autonomous.flush(settings, notifier)
+    assert len(sent) == 1

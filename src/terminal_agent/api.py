@@ -23,7 +23,9 @@ from .config import Settings
 from .console import SettingsPatch, apply_overrides, public_settings, tray_counts, update_settings
 from .development_cleanup import cleanup
 from .development_history import project_merges
+from .diagnostics import runtime_summary
 from .feishu import EventError
+from .feishu_groups import ChatId, ProjectGroupInput
 from .feishu_runtime import FeishuFleet
 from .feishu_settings import FeishuBotPatch, FeishuPatch, FeishuSharedPatch, restore_feishu
 from .feishu_ws import FeishuWebsocket
@@ -42,7 +44,7 @@ from .roadmap import RoadmapError, read_roadmap
 from .scheduler import run_worker
 from .service import Manager
 from .storage import Conflict, NotFound, Store
-from .storage_maintenance import backup, prune_screenshots, screenshot_preview, usage
+from .storage_maintenance import backup, prune_screenshots, run_retention, screenshot_preview, usage
 from .text_normalizer import present_result_text
 from .windows import WindowsBackend
 
@@ -85,6 +87,7 @@ class AutonomousStepCreate(BaseModel):
 
 
 class AutonomousRunCreate(BaseModel):
+    depends_on: list[str] = Field(default_factory=list, max_length=20)
     terminal_id: str = Field(min_length=1, max_length=80)
     agent: Literal["codex", "claude", "deepseek"]
     steps: list[AutonomousStepCreate] = Field(min_length=1, max_length=100)
@@ -124,14 +127,17 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     manager = manager or Manager(
         settings, store, WindowsBackend(settings.uia_timeout_seconds, settings.paste_settle_seconds)
     )
-    node = ExecutionNode(manager) if settings.fleet.role != "standalone" else None
+    node = ExecutionNode(manager)
     gateway = (
         FleetGateway(store, node, settings.fleet.node_tokens)
         if settings.fleet.role == "gateway" else None
     )
-    if node:
+    if settings.fleet.role != "standalone":
         store.register_machine(store.machine_id, store.machine_name, role=settings.fleet.role)
-    fleet = FeishuFleet(settings, store, manager, FeishuWebsocket, gateway=gateway)
+    project_gateway = gateway or FleetGateway(store, node, {})
+    fleet = FeishuFleet(
+        settings, store, manager, FeishuWebsocket, gateway=gateway, project_gateway=project_gateway,
+    )
     notifier = fleet.get("default").notifier
     channels = ChannelService(store, manager)
 
@@ -153,16 +159,20 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         if instance_lock:
             instance_lock.__enter__()
         store.recover()
+        manager.acceptance.shutdown.clear()
+        manager.acceptance.recover()
         if background:
             operations = [
                 (manager.tick, lambda: settings.poll_seconds),
+                (manager.acceptance.tick, lambda: 0.5),
                 (manager.refresh_terminal_names, lambda: settings.poll_seconds),
                 (flush_notifications, lambda: 1),
                 (fleet.tick, lambda: 0.5),
                 (channels.tick, lambda: 1),
             ]
-            if gateway:
-                operations.append((gateway.local_tick, lambda: 2))
+            if settings.screenshot_retention_days is not None:
+                operations.append((lambda: run_retention(store, settings), lambda: 86400))
+            operations.append((project_gateway.local_tick, lambda: 2))
             for operation, interval in operations:
                 thread = threading.Thread(
                     target=run_worker, args=(operation, interval, stop), daemon=True
@@ -177,6 +187,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             yield
         finally:
             stop.set()
+            manager.acceptance.shutdown.set()
             # Wait without closing SQLite or HTTP resources underneath an in-flight operation.
             import asyncio
 
@@ -316,6 +327,24 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         fleet.change(bot_id=bot_id, delete=True)
         return public_settings(settings)
 
+    @app.get("/api/settings/feishu/bots/{bot_id}/project-groups", dependencies=protected)
+    def list_feishu_project_groups(bot_id: str):
+        return fleet.project_groups(bot_id)
+
+    @app.put(
+        "/api/settings/feishu/bots/{bot_id}/project-groups/{chat_id}", dependencies=protected,
+    )
+    def set_feishu_project_group(bot_id: str, chat_id: ChatId, body: ProjectGroupInput):
+        fleet.set_project_group(bot_id, chat_id, body)
+        return {"chat_id": chat_id}
+
+    @app.delete(
+        "/api/settings/feishu/bots/{bot_id}/project-groups/{chat_id}", dependencies=protected,
+    )
+    def remove_feishu_project_group(bot_id: str, chat_id: ChatId):
+        fleet.remove_project_group(bot_id, chat_id)
+        return {"removed": True}
+
     @app.patch("/api/settings/feishu/shared", dependencies=protected)
     def patch_feishu_shared(body: FeishuSharedPatch):
         fleet.change(patch=body, shared=True)
@@ -339,6 +368,10 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     def revoke_feishu_pairing():
         fleet.pairing("default", revoke=True)
         return {"revoked": True}
+
+    @app.get("/api/diagnostics/runtime", dependencies=protected)
+    def runtime_diagnostics():
+        return runtime_summary(manager, project_gateway)
 
     @app.get("/api/status", dependencies=protected)
     def status(tray: bool = False):
@@ -393,8 +426,18 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             machine_id: Annotated[str | None, Query(max_length=80)] = None,
             limit: Annotated[int, Query(ge=1, le=100)] = 30,
             offset: Annotated[int, Query(ge=0)] = 0,
+            status: Status | Literal["PENDING", "REJECTED"] | None = None,
+            from_time: Annotated[float | None, Query(ge=0, le=253402300799)] = None,
+            to_time: Annotated[float | None, Query(ge=0, le=253402300799)] = None,
         ):
-            return gateway.console_tasks(machine_id, limit, offset)
+            time_range = None
+            if from_time is not None or to_time is not None:
+                if from_time is None or to_time is None or from_time >= to_time:
+                    raise HTTPException(422, "请选择有效的任务时间范围。")
+                time_range = (from_time, to_time)
+            return gateway.console_tasks(
+                machine_id, limit, offset, status=status, time_range=time_range,
+            )
 
         @app.post("/api/fleet/tasks", status_code=201, dependencies=protected)
         def create_fleet_task(body: FleetTaskCreate):
@@ -403,6 +446,10 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         @app.get("/api/fleet/tasks/{task_id}", dependencies=protected)
         def fleet_task(task_id: str):
             return gateway.console_task(task_id)
+
+        @app.get("/api/fleet/nodes/{machine_id}/tasks/{task_id}", dependencies=protected)
+        def fleet_node_task(machine_id: str, task_id: str):
+            return gateway.console_node_task(machine_id, task_id)
 
         @app.post("/api/fleet/tasks/{task_id}/stop-tracking", dependencies=protected)
         def stop_fleet_task(task_id: str):
@@ -490,6 +537,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                     body.agent,
                     [step.model_dump() for step in body.steps],
                     body.timeout_seconds,
+                    depends_on=body.depends_on,
                 )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc

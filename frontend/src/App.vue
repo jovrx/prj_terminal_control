@@ -26,6 +26,7 @@ import {
 } from 'lucide-vue-next'
 import {
   ElButton,
+  ElButtonGroup,
   ElConfigProvider,
   ElInput,
   ElMessage,
@@ -43,6 +44,7 @@ import SettingsPanel from './components/SettingsPanel.vue'
 import ChannelsPanel from './components/ChannelsPanel.vue'
 import TaskDrawer from './components/TaskDrawer.vue'
 import TaskTable from './components/TaskTable.vue'
+import TaskTimeline from './components/TaskTimeline.vue'
 import TerminalCard from './components/TerminalCard.vue'
 import ProjectTerminals from './components/ProjectTerminals.vue'
 import ThemePicker from './components/ThemePicker.vue'
@@ -133,6 +135,8 @@ watch(
 )
 const query = ref(''),
   filter = ref('all'),
+  taskProject = ref('all'),
+  taskView = ref<'list' | 'timeline'>('list'),
   currentPage = ref(1)
 const createOpen = ref(false),
   selectedTerminal = ref<string | null>(null),
@@ -142,9 +146,10 @@ const discovering = ref(false),
 watch(view, () => {
   query.value = ''
   filter.value = 'all'
+  taskProject.value = 'all'
   currentPage.value = 1
 })
-watch([query, filter], () => {
+watch([query, filter, taskProject], () => {
   currentPage.value = 1
 })
 watch(authenticated, (value) => {
@@ -167,12 +172,22 @@ const attentionTasks = computed(() =>
   tasks.value.filter((task) => attention.has(task.status) && task.reserved),
 )
 const completedTasks = computed(() => tasks.value.filter((task) => task.status === 'COMPLETED'))
+const taskProjects = computed(() => {
+  const names = new Map<string, string>()
+  for (const task of tasks.value) {
+    if (task.project_id && !names.has(task.project_id)) {
+      names.set(task.project_id, task.project_name || task.project_id)
+    }
+  }
+  return [...names].sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'))
+})
 const filteredTasks = computed(() =>
   tasks.value.filter(
     (task) =>
-      `${task.instruction} ${task.pool_title || ''} ${task.source === 'task_pool' ? '任务池' : task.source === 'autonomous' ? '自动开发' : task.source === 'roadmap' ? '路线图规划' : '手动输入'} ${task.task_id} ${task.terminal_id}`
+      `${task.instruction} ${task.project_name || ''} ${task.pool_title || ''} ${task.source === 'task_pool' ? '任务池' : task.source === 'autonomous' ? '自动开发' : task.source === 'roadmap' ? '路线图规划' : '手动输入'} ${task.task_id} ${task.terminal_id}`
         .toLowerCase()
         .includes(query.value.toLowerCase()) &&
+      (taskProject.value === 'all' || (task.project_id || 'ungrouped') === taskProject.value) &&
       (filter.value === 'all' || task.status === filter.value),
   ),
 )
@@ -216,10 +231,12 @@ function retry() {
     <LoginView v-if="!authenticated" :loading="loading" :error="loginError" @login="login" />
     <div v-else class="app-shell" :class="{ 'has-fleet-navigation': runtime?.fleet_gateway }">
       <aside class="sidebar">
-        <a class="brand" href="/#overview" @click.prevent="view = 'overview'"
-          ><img class="brand-icon" src="/assets/termlooper-logo.png" alt="TermLooper Logo" />
-          <span>Term<span class="brand-light">Looper</span></span></a
-        >
+        <a class="brand" href="/#overview" @click.prevent="view = 'overview'">
+          <picture>
+            <source media="(max-width: 950px)" srcset="/assets/termlooper-symbol.svg" />
+            <img class="brand-logo" src="/assets/termlooper-logo.svg" alt="TermLooper Logo" />
+          </picture>
+        </a>
         <span class="nav-label">工作空间</span>
         <nav aria-label="主导航">
           <button
@@ -427,10 +444,16 @@ function retry() {
               <ElInput
                 v-model="query"
                 :prefix-icon="Search"
-                placeholder="搜索任务内容、任务 ID 或终端"
+                placeholder="搜索任务内容、项目、任务 ID 或终端"
                 aria-label="搜索任务"
                 clearable
-              /><ElSelect v-model="filter" aria-label="筛选任务状态" class="status-filter"
+              />
+              <ElSelect v-model="taskProject" aria-label="筛选任务项目" class="status-filter">
+                <ElOption label="全部项目" value="all" />
+                <ElOption label="未分组" value="ungrouped" />
+                <ElOption v-for="[id, name] in taskProjects" :key="id" :label="name" :value="id" />
+              </ElSelect>
+              <ElSelect v-model="filter" aria-label="筛选任务状态" class="status-filter"
                 ><ElOption label="全部状态" value="all" /><ElOption
                   v-for="(label, value) in statusNames"
                   :key="value"
@@ -441,11 +464,36 @@ function retry() {
             <section class="panel task-records">
               <div class="records-heading">
                 <span
-                  >任务记录 <strong>{{ filteredTasks.length }}</strong></span
-                ><small>展示最近 {{ tasks.length }} 条任务</small>
+                  >任务记录
+                  <strong v-if="taskView === 'list'">{{ filteredTasks.length }}</strong></span
+                >
+                <ElButtonGroup aria-label="任务记录视图">
+                  <ElButton
+                    size="small"
+                    :type="taskView === 'list' ? 'primary' : 'default'"
+                    :aria-pressed="taskView === 'list'"
+                    @click="taskView = 'list'"
+                    >列表</ElButton
+                  >
+                  <ElButton
+                    size="small"
+                    :type="taskView === 'timeline' ? 'primary' : 'default'"
+                    :aria-pressed="taskView === 'timeline'"
+                    @click="taskView = 'timeline'"
+                    >执行时间轴</ElButton
+                  >
+                </ElButtonGroup>
               </div>
-              <TaskTable :tasks="paginatedTasks" @inspect="inspect" />
-              <div v-if="filteredTasks.length > pageSize" class="pagination-footer">
+              <TaskTimeline
+                v-if="taskView === 'timeline'"
+                :tasks="filteredTasks"
+                @inspect="(task) => inspect(task.task_id)"
+              />
+              <TaskTable v-else :tasks="paginatedTasks" @inspect="inspect" />
+              <div
+                v-if="taskView === 'list' && filteredTasks.length > pageSize"
+                class="pagination-footer"
+              >
                 <ElPagination
                   v-model:current-page="currentPage"
                   :total="filteredTasks.length"

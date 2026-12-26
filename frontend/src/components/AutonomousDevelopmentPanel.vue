@@ -6,6 +6,9 @@ import type { AutonomousRun, Project, RequestApi, RoadmapPlan, RoadmapSnapshot, 
 
 const props = defineProps<{ projects: Project[]; terminals: Terminal[]; online: boolean; request: RequestApi }>()
 const runs = ref<AutonomousRun[]>([])
+const dependsOn = ref<string[]>([])
+const predecessors = computed(() => runs.value.filter((run) => run.status !== 'CANCELLED'))
+let latestRequest = 0
 const roadmap = ref<RoadmapSnapshot | null>(null)
 const loading = ref(false)
 const roadmapLoading = ref(false)
@@ -24,23 +27,52 @@ const availableTerminals = computed(() => props.terminals.filter((terminal) => t
 const selectedProject = computed(() => props.projects.find((project) => project.project_id === projectId.value))
 const roadmapSteps = computed(() => roadmap.value?.steps || [])
 watch(projectId, () => {
+  clearPlanPoll()
+  planningPlanId.value = ''
+  dependsOn.value = []
+  runs.value = []
+  roadmap.value = null
   terminalId.value = availableTerminals.value[0]?.terminal_id || ''
   void Promise.all([loadRuns(), loadRoadmap()])
 })
 watch(availableTerminals, (value) => { if (!value.some((terminal) => terminal.terminal_id === terminalId.value)) terminalId.value = value[0]?.terminal_id || '' })
-async function loadRuns() {
-  if (!projectId.value || !props.online) return
+async function loadRuns(silent = false) {
+  const id = projectId.value
+  if (!id || !props.online) return
+  const request = ++latestRequest
   loading.value = true
-  try { runs.value = await props.request<AutonomousRun[]>(`/api/projects/${encodeURIComponent(projectId.value)}/autonomous-runs`) }
-  catch (err) { ElMessage.error(message(err)) }
-  finally { loading.value = false }
+  try {
+    const result = await props.request<AutonomousRun[]>(`/api/projects/${encodeURIComponent(id)}/autonomous-runs`)
+    if (request === latestRequest && id === projectId.value) runs.value = result
+  } catch (err) {
+    if (!silent && request === latestRequest) ElMessage.error(message(err))
+  } finally {
+    if (request === latestRequest) loading.value = false
+  }
 }
+const refreshRuns = setInterval(() => {
+  if (!loading.value && !document.hidden && runs.value.some((run) => ['RUNNING', 'WAITING_MANUAL'].includes(run.status))) {
+    void loadRuns(true)
+  }
+}, 5000)
+onBeforeUnmount(() => clearInterval(refreshRuns))
 async function loadRoadmap() {
-  if (!projectId.value || !props.online) return
+  const id = projectId.value
+  if (!id || !props.online) return
   roadmapLoading.value = true
-  try { roadmap.value = await props.request<RoadmapSnapshot>(`/api/projects/${encodeURIComponent(projectId.value)}/roadmap`) }
-  catch (err) { roadmap.value = null; ElMessage.error(message(err)) }
-  finally { roadmapLoading.value = false }
+  try {
+    const result = await props.request<RoadmapSnapshot>(`/api/projects/${encodeURIComponent(id)}/roadmap`)
+    if (id === projectId.value) roadmap.value = result
+  } catch (err) {
+    if (id === projectId.value) { roadmap.value = null; ElMessage.error(message(err)) }
+  } finally { if (id === projectId.value) roadmapLoading.value = false }
+}
+function stepLabel(run: AutonomousRun, step: AutonomousRun['steps'][number]) {
+  if (step.status === 'COMPLETED') return '已验收'
+  if (step.status === 'PENDING') return '待执行'
+  if (['FAILED', 'WAITING_MANUAL', 'CANCELLED'].includes(run.status)) return statusLabel(run.status)
+  if (['RUNNING', 'PENDING'].includes(step.check_status || '')) return '命令验收中'
+  return run.attempts?.some((a) => a.step_no === step.step_no) ? '重试中' : '执行中'
 }
 function addStep() { if (steps.length < 100) steps.push({ title: '', instruction: '' }) }
 function removeStep(index: number) { if (steps.length > 1) steps.splice(index, 1) }
@@ -55,7 +87,7 @@ function clearPlanPoll() {
 function roadmapPlanLabel(status: RoadmapPlan['status'] | '') {
   if (!status) return ''
   const labels: Record<RoadmapPlan['status'], string> = {
-    PLANNING: '规划中', RUNNING: '已生成，连续开发已启动', WAITING_MANUAL: '等待人工处理',
+    PLANNING: '规划中', PAUSED: '已暂停', RUNNING: '已生成，连续开发已启动', WAITING_MANUAL: '等待人工处理',
     FAILED: '规划失败', COMPLETED: '连续开发已完成', CANCELLED: '已取消',
   }
   return labels[status]
@@ -67,7 +99,7 @@ async function pollRoadmapPlan(planId: string) {
     const plan = await props.request<RoadmapPlan>(`/api/roadmap-plans/${encodeURIComponent(planId)}`)
     if (planningPlanId.value !== planId) return
     planningStatus.value = plan.status
-    if (['RUNNING', 'WAITING_MANUAL', 'FAILED', 'COMPLETED', 'CANCELLED'].includes(plan.status)) {
+    if (['RUNNING', 'PAUSED', 'WAITING_MANUAL', 'FAILED', 'COMPLETED', 'CANCELLED'].includes(plan.status)) {
       clearPlanPoll()
       await Promise.all([loadRoadmap(), loadRuns()])
       if (plan.status === 'RUNNING') ElMessage.success('ROADMAP 已生成，连续开发已自动启动')
@@ -117,8 +149,9 @@ async function start() {
   if (!projectId.value || !terminalId.value || steps.some((step) => !step.title.trim() || !step.instruction.trim())) { ElMessage.warning('请选择项目和终端，并填写每个版本的标题与需求'); return }
   submitting.value = true
   try {
-    await props.request<AutonomousRun>(`/api/projects/${encodeURIComponent(projectId.value)}/autonomous-runs`, { method: 'POST', body: JSON.stringify({ terminal_id: terminalId.value, agent: agent.value, steps }) })
-    ElMessage.success('自动开发计划已启动，完成一个版本后会自动进入下一个版本')
+    await props.request<AutonomousRun>(`/api/projects/${encodeURIComponent(projectId.value)}/autonomous-runs`, { method: 'POST', body: JSON.stringify({ terminal_id: terminalId.value, agent: agent.value, steps, depends_on: dependsOn.value }) })
+    dependsOn.value = []
+    ElMessage.success('计划已创建，验收通过后才会进入下一版')
     steps.splice(0, steps.length, { title: '', instruction: '' }, { title: '', instruction: '' })
     await loadRuns()
   } catch (err) { ElMessage.error(message(err)) }
@@ -134,7 +167,7 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
   <div class="autonomous-layout">
     <section class="panel autonomous-builder">
       <div class="section-heading"><h2>启动连续版本开发</h2><span class="section-meta">共用当前终端会话</span></div>
-      <p class="autonomous-help">可以让当前可见终端中的 Agent 生成项目路线图并自动启动，也可以读取已有 ROADMAP.md 后导入；系统会按顺序发送任务。遇到审批、识别异常或失败时会暂停，等待人工处理。</p>
+      <p class="autonomous-help">可以让当前可见终端中的 Agent 生成项目路线图并自动启动，也可以读取已有 ROADMAP.md 后导入；每版末行需为 TERMLOOPER: PASS，已配置的本机检查也必须通过。未配置检查时仅依据 Agent 声明。</p>
       <div class="autonomous-form">
         <label>项目<ElSelect v-model="projectId" placeholder="选择项目"><ElOption v-for="project in projects" :key="project.project_id" :label="project.name" :value="project.project_id" /></ElSelect></label>
         <label>终端<ElSelect v-model="terminalId" placeholder="选择项目终端" :disabled="!projectId"><ElOption v-for="terminal in availableTerminals" :key="terminal.terminal_id" :label="terminal.display_name || terminal.title" :value="terminal.terminal_id" /></ElSelect></label>
@@ -154,6 +187,12 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
         <ol v-else class="roadmap-preview"><li v-for="step in roadmapSteps" :key="step.title"><span>{{ step.title }}</span><small>{{ step.status === 'IN_PROGRESS' ? '开发中' : '待开发' }}</small></li></ol>
       </div>
       <div class="manual-divider"><span>或手动输入版本</span></div>
+      <label v-if="predecessors.length" class="autonomous-help">前置计划（可选，全部验收后启动，不自动合并）
+        <ElSelect v-model="dependsOn" multiple collapse-tags :multiple-limit="20" placeholder="选择同项目的前置计划">
+          <ElOption v-for="prior in predecessors" :key="prior.run_id" :value="prior.run_id"
+            :label="`${prior.steps[0]?.title} · ${prior.agent} · ${statusLabel(prior.status)} · ${prior.run_id}`" />
+        </ElSelect>
+      </label>
       <div class="autonomous-steps">
         <div v-for="(step, index) in steps" :key="index" class="autonomous-step-editor">
           <div class="step-heading"><strong>版本 {{ index + 1 }}</strong><button v-if="steps.length > 1" class="text-action" @click="removeStep(index)">删除</button></div>
@@ -164,18 +203,34 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
       <div class="autonomous-actions"><ElButton @click="addStep">添加版本</ElButton><ElButton type="primary" :loading="submitting" :disabled="!online || !selectedProject" @click="start">启动手动计划</ElButton></div>
     </section>
     <section class="panel autonomous-runs">
-      <div class="section-heading"><h2>连续开发计划 <span class="section-meta">{{ runs.length }} 个</span></h2><ElButton text :loading="loading" @click="loadRuns">刷新</ElButton></div>
+      <div class="section-heading"><h2>连续开发计划 <span class="section-meta">{{ runs.length }} 个</span></h2><ElButton text :loading="loading" @click="loadRuns()">刷新</ElButton></div>
       <div v-if="!runs.length" class="empty-state"><h3>还没有连续开发计划</h3><p>创建计划后，系统会自动按版本顺序推进。</p></div>
       <article v-for="run in runs" :key="run.run_id" class="autonomous-run-card">
         <div class="run-header"><div><strong>{{ statusLabel(run.status) }}</strong><small>{{ run.agent }} · {{ run.run_id }}</small></div><ElTag :type="run.status === 'COMPLETED' ? 'success' : run.status === 'FAILED' ? 'danger' : run.status === 'WAITING_MANUAL' ? 'warning' : 'info'">{{ statusLabel(run.status) }}</ElTag></div>
+        <small v-for="parent in run.dependencies" :key="parent.run_id">
+          前置计划 {{ parent.run_id }} · {{ parent.status === 'MISSING' ? '已移除' : statusLabel(parent.status) }}
+        </small>
         <p v-if="run.last_error" class="run-error">{{ run.last_error }}</p>
-        <ol><li v-for="step in run.steps" :key="step.step_no" :class="`step-${step.status.toLowerCase()}`"><span>{{ step.title }}</span><small>{{ step.status === 'COMPLETED' ? '已完成' : step.status === 'RUNNING' ? '执行中' : '待执行' }}</small></li></ol>
+        <ol><li v-for="step in run.steps" :key="step.step_no" :class="`step-${step.status.toLowerCase()}`"><span>{{ step.title }}</span><small>{{ stepLabel(run, step) }}</small></li></ol>
+        <details v-if="run.attempts?.length" class="acceptance-report">
+          <summary>验收记录 · {{ run.attempts.length }} 次</summary>
+          <div v-for="attempt in run.attempts" :key="attempt.task_id">
+            <strong>版本 {{ attempt.step_no + 1 }} · {{ attempt.verdict }}</strong>
+            <small>任务 {{ attempt.task_id }}</small>
+            <pre>{{ attempt.evidence }}</pre>
+          </div>
+        </details>
         <div class="run-actions"><ElButton v-if="run.status === 'RUNNING'" size="small" @click="operate(run, 'pause')">暂停后续版本</ElButton><ElButton v-if="['PAUSED', 'FAILED', 'WAITING_MANUAL'].includes(run.status)" size="small" type="primary" @click="operate(run, 'resume')">恢复并继续</ElButton><ElButton v-if="!['COMPLETED', 'CANCELLED'].includes(run.status)" size="small" type="danger" plain @click="operate(run, 'cancel')">取消计划</ElButton></div>
       </article>
     </section>
   </div>
 </template>
 <style scoped>
+.acceptance-report { font-size: 13px; margin: 12px 0; }
+.acceptance-report summary { cursor: pointer; }
+.acceptance-report div { margin-top: 8px; overflow-wrap: anywhere; }
+.acceptance-report pre { white-space: pre-wrap; margin: 4px 0; }
+.autonomous-run-card > small { display: block; margin-top: 8px; }
 .autonomous-layout { display: grid; gap: 18px; grid-template-columns: minmax(0, 1.05fr) minmax(360px, .95fr); }
 .autonomous-help { color: var(--text-secondary); font-size: 13px; line-height: 1.7; margin: 0 0 18px; }
 .autonomous-form { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }

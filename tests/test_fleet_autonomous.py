@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from terminal_agent.api import create_app
 from terminal_agent.config import FeishuSettings, FleetSettings, Settings
 from terminal_agent.machine_fleet import (
+    ACCEPTANCE_HEADER,
     CONTROLS_HEADER,
     ROADMAP_HEADER,
     SOCKET_PATH,
@@ -55,7 +56,23 @@ def exchange(gateway, node, *reports):
         node.snapshot(reports),
         task_controls=True,
         roadmap=True,
+        acceptance=True,
     ).tasks
+
+
+def test_feishu_private_fleet_submits_from_terminal_workspace(fleet):
+    client, gateway, node, target, _ = fleet
+    runtime = client.app.state.feishu_fleet.get("default")
+    exchange(gateway, node)
+    projects = incoming(runtime, 30, "多机项目")["card"]
+    terminals = click(runtime.cards, runtime.settings, projects, "选择项目")["card"]["data"]
+    workspace = click(runtime.cards, runtime.settings, terminals, "选择此终端")["card"]["data"]
+    assert workspace["header"]["title"]["content"] == "终端操作"
+    submitted = click(runtime.cards, runtime.settings, workspace, "发送任务", form="检查项目")
+    assert submitted["toast"]["type"] == "success"
+    (job,) = exchange(gateway, node)
+    assert job.terminal_id == target["terminal_id"] and job.instruction == "检查项目"
+    assert not job.group_scoped
 
 
 def test_feishu_manual_dispatch_pause_restart_and_duplicate_reports(fleet, monkeypatch):
@@ -64,7 +81,7 @@ def test_feishu_manual_dispatch_pause_restart_and_duplicate_reports(fleet, monke
     exchange(gateway, node)
     projects = incoming(runtime, 30, "多机项目")["card"]
     terminals = click(runtime.cards, runtime.settings, projects, "选择项目")["card"]["data"]
-    selection = click(runtime.cards, runtime.settings, terminals, "选择终端")["card"]["data"]
+    selection = click(runtime.cards, runtime.settings, terminals, "选择此终端")["card"]["data"]
     panel = click(runtime.cards, runtime.settings, selection, "自动开发")["card"]["data"]
     manual = click(runtime.cards, runtime.settings, panel, "手动填写版本")["card"]["data"]
     fields = {"steps": "V1\n完成第一版本\n---\nV2\n完成第二版本"}
@@ -85,7 +102,9 @@ def test_feishu_manual_dispatch_pause_restart_and_duplicate_reports(fleet, monke
     status_card = started["card"]["data"]
     paused = click(runtime.cards, runtime.settings, status_card, "暂停后续版本")
     assert paused["toast"]["type"] == "success"
-    first_done = TaskUpdate(task_id=first.task_id, status=Status.COMPLETED)
+    first_done = TaskUpdate(
+        task_id=first.task_id, status=Status.COMPLETED, result="TERMLOOPER: PASS"
+    )
     assert not exchange(gateway, node, first_done)
 
     with closing(Store(directory.parent / "a.db", machine_id="dev-a")) as store:
@@ -96,7 +115,9 @@ def test_feishu_manual_dispatch_pause_restart_and_duplicate_reports(fleet, monke
         reopened.autonomous.control(CHAT, run["run_id"], "resume")
         (second,) = exchange(reopened, node, first_done)
         assert second.task_id != first.task_id and second.instruction.endswith("完成第二版本")
-        completed = TaskUpdate(task_id=second.task_id, status=Status.COMPLETED)
+        completed = TaskUpdate(
+            task_id=second.task_id, status=Status.COMPLETED, result="TERMLOOPER: PASS"
+        )
         assert not exchange(reopened, node, completed)
         assert reopened.autonomous.detail(run["run_id"], CHAT)["status"] == "COMPLETED"
     assert not gateway.store.list_tasks()
@@ -127,6 +148,7 @@ def test_remote_roadmap_fetches_only_selected_project_over_websocket(fleet):
         "Authorization": f"Bearer {NODE_TOKEN}",
         CONTROLS_HEADER: "1",
         ROADMAP_HEADER: "1",
+        ACCEPTANCE_HEADER: "1",
     }
     (directory / "ROADMAP.md").write_text(
         "## V0 [已完成]\n完成\n## V1\n开发节点上的版本",
@@ -170,7 +192,9 @@ def test_remote_planning_waits_for_agent_to_write_roadmap(fleet):
         "## V1\n第一个版本\n## V2\n第二个版本",
         encoding="utf-8",
     )
-    node.manager.backend.screen = Screen(text="OpenAI Codex\nWorked for 2s\n规划完成\n›")
+    node.manager.backend.screen = Screen(
+        text="OpenAI Codex\nWorked for 2s\n规划完成\nTERMLOOPER: PASS\n›"
+    )
     for _ in range(10):
         node.manager.tick()
         if node.store.get_task(plan.task_id)["status"] == Status.COMPLETED:
@@ -225,6 +249,9 @@ def test_node_capabilities_and_feishu_route_ownership(fleet):
     gateway.exchange("dev-b", node.snapshot([]), task_controls=True)
     with pytest.raises(Conflict, match="更新"):
         gateway.autonomous.create(CHAT, target, "read", roadmap_mode="read")
+    with pytest.raises(Conflict, match="更新"):
+        gateway.autonomous.create(CHAT, target, "legacy", steps=VERSIONS)
+    exchange(gateway, node)
     run = gateway.autonomous.create(CHAT, target, "manual", steps=VERSIONS)
     other = (CHAT[0], "other", "other-chat")
     gateway.store.bind_feishu(*other)
@@ -232,6 +259,46 @@ def test_node_capabilities_and_feishu_route_ownership(fleet):
         gateway.autonomous.control(other, run["run_id"], "cancel")
     (first,) = exchange(gateway, node)
     gateway.store.db.execute("DELETE FROM feishu_bindings WHERE user_id=?", (CHAT[1],))
-    assert not exchange(gateway, node, TaskUpdate(task_id=first.task_id, status=Status.COMPLETED))
+    assert not exchange(
+        gateway,
+        node,
+        TaskUpdate(task_id=first.task_id, status=Status.COMPLETED, result="TERMLOOPER: PASS"),
+    )
     blocked = gateway.autonomous.detail(run["run_id"], CHAT)
     assert blocked["status"] == "FAILED" and "授权" in blocked["last_error"]
+
+
+def test_fleet_unaccepted_result_requires_explicit_retry(fleet):
+    _, gateway, node, target, _ = fleet
+    exchange(gateway, node)
+    run = gateway.autonomous.create(CHAT, target, "unknown", steps=VERSIONS)
+    (first,) = exchange(gateway, node)
+    done = TaskUpdate(task_id=first.task_id, status=Status.COMPLETED, result="请确认？")
+    assert not exchange(gateway, node, done)
+    assert gateway.autonomous.detail(run["run_id"], CHAT)["status"] == "WAITING_MANUAL"
+    gateway.autonomous.control(CHAT, run["run_id"], "resume")
+    (retry,) = exchange(gateway, node)
+    assert first.instruction == retry.instruction and first.task_id != retry.task_id
+
+
+def test_fleet_checks_run_on_node_and_repair_is_bounded(fleet):
+    from .test_acceptance import configure
+    from .test_autonomous_development import finish
+
+    _, gateway, node, target, directory = fleet
+    gateway.node.manager.settings.autonomous_max_repairs = 1
+    node.manager = configure(node.manager, target["project_id"], directory, ["raise SystemExit(7)"])
+    exchange(gateway, node)
+    run = gateway.autonomous.create(CHAT, target, "verify", steps=VERSIONS)
+    (first,) = exchange(gateway, node)
+    node.execute(first)
+    finish(node.store, first.task_id, "TERMLOOPER: PASS")
+    assert node.execute(first).status == Status.RUNNING
+    node.manager.acceptance.tick()
+    (retry,) = exchange(gateway, node, node.execute(first))
+    assert retry.task_id != first.task_id and "修复" in retry.instruction
+    node.execute(retry)
+    finish(node.store, retry.task_id, "TERMLOOPER: FAIL")
+    assert not exchange(gateway, node, node.execute(retry))
+    detail = gateway.autonomous.detail(run["run_id"], CHAT)
+    assert detail["status"] == "FAILED" and len(detail["attempts"]) == 2

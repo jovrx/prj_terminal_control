@@ -26,6 +26,7 @@ class FeishuPatch(BaseModel):
     encrypt_key: str | None = Field(default=None, max_length=2048, repr=False)
     allowed_users: list[str] | None = Field(default=None, max_length=200)
     allowed_chats: list[str] | None = Field(default=None, max_length=200)
+    project_group_admins: list[str] | None = Field(default=None, max_length=200)
     event_callback_url: str | None = Field(default=None, max_length=2048)
     receive_id: str | None = Field(default=None, max_length=200)
     receive_id_type: str | None = Field(default=None, max_length=20)
@@ -34,12 +35,12 @@ class FeishuPatch(BaseModel):
     quick_tasks: list[QuickTask] | None = Field(default=None, max_length=6)
     shortcut_catalogs: ShortcutCatalogs | None = None
 
-    @field_validator("allowed_users", "allowed_chats")
+    @field_validator("allowed_users", "allowed_chats", "project_group_admins")
     @classmethod
     def valid_ids(cls, values, info):
         if values is None:
             return values
-        prefix = "ou_" if info.field_name == "allowed_users" else "oc_"
+        prefix = "oc_" if info.field_name == "allowed_chats" else "ou_"
         if any(not re.fullmatch(prefix + r"[A-Za-z0-9_-]{1,197}", v) for v in values):
             raise ValueError(f"请填写有效的 {prefix} 开头的 ID")
         return list(dict.fromkeys(values))

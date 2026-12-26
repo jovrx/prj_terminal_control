@@ -6,11 +6,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from terminal_agent.api import create_app
-from terminal_agent.config import FeishuSettings, Settings
+from terminal_agent.config import FeishuSettings, Settings, ShortcutCatalogs
 from terminal_agent.feishu_settings import public_feishu
 from terminal_agent.models import Agent, Observation, RawWindow, ScreenState
 
-from .test_command_shortcuts import workspace
+from .test_command_shortcuts import native_workspace, workspace
 from .test_feishu_cards import buttons, click, panel
 from .test_feishu_cards import cards_context as cards_context
 from .test_feishu_settings import AUTH, save
@@ -28,8 +28,10 @@ def test_legacy_settings_expose_every_editable_default_and_custom_task():
     settings = FeishuSettings(quick_tasks=[{"label": "自定义", "instruction": "自定义任务"}])
     effective = public_feishu(settings)["shortcut_catalogs"]
     for agent in ("codex", "claude"):
-        assert set(effective[agent]) == {"native", "tasks", "git"}
-        assert {"label": "自定义", "instruction": "自定义任务"} in effective[agent]["tasks"]
+        assert set(effective[agent]) == {"native", "tasks", "git", "favorites", "category_order"}
+        assert effective[agent]["category_order"] == ["favorites", "native", "tasks", "git"]
+        assert any(item["label"] == "自定义" and item["instruction"] == "自定义任务"
+                   and item["id"] for item in effective[agent]["tasks"])
         assert any(item["instruction"] == "/clear" for item in effective[agent]["native"])
         assert len(effective[agent]["git"]) == 4
     assert any(i["instruction"] == "/review" for i in effective["codex"]["native"])
@@ -46,6 +48,7 @@ def test_complete_shortcut_config_saves_restarts_and_preserves_empty_groups(conf
     configured["claude"]["tasks"] = [{"label": "仅测后端", "instruction": "只运行后端测试"}]
     result = save(client, {"shortcut_catalogs": configured})
     assert result.status_code == 200, result.text
+    configured = ShortcutCatalogs.model_validate(configured).model_dump()
     assert result.json()["feishu"]["shortcut_catalogs"] == configured
     settings = Settings(
         database_path=manager.settings.database_path, api_token="settings-test-token"
@@ -65,6 +68,8 @@ def test_invalid_complete_catalog_does_not_replace_saved_configuration(configure
     client, _, _ = configured_app
     good = catalogs()
     assert save(client, {"shortcut_catalogs": good}).status_code == 200
+    saved = client.get("/api/settings", headers=AUTH).json()["feishu"]["shortcut_catalogs"]
+    assert saved == ShortcutCatalogs.model_validate(good).model_dump()
     bad = copy.deepcopy(good)
     if invalid == "missing_agent":
         del bad["claude"]
@@ -80,7 +85,7 @@ def test_invalid_complete_catalog_does_not_replace_saved_configuration(configure
             item["instruction"] = "a" * 1001
         bad["codex"]["native"] = [item] * (13 if invalid == "too_many" else 1)
     assert save(client, {"shortcut_catalogs": bad}).status_code == 422
-    assert client.get("/api/settings", headers=AUTH).json()["feishu"]["shortcut_catalogs"] == good
+    assert client.get("/api/settings", headers=AUTH).json()["feishu"]["shortcut_catalogs"] == saved
 
 
 def test_edited_shortcuts_use_names_and_content_and_pin_existing_card(cards_context):
@@ -89,11 +94,10 @@ def test_edited_shortcuts_use_names_and_content_and_pin_existing_card(cards_cont
     values["codex"]["native"] = [
         {"label": "压缩并保留排查记录", "instruction": "/compact 保留错误信息"}
     ]
-    settings.shortcut_catalogs = values
-    old = workspace(cards_context)
-    old = click(cards, settings, old, "常用命令")["card"]["data"]
+    settings.shortcut_catalogs = ShortcutCatalogs.model_validate(values)
+    old = native_workspace(cards_context)
     values["codex"]["native"][0]["instruction"] = "/status"
-    settings.shortcut_catalogs = values
+    settings.shortcut_catalogs = ShortcutCatalogs.model_validate(values)
     # Re-rendering the same workspace also preserves its pinned shortcuts.
     selected = click(cards, settings, old, "查看状态")["card"]["data"]
     assert not store.list_tasks()
@@ -112,7 +116,7 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
         {"label": f"命令{i}", "instruction": "/compact " + str(i) * 500} for i in range(5)
     ]
     values["codex"]["git"] = [{"label": "重新开始", "instruction": "/new"}]
-    settings.shortcut_catalogs = values
+    settings.shortcut_catalogs = ShortcutCatalogs.model_validate(values)
     content = click(cards, settings, workspace(cards_context), "更多命令")["card"]["data"]
     content = click(cards, settings, content, "原生命令")["card"]["data"]
     form = next(e for e in content["body"]["elements"] if e["tag"] == "form")
@@ -142,7 +146,7 @@ def test_more_shortcuts_use_short_option_ids_and_renamed_reset_still_confirms(ca
 
 def test_old_literal_more_command_cards_still_work(cards_context):
     store, _, settings, cards, _ = cards_context
-    content = click(cards, settings, workspace(cards_context), "常用命令")["card"]["data"]
+    content = native_workspace(cards_context)
     control = next(b for b in buttons(content) if b["text"]["content"] == "发送所选内容")
     control["text"]["content"] = "填入所选内容"
     token = control["name"].split("_")[1]

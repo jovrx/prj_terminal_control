@@ -43,11 +43,26 @@ def is_project_service(arguments, cwd, config):
 
 def stop_existing(config):
     targets = []
-    for process in psutil.process_iter(["cmdline"]):
+    parents = {}
+    current_pid = psutil.Process().pid
+    for process in psutil.process_iter(["name"]):
         try:
-            arguments = process.info["cmdline"] or []
-            if process.pid != psutil.Process().pid and _service_options(arguments) is not None:
+            if process.pid == current_pid:
+                continue
+            # Avoid expensive remote command-line reads for unrelated Windows processes.
+            name = Path(process.info["name"] or "").stem.lower()
+            if sys.platform == "win32" and not name.startswith("python") and name not in {
+                "termlooper", "terminal-agent", "termlooper-tray", "terminal-agent-tray",
+            }:
+                continue
+            try:
+                arguments = process.cmdline()
+            except psutil.AccessDenied:
+                # Unrelated interpreters from another user's session may be unreadable.
+                continue
+            if _service_options(arguments) is not None:
                 if is_project_service(arguments, process.cwd(), config):
+                    parents[process.pid] = process.ppid()
                     targets.append(process)
         except psutil.NoSuchProcess:
             continue
@@ -60,7 +75,9 @@ def stop_existing(config):
     _, alive = psutil.wait_procs(targets, timeout=15)
     if alive:
         raise RuntimeError("The previous service did not exit; no replacement was started.")
-    return len(targets)
+    # Windows venv launches the interpreter as a child of a matching redirector.
+    # Wait for both PIDs above, but count the service tree only once.
+    return sum(parent not in parents for parent in parents.values())
 
 
 def main():

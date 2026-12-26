@@ -211,7 +211,8 @@ class FeishuIngress:
             event = payload["event"]
             sender, message = event["sender"], event["message"]
             kind = message.get("message_type")
-            if sender.get("sender_type") != "user" or kind not in {"text", "image"}:
+            fleet = getattr(chat, "fleet", None) if message.get("chat_type") == "group" else None
+            if sender.get("sender_type") != "user" or (not fleet and kind not in {"text", "image"}):
                 return {"ignored": True}
             user_id, chat_id = sender["sender_id"]["open_id"], message["chat_id"]
             if chat is None:
@@ -225,9 +226,33 @@ class FeishuIngress:
                 for value in (event_id, message_id, user_id, chat_id)
             ):
                 raise EventError("invalid event identifiers", 400)
+            if fleet:
+                key = (self.settings.app_id, user_id, chat_id)
+                route = fleet.group(key)
+                if not (route and route["operators"]):
+                    prompt = fleet.queue_group_setup(self.settings, chat_id, message_id)
+                    if prompt:
+                        return prompt
+            if kind not in {"text", "image"}:
+                return {"ignored": True}
             content = json.loads(message["content"])
             if not isinstance(content, dict):
                 raise ValueError("message content must be an object")
+            if fleet:
+                if kind == "text" and not (route and route["operators"]):
+                    handled = fleet.group_binding_message(self.settings, key, message, content)
+                    if handled is not None:
+                        return handled
+                if route:
+                    return (
+                        fleet.group_message(self.settings, key, message, content, route)
+                        if kind == "text" else {"ignored": True}
+                    )
+                if (
+                    self.settings.project_group_admins
+                    and chat_id not in self.settings.allowed_chats
+                ):
+                    return {"ignored": True}
             if kind == "image":
                 if self.images is None:
                     return {"ignored": True}
@@ -311,10 +336,10 @@ class Notifier:
             raise FeishuAPIError(response)
         return data
 
-    def _post(self, url, *, operation, authenticated=False, **kwargs):
+    def _post(self, url, *, operation, authenticated=False, attempts=3, **kwargs):
         """Retry the HTTP request with the same UUID, never its originating UI action."""
         with self.request_lock:
-            for attempt in range(3):
+            for attempt in range(attempts):
                 if self.stop.is_set():
                     raise RuntimeError("Feishu delivery stopped")
                 if authenticated:
@@ -346,7 +371,7 @@ class Notifier:
                     delay = max(2**attempt, getattr(exc, "retry_after", 0))
                     if retryable_failure(exc):
                         self.next_request = max(self.next_request, time.monotonic() + delay)
-                    if not retryable_failure(exc) or attempt == 2 or delay > 30:
+                    if not retryable_failure(exc) or attempt == attempts - 1 or delay > 30:
                         raise
                     if self.wait(delay):
                         raise RuntimeError("Feishu delivery stopped") from None
@@ -360,7 +385,7 @@ class Notifier:
         finally:
             self.deferring = False
 
-    def _message(self, url, *, operation, **kwargs):
+    def _message(self, url, *, operation, valid=None, return_result=False, sent=None, **kwargs):
         item = {
             "settings": self.settings,
             "url": url,
@@ -368,19 +393,28 @@ class Notifier:
             "kwargs": deepcopy(kwargs),
             "attempts": 0,
             "next_attempt": 0,
+            "valid": valid,
+            "sent": sent,
         }
-        if self.deferring:
+        if self.deferring and not return_result:
             # Operation handlers may hold terminal or SQLite locks. Send only after
             # they return, so network latency cannot block other callbacks.
             self.pending_messages.append(item)
             return
-        self._post(url, operation=operation, authenticated=True, **kwargs)
+        if valid is None or valid():
+            result = self._post(url, operation=operation, authenticated=True, **kwargs)
+            if sent:
+                sent()
+            return result
 
     def retry_messages(self):
         if not self.pending_messages:
             return None
         item = self.pending_messages[0]
-        if item["settings"] is not self.settings or not self.settings.enabled:
+        if (
+            item["settings"] is not self.settings or not self.settings.enabled
+            or (item["valid"] is not None and not item["valid"]())
+        ):
             self.pending_messages.popleft()
             return None
         if self.clock() < item["next_attempt"]:
@@ -405,6 +439,8 @@ class Notifier:
                 self.pending_messages.popleft()
             return False
         self.pending_messages.popleft()
+        if item.get("sent"):
+            item["sent"]()
         return not self.pending_messages
 
     @staticmethod
@@ -470,7 +506,20 @@ class Notifier:
             self.token = data["tenant_access_token"]
             self.token_expiry = self.clock() + max(1, data["expire"] - 60)
 
-    def reply(self, message_id, text):
+    def bot_open_id(self):
+        with self.request_lock:
+            self._ensure_token()
+            response = self.client.get(
+                f"{API_ROOT}/bot/v3/info", headers={"Authorization": f"Bearer {self.token}"},
+            )
+            data = self._check_token_response(response)
+            bot = data.get("bot")
+            open_id = bot.get("open_id") if isinstance(bot, dict) else None
+            if not isinstance(open_id, str) or not re.fullmatch(r"ou_[\w-]{1,197}", open_id):
+                raise RuntimeError("Feishu did not return the bot open ID")
+            return open_id
+
+    def reply(self, message_id, text, *, valid=None):
         mid = quote(message_id, safe="")
         is_card = isinstance(text, dict) and "card" in text
         kind = "interactive" if is_card else "text"
@@ -478,6 +527,7 @@ class Notifier:
         self._message(
             f"{API_ROOT}/im/v1/messages/{mid}/reply",
             operation="reply_message",
+            valid=valid,
             json={
                 "msg_type": kind,
                 "content": json.dumps(content, ensure_ascii=False),
@@ -535,10 +585,13 @@ class Notifier:
                         data.extend(chunk)
                     return bytes(data)
 
-    def _send(self, chat_id, kind, content, uuid):
-        self._message(
+    def _send(self, chat_id, kind, content, uuid, *, valid=None, return_result=False, sent=None):
+        return self._message(
             f"{API_ROOT}/im/v1/messages",
             operation="send_message",
+            valid=valid,
+            return_result=return_result,
+            sent=sent,
             params={"receive_id_type": "chat_id"},
             json={
                 "receive_id": chat_id,
@@ -548,8 +601,172 @@ class Notifier:
             },
         )
 
-    def send_card(self, chat_id, content, *, uuid):
-        self._send(chat_id, "interactive", content, uuid)
+    def send_card(self, chat_id, content, *, uuid, valid=None, sent=None):
+        self._send(chat_id, "interactive", content, uuid, valid=valid, sent=sent)
+
+    def publish_group_console(self, chat_id, content, *, uuid, valid):
+        result = self._send(
+            chat_id, "interactive", content, uuid, valid=valid, return_result=True,
+        )
+        return result.get("data", {}) if result else {}
+
+    def _get(self, path):
+        with self.request_lock:
+            self._ensure_token()
+            return self._check_token_response(self.client.get(
+                f"{API_ROOT}{path}", headers={"Authorization": f"Bearer {self.token}"},
+            )).get("data", {})
+
+    @staticmethod
+    def group_message_link(chat_id, message):
+        url = message.get("message_app_link")
+        if isinstance(url, str) and url.startswith("https://applink.feishu.cn/"):
+            return url
+        position = message.get("message_position")
+        if re.fullmatch(r"[0-9]+", str(position)):
+            return (
+                "https://applink.feishu.cn/client/chat/open"
+                f"?openChatId={quote(chat_id, safe='')}&position={position}"
+            )
+        return ""
+
+    def group_console_link(self, chat_id, message):
+        link = self.group_message_link(chat_id, message)
+        if link or not message.get("message_id"):
+            return link
+        message_id = quote(message["message_id"], safe="")
+        items = self._get(f"/im/v1/messages/{message_id}").get("items") or []
+        return self.group_message_link(chat_id, items[0]) if items else ""
+
+    def update_group_console(self, message_id, panel, *, valid):
+        with self.request_lock:
+            self._ensure_token()
+            if not valid():
+                return False
+            result = self.client.patch(
+                f"{API_ROOT}/im/v1/messages/{quote(message_id, safe='')}",
+                headers={"Authorization": f"Bearer {self.token}"},
+                json={"content": json.dumps(panel, ensure_ascii=False)},
+            )
+            self._check_token_response(result)
+            return True
+
+    @staticmethod
+    def _group_menu_levels(data):
+        return (data.get("menu_tree") or {}).get("chat_menu_top_levels") or []
+
+    @staticmethod
+    def _find_project_group_menus(levels, links, previous_links=None):
+        previous_links = previous_links or links
+        terminal = management = None
+        for level in levels:
+            item = level.get("chat_menu_item") or {}
+            link = (item.get("redirect_link") or {}).get("common_url")
+            if item.get("name") in {"终端", "项目控制台"} and link in {
+                links["终端"], previous_links["终端"],
+            }:
+                terminal = level
+            if item.get("name") == "项目管理":
+                children = [child.get("chat_menu_item") or {}
+                            for child in level.get("children") or []]
+                entries = [
+                    (child.get("name"), (child.get("redirect_link") or {}).get("common_url"))
+                    for child in children
+                ]
+                if [name for name, _ in entries] == ["绑定项目", "解绑项目"] and all(
+                    url in {links[name], previous_links[name]} for name, url in entries
+                ):
+                    management = level
+        return terminal, management
+
+    def project_group_menu_ready(self, chat_id, links):
+        path = f"/im/v1/chats/{quote(chat_id, safe='')}/menu_tree"
+        levels = self._group_menu_levels(self._get(path))
+        terminal, management = self._find_project_group_menus(levels, links)
+        return bool(
+            terminal and management and levels[:2] == [terminal, management]
+            and terminal["chat_menu_item"]["name"] == "终端"
+        )
+
+    def install_group_menu(self, chat_id, links, *, valid, previous_links=None):
+        path = f"/im/v1/chats/{quote(chat_id, safe='')}/menu_tree"
+
+        def redirect(name):
+            return {"chat_menu_item": {
+                "name": name, "action_type": "REDIRECT_LINK",
+                "redirect_link": {"common_url": links[name]},
+            }}
+
+        levels = self._group_menu_levels(self._get(path))
+        terminal, management = self._find_project_group_menus(levels, links, previous_links)
+        additions = []
+        if not terminal:
+            additions.append(redirect("终端"))
+        if not management:
+            additions.append({
+                "chat_menu_item": {"name": "项目管理", "action_type": "NONE"},
+                "children": [redirect("绑定项目"), redirect("解绑项目")],
+            })
+        if len(levels) + len(additions) > 3 or not valid():
+            return False
+        if additions:
+            data = self._post(
+                f"{API_ROOT}{path}", operation="install_group_menu", authenticated=True,
+                attempts=1, json={"menu_tree": {"chat_menu_top_levels": additions}},
+            ).get("data") or {}
+            levels = self._group_menu_levels(data) or self._group_menu_levels(self._get(path))
+            terminal, management = self._find_project_group_menus(levels, links, previous_links)
+        if not terminal or not management or not valid():
+            return False
+        for entry, item, id_key in (
+            ("终端", terminal, "chat_menu_top_level_id"),
+            *((child["chat_menu_item"]["name"], child, "chat_menu_second_level_id")
+              for child in management["children"]),
+        ):
+            existing = item["chat_menu_item"]
+            updates, fields = {}, []
+            if existing["name"] != entry:
+                updates["name"] = entry
+                fields.append("NAME")
+            if (existing.get("redirect_link") or {}).get("common_url") != links[entry]:
+                updates["redirect_link"] = {"common_url": links[entry]}
+                fields.append("REDIRECT_LINK")
+            if not fields:
+                continue
+            item_id = quote(str(item[id_key]), safe="")
+            with self.request_lock:
+                self._ensure_token()
+                if not valid():
+                    return False
+                result = self.client.patch(
+                    f"{API_ROOT}{path.removesuffix('/menu_tree')}/menu_items/{item_id}",
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    json={"update_fields": fields, "chat_menu_item": updates},
+                )
+                self._check_token_response(result)
+        if levels[:2] != [terminal, management] and valid():
+            ordered = [terminal, management]
+            ordered.extend(level for level in levels if level not in ordered)
+            self._post(
+                f"{API_ROOT}{path}/sort", operation="sort_group_menu", authenticated=True,
+                json={"chat_menu_top_level_ids": [
+                    level["chat_menu_top_level_id"] for level in ordered
+                ]},
+            )
+        return True
+
+    def rename_project_group(self, chat_id, name, *, valid):
+        with self.request_lock:
+            self._ensure_token()
+            if not valid():
+                return False
+            result = self.client.put(
+                f"{API_ROOT}/im/v1/chats/{quote(chat_id, safe='')}",
+                headers={"Authorization": f"Bearer {self.token}"},
+                json={"name": name},
+            )
+            self._check_token_response(result)
+            return True
 
     def send_text(self, chat_id, text, *, uuid):
         self._send(chat_id, "text", {"text": text}, uuid)

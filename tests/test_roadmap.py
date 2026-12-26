@@ -90,7 +90,8 @@ def test_completed_planning_task_automatically_starts_autonomous_run(tmp_path):
         planning_task_id = plan["task_id"]
         with store.transaction():
             store.db.execute(
-                "UPDATE tasks SET status='COMPLETED', reserved=0, completed_at=updated_at "
+                "UPDATE tasks SET status='COMPLETED', reserved=0, completed_at=updated_at,"
+                "result_summary='TERMLOOPER: PASS' "
                 "WHERE task_id=?",
                 (planning_task_id,),
             )

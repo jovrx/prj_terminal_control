@@ -186,22 +186,19 @@ button svg,
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.5px;
-  white-space: nowrap;
 }
 .sidebar > .brand {
   padding: 22px 9px;
 }
-.brand-icon {
-  width: 36px;
+.brand-logo {
+  display: block;
+  width: 168px;
   height: 36px;
-  border-radius: 10px;
+  object-fit: contain;
+  object-position: left center;
 }
-.brand-light {
-  color: var(--brand-accent);
+:root.dark .brand-logo {
+  filter: brightness(0) invert(1);
 }
 .nav-label {
   color: var(--secondary);
@@ -1475,9 +1472,7 @@ button svg,
     padding-right: 13px;
   }
   .sidebar > .brand {
-    font-size: 17px;
     padding: 0 7px;
-    gap: 8px;
   }
   .sidebar-footer {
     margin: 0 -13px;
@@ -1524,7 +1519,9 @@ button svg,
   .sidebar > .brand {
     padding: 0;
   }
-  .sidebar > .brand > span:last-child,
+  .sidebar .brand-logo {
+    width: 36px;
+  }
   .nav-label,
   .sidebar nav > button > span,
   .sidebar-link,

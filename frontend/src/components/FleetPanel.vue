@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ElButton,
+  ElButtonGroup,
   ElDrawer,
   ElInput,
   ElMessage,
@@ -12,8 +13,9 @@ import {
 } from 'element-plus'
 import { Monitor, RefreshCw, Send, TerminalSquare } from 'lucide-vue-next'
 import { agentNames, formatTime, message, statusNames, statusTone } from '../domain'
-import type { FleetMachine, FleetTask, FleetTaskDetail, RequestApi } from '../types'
+import type { FleetMachine, FleetTask, FleetTaskDetail, RequestApi, TaskTimeRange } from '../types'
 import StatusBadge from './StatusBadge.vue'
+import TaskTimeline from './TaskTimeline.vue'
 
 const props = defineProps<{ request: RequestApi }>()
 const machines = ref<FleetMachine[]>([])
@@ -55,12 +57,17 @@ const canSubmit = computed(
 
 const records = ref<FleetTask[]>([])
 const recordMachine = ref('')
+const recordView = ref<'list' | 'timeline'>('list')
+const recordStatus = ref<FleetTask['status'] | ''>('')
+const timelineRange = ref<TaskTimeRange | null>(null)
 const recordError = ref('')
+const recordsLoading = ref(false)
 const count = ref(0)
 const page = ref(1)
-const pageSize = 15
+const pageSize = computed(() => (recordView.value === 'timeline' ? 24 : 15))
 const taskDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
 const selectedTaskId = ref('')
+const selectedNodeId = ref('')
 const detail = ref<FleetTaskDetail | null>(null)
 const detailError = ref('')
 const screenshotUrl = ref('')
@@ -95,21 +102,24 @@ watch(
   },
   { flush: 'sync' },
 )
+const recordFilters = [recordMachine, recordView, recordStatus, timelineRange] as const
 watch(
-  recordMachine,
+  recordFilters,
   () => {
     page.value = 1
+    records.value = []
+    count.value = 0
   },
   { flush: 'sync' },
 )
-watch([page, recordMachine], () => {
+watch([page, ...recordFilters], () => {
   void loadRecords()
 })
 
 function statusText(task: FleetTask) {
   if (task.status === 'PENDING') return '待派发'
   if (task.status === 'REJECTED') return '未受理'
-  if (task.status === 'CANCELLED') return '已停止跟踪'
+  if (task.status === 'CANCELLED' && task.source !== 'node') return '已停止跟踪'
   return statusNames[task.status]
 }
 
@@ -117,6 +127,7 @@ const sourceNames: Record<FleetTask['source'], string> = {
   feishu: '飞书',
   web: 'Web',
   fleet_autonomous: '自动开发',
+  node: '节点本机',
 }
 
 function tone(task: FleetTask) {
@@ -150,10 +161,18 @@ async function loadInventory() {
 async function loadRecords() {
   const generation = ++listRequest
   const params = new URLSearchParams({
-    limit: String(pageSize),
-    offset: String((page.value - 1) * pageSize),
+    limit: String(pageSize.value),
+    offset: String((page.value - 1) * pageSize.value),
   })
   if (recordMachine.value) params.set('machine_id', recordMachine.value)
+  if (recordView.value === 'timeline') {
+    if (timelineRange.value) {
+      params.set('from_time', String(timelineRange.value.start / 1000))
+      params.set('to_time', String(timelineRange.value.end / 1000))
+    }
+    if (recordStatus.value) params.set('status', recordStatus.value)
+  }
+  recordsLoading.value = true
   try {
     const result = await props.request<{ tasks: FleetTask[]; total: number }>(
       `/api/fleet/tasks?${params}`,
@@ -164,15 +183,20 @@ async function loadRecords() {
     recordError.value = ''
   } catch (error) {
     if (generation === listRequest && !disposed) recordError.value = message(error)
+  } finally {
+    if (generation === listRequest && !disposed) recordsLoading.value = false
   }
 }
 
 async function loadDetail() {
   if (!selectedTaskId.value || stopping.value) return
   const generation = ++detailRequest
-  const id = selectedTaskId.value
+  const id = encodeURIComponent(selectedTaskId.value)
+  const prefix = selectedNodeId.value
+    ? `/api/fleet/nodes/${encodeURIComponent(selectedNodeId.value)}`
+    : '/api/fleet'
   try {
-    const task = await props.request<FleetTaskDetail>(`/api/fleet/tasks/${encodeURIComponent(id)}`)
+    const task = await props.request<FleetTaskDetail>(`${prefix}/tasks/${id}`)
     if (generation !== detailRequest || disposed) return
     detail.value = task
     detailError.value = ''
@@ -202,14 +226,16 @@ function clearImage() {
 function closeTask() {
   detailRequest++
   selectedTaskId.value = ''
+  selectedNodeId.value = ''
   detail.value = null
   detailError.value = ''
   clearImage()
 }
 
-function openTask(id: string) {
+function openTask(task: FleetTask) {
   closeTask()
-  selectedTaskId.value = id
+  selectedTaskId.value = task.task_id
+  selectedNodeId.value = task.source === 'node' ? task.machine_id : ''
   void loadDetail()
 }
 
@@ -227,7 +253,7 @@ async function submit() {
     if (disposed) return
     submission.value = undefined
     instruction.value = ''
-    openTask(task.task_id)
+    openTask(task)
     recordMachine.value = ''
     page.value = 1
     await Promise.all([loadRecords(), loadInventory()])
@@ -418,27 +444,67 @@ onBeforeUnmount(() => {
     </div>
 
     <section class="panel fleet-panel">
-      <div class="section-heading fleet-heading">
+      <div class="section-heading fleet-heading fleet-records-heading">
         <h2>
-          多机任务 <span class="section-meta">{{ count }} 条记录</span>
+          多机任务 <span v-if="recordView === 'list'" class="section-meta">{{ count }} 条记录</span>
         </h2>
-        <ElSelect
-          v-model="recordMachine"
-          aria-label="按机器筛选任务"
-          placeholder="全部机器"
-          class="machine-filter"
-        >
-          <ElOption value="" label="全部机器" />
-          <ElOption
-            v-for="entry in machines"
-            :key="entry.machine_id"
-            :value="entry.machine_id"
-            :label="entry.name"
-          />
-        </ElSelect>
+        <div class="fleet-record-controls">
+          <ElSelect
+            v-model="recordMachine"
+            aria-label="按机器筛选任务"
+            placeholder="全部机器"
+            class="machine-filter"
+          >
+            <ElOption value="" label="全部机器" />
+            <ElOption
+              v-for="entry in machines"
+              :key="entry.machine_id"
+              :value="entry.machine_id"
+              :label="entry.name"
+            />
+          </ElSelect>
+          <ElSelect
+            v-if="recordView === 'timeline'"
+            v-model="recordStatus"
+            aria-label="筛选多机任务状态"
+            class="machine-filter"
+          >
+            <ElOption value="" label="全部状态" />
+            <ElOption value="PENDING" label="待派发" />
+            <ElOption value="REJECTED" label="未受理" />
+            <ElOption v-for="(label, key) in statusNames" :key="key" :value="key" :label="label" />
+          </ElSelect>
+          <ElButtonGroup aria-label="多机任务视图">
+            <ElButton
+              size="small"
+              :type="recordView === 'list' ? 'primary' : 'default'"
+              :aria-pressed="recordView === 'list'"
+              @click="recordView = 'list'"
+              >列表</ElButton
+            >
+            <ElButton
+              size="small"
+              :type="recordView === 'timeline' ? 'primary' : 'default'"
+              :aria-pressed="recordView === 'timeline'"
+              @click="recordView = 'timeline'"
+              >执行时间轴</ElButton
+            >
+          </ElButtonGroup>
+        </div>
       </div>
       <p v-if="recordError" role="alert" class="fleet-error">{{ recordError }}</p>
-      <div v-if="records.length" class="task-table-scroll">
+      <TaskTimeline
+        v-if="recordView === 'timeline'"
+        class="fleet-timeline"
+        :tasks="records"
+        :loading="recordsLoading"
+        :pagination="{ page, size: pageSize, total: count }"
+        fleet
+        @inspect="openTask"
+        @range="timelineRange = $event"
+        @page="page = $event"
+      />
+      <div v-else-if="records.length" class="task-table-scroll">
         <table class="task-table">
           <thead>
             <tr>
@@ -450,13 +516,13 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="task in records" :key="task.task_id">
+            <tr v-for="task in records" :key="`${task.source}:${task.machine_id}:${task.task_id}`">
               <td>
-                <button class="text-action task-link" @click="openTask(task.task_id)">
+                <button class="text-action task-link" @click="openTask(task)">
                   {{ task.instruction }}
                 </button>
               </td>
-              <td>{{ task.machine_name }} · {{ task.project_name }}</td>
+              <td>{{ task.machine_name }} · {{ task.project_name || '未分组' }}</td>
               <td>{{ sourceNames[task.source] }}</td>
               <td><StatusBadge :label="statusText(task)" :tone="tone(task)" /></td>
               <td>{{ taskTime(task) }}</td>
@@ -464,8 +530,8 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <p v-else-if="!refreshing && !recordError" class="fleet-muted">暂无通过网关派发的任务。</p>
-      <div v-if="count > pageSize" class="pagination-footer">
+      <p v-else-if="!refreshing && !recordError" class="fleet-muted">暂无任务记录。</p>
+      <div v-if="recordView === 'list' && count > pageSize" class="pagination-footer">
         <ElPagination
           v-model:current-page="page"
           :page-size="pageSize"
@@ -493,7 +559,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="detail-target">
           <TerminalSquare :size="17" />
-          {{ detail.machine_name }} · {{ detail.project_name }} ·
+          {{ detail.machine_name }} · {{ detail.project_name || '未分组' }} ·
           {{ detail.terminal_name || detail.terminal_id }} · {{ agentNames[detail.agent] }}
         </div>
         <section>
@@ -501,7 +567,7 @@ onBeforeUnmount(() => {
           <pre>{{ detail.instruction }}</pre>
         </section>
         <section v-if="detail.result">
-          <h3>结果</h3>
+          <h3>{{ detail.source === 'node' ? '结果摘要' : '结果' }}</h3>
           <pre>{{ detail.result }}</pre>
         </section>
         <ElButton
@@ -518,7 +584,7 @@ onBeforeUnmount(() => {
         />
         <p v-if="detail.stopping" class="fleet-muted">正在等待执行节点确认停止跟踪。</p>
         <ElButton
-          v-else-if="!detail.finished"
+          v-else-if="detail.source !== 'node' && !detail.finished"
           :loading="stopping"
           :disabled="!canStop"
           @click="stopTask"
@@ -552,6 +618,18 @@ onBeforeUnmount(() => {
 .fleet-heading {
   padding: 0;
   margin-bottom: 16px;
+}
+.fleet-records-heading,
+.fleet-record-controls {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.fleet-record-controls {
+  display: flex;
+  align-items: center;
+}
+.fleet-timeline {
+  padding: 0;
 }
 .machine-list {
   display: grid;

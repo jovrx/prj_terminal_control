@@ -33,6 +33,17 @@ development_target_branch = "" # Empty: choose master, then main.
 development_check_commands = [] # Example: [["python", "-m", "pytest", "-q"]]
 development_check_timeout = 300 # Seconds per command; Git whitespace check always runs.
 
+# Optional. Default: no automatic repairs, no automatic screenshot deletion.
+# Repair budget is per version on the scheduler (gateway for fleet plans), 0 to 5.
+autonomous_max_repairs = 0
+# screenshot_retention_days = 30  # 1..3650; runs at startup and every 24 hours
+
+# Configure only on a trusted execution machine. Replace the project ID and directory.
+# [autonomous_checks.project-0123456789ab]
+# directory = 'D:\work\example'
+# commands = [['D:\work\example\.venv\Scripts\python.exe', '-m', 'pytest', '-q']]
+# timeout_seconds = 300  # per command
+
 [fleet]
 role = "standalone" # gateway on the Feishu host, node on an execution machine
 # gateway_url = "wss://termlooper.example.com" # Node only; omit the trailing slash.
