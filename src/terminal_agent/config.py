@@ -157,16 +157,40 @@ class FleetSettings(BaseModel):
 class ProjectChecks(BaseModel):
     model_config = ConfigDict(extra="forbid")
     directory: Path
-    commands: list[list[str]] = Field(min_length=1, max_length=20, repr=False)
+    minimum_level: int = Field(default=1, ge=1, le=5, strict=True)
+    commands: list[list[str]] = Field(default_factory=list, max_length=20, repr=False)
+    test_commands: list[list[str]] = Field(default_factory=list, max_length=20, repr=False)
+    functional_commands: list[list[str]] = Field(default_factory=list, max_length=20, repr=False)
+    reviewer_terminal_id: str | None = Field(default=None, min_length=1, max_length=80)
+    reviewer_agent: Literal["codex", "claude", "deepseek"] | None = None
     timeout_seconds: int = Field(default=300, ge=1, le=3600)
+
+    def checks(self):
+        return (
+            [(3, cmd) for cmd in self.commands] + [(4, cmd) for cmd in self.test_commands]
+            + [(5, cmd) for cmd in self.functional_commands]
+        )
 
     @model_validator(mode="after")
     def validate_checks(self):
         if not self.directory.is_absolute():
             raise ValueError("验收目录必须是绝对路径")
         if any(not argv or any(not part.strip() or "\0" in part for part in argv)
-               for argv in self.commands):
+               for _, argv in self.checks()):
             raise ValueError("验收命令必须是非空参数数组")
+        if not self.commands and "minimum_level" not in self.model_fields_set:
+            raise ValueError("验收命令不能为空，请显式指定最低验收等级")
+        if not self.commands and self.minimum_level >= 3:
+            raise ValueError("L3 编译或规范检查命令不能为空；仅做 Git 验收请指定 L2")
+        if self.minimum_level >= 4 and not self.test_commands:
+            raise ValueError("L4 必须配置独立测试命令 test_commands")
+        if self.minimum_level < 4 and self.test_commands:
+            raise ValueError("使用 test_commands 时最低等级须为 L4 或更高")
+        review = (self.functional_commands, self.reviewer_terminal_id, self.reviewer_agent)
+        if self.minimum_level == 5 and not all(review):
+            raise ValueError("L5 必须配置功能检查命令、审查终端和审查 Agent")
+        if self.minimum_level < 5 and any(review):
+            raise ValueError("功能检查和独立审查需指定 L5")
         return self
 
 

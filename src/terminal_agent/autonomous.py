@@ -123,6 +123,10 @@ class AutonomousDevelopment:
 
     def _report(self, run):
         run_id = run["run_id"]
+        policy = self.store._rows(
+            "SELECT minimum_level FROM version_policies WHERE run_id=?", (run_id,),
+        )
+        run["minimum_level"] = policy[0]["minimum_level"] if policy else None
         run["steps"] = self._steps(run_id)
         run["attempts"] = attempts(self.store, run_id)
         run["dependencies"] = self._dependencies(run_id)
@@ -200,6 +204,12 @@ class AutonomousDevelopment:
                     start + max_run_minutes * 60 if max_run_minutes else None,
                 ),
             )
+            policy = self.acceptance.settings.autonomous_checks.get(project_id)
+            self.store.db.execute(
+                "INSERT INTO version_policies VALUES(?,?,?)",
+                (run_id, self.acceptance.fingerprint(policy),
+                 policy.minimum_level if policy else 1),
+            )
             # Only immutable edges to pre-existing runs: cycles cannot be introduced.
             for required in dict.fromkeys(depends_on):
                 if required == run_id or not self.store._rows(
@@ -238,6 +248,13 @@ class AutonomousDevelopment:
         if not self._target_matches(run):
             self._set_run(run_id, "WAITING_MANUAL", last_error=TARGET_CHANGED)
             return
+        policy = self.acceptance.settings.autonomous_checks.get(run["project_id"])
+        saved = self.store._rows("SELECT policy FROM version_policies WHERE run_id=?", (run_id,))
+        if saved and saved[0]["policy"] != self.acceptance.fingerprint(policy):
+            self._set_run(
+                run_id, "WAITING_MANUAL", last_error="验收配置变化，请恢复配置或重建计划。",
+            )
+            return
         if pending["step_no"] == 0:
             dependencies = self._dependencies(run_id)
             for parent in dependencies:
@@ -265,14 +282,14 @@ class AutonomousDevelopment:
             pending["instruction"],
             repair=repair_hint(self.store, pending),
         )
-        task, _ = self.store.create_task(
+        task = self.acceptance.dispatch(
             TaskRequest(
                 agent=run["agent"],
                 terminal_id=run["terminal_id"],
                 instruction=instruction,
                 timeout_seconds=run["timeout_seconds"],
             ),
-            source="autonomous",
+            source="autonomous", run_id=run_id, step_no=pending["step_no"],
         )
         now = now_iso()
         self.store.db.execute(

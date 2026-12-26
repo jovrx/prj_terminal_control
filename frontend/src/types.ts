@@ -173,6 +173,7 @@ export interface AutonomousStep {
   updated_at: string
 }
 export interface AutonomousRun {
+  minimum_level?: number | null
   run_id: string
   project_id: string
   terminal_id: string

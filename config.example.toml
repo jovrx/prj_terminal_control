@@ -45,8 +45,16 @@ autonomous_max_repairs = 0
 # Configure only on a trusted execution machine. Replace the project ID and directory.
 # [autonomous_checks.project-0123456789ab]
 # directory = 'D:\work\example'
-# commands = [['D:\work\example\.venv\Scripts\python.exe', '-m', 'pytest', '-q']]
+# commands = [['D:\work\example\.venv\Scripts\python.exe', '-m', 'ruff', 'check', 'src']]
 # timeout_seconds = 300  # per command
+# Optional cumulative levels. Without minimum_level the legacy commands still run.
+# L2+ requires a clean, non-main Git branch and a new commit for each version.
+# minimum_level = 4  # L3 uses commands above; L4 also requires test_commands
+# test_commands = [['D:\work\example\.venv\Scripts\python.exe', '-m', 'pytest', '-q']]
+# For L5 set minimum_level = 5, then also supply all three entries below:
+# functional_commands = [['D:\work\example\.venv\Scripts\python.exe', '-m', 'pytest', 'e2e']]
+# reviewer_terminal_id = 'terminal-0123456789ab'  # another terminal in the same project
+# reviewer_agent = 'claude'
 
 [fleet]
 role = "standalone" # gateway on the Feishu host, node on an execution machine

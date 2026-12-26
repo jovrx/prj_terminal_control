@@ -140,6 +140,7 @@ async function backend(
       appearance = route.request().postDataJSON()
       return route.fulfill({ json: appearance })
     }
+    if (path.endsWith('/roadmap/draft')) return route.fulfill({ body: 'null', contentType: 'application/json' })
     if (path === '/api/agents') return route.fulfill({ json: preferences.agents })
     if (path === '/api/agent-hooks/history') return route.fulfill({ json: [] })
     if (path === '/api/agent-hooks/registrations') return route.fulfill({ json: [] })
@@ -2257,6 +2258,55 @@ test('autonomous plan shows dependencies and command evidence', async ({ page })
   await expect(report).toContainText('run-impl')
   await report.locator('summary').click()
   await expect(report.getByText('#1 exit 5')).toBeVisible()
+  const delivery = '**/api/autonomous-runs/run-review/delivery'
+  await page.route(delivery, (route) =>
+    route.fulfill({
+      json: {
+        run_id: 'run-review',
+        requirement: '导出用户订单',
+        minimum_level: 5,
+        status: 'FAILED',
+        versions: [
+          {
+            step_no: 0,
+            title: '检查接口',
+            instruction: '验收订单接口',
+            status: 'RUNNING',
+            attempts: [
+              {
+                task_id: 'task-1',
+                verdict: 'FAIL',
+                minimum_level: 5,
+                evidence: '审查退回',
+                git: {
+                  branch: 'feature',
+                  base: 'abcd',
+                  head: 'cdef',
+                  files: ['orders.py'],
+                  commits: ['cdef'],
+                  file_count: 1,
+                },
+                checks: [{ number: 1, level: 4, exit_code: 0, seconds: 0.2 }],
+                review: { verdict: 'FAIL', opinion: '缺少空订单用例', task_id: 'review-1' },
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  )
+  await page.route(`${delivery}/task-1/diff`, (route) =>
+    route.fulfill({ json: { text: '+new content' } }),
+  )
+  await report.getByRole('button', { name: '交付报告' }).click({ timeout: 4000 })
+  const dialog = page.getByRole('dialog', { name: '版本交付报告' })
+  await expect(dialog).toContainText('导出用户订单')
+  await expect(dialog).toContainText('缺少空订单用例')
+  await dialog.getByRole('button', { name: '查看差异' }).click()
+  await expect(dialog).toContainText('+new content')
+  const download = page.waitForEvent('download')
+  await dialog.getByRole('button', { name: '导出 JSON' }).click()
+  expect((await download).suggestedFilename()).toBe('run-review-delivery.json')
 })
 
 test('autonomous plan schedules roadmap and allows pause while waiting', async ({ page }) => {
@@ -2286,4 +2336,69 @@ test('autonomous plan schedules roadmap and allows pause while waiting', async (
   await page.getByRole('button', { name: '定时导入计划' }).click()
   await expect.poll(() => submitted?.max_run_minutes).toBe(480)
   expect(submitted?.scheduled_at).toBe(await page.evaluate(() => new Date('2099-01-01T22:00').toISOString()))
+})
+
+test('roadmap draft waits for editing and explicit confirmation', async ({ page }) => {
+  const state = await backend(page)
+  state.projects.push({ project_id: 'draft', name: '订单服务', directory: 'C:/orders' })
+  await page.route('**/api/terminals', (route) =>
+    route.fulfill({ json: [{ ...terminal, project_id: 'draft' }] }),
+  )
+  const path = '**/api/projects/draft'
+  const plan = {
+    plan_id: 'd1',
+    agent: 'codex',
+    terminal_id: terminal.terminal_id,
+    project_id: 'draft',
+    requirement: '导出订单',
+  }
+  const step = { scope: '实现导出', risk: '中', acceptance: '格式正确', tests: '空文件' }
+  const draft = {
+    ...plan,
+    status: 'AWAITING_CONFIRMATION',
+    draft_steps: [
+      { ...step, key: 'V1', title: '查询', requires: [] },
+      { ...step, key: 'V2', title: '导出', requires: ['V1'] },
+    ],
+  }
+  await page.route(`${path}/roadmap`, (route) =>
+    route.fulfill({ json: { exists: false, steps: [] } }),
+  )
+  await page.route(`${path}/autonomous-runs`, (route) => route.fulfill({ json: [] }))
+  let requested = ''
+  await page.route(`${path}/roadmap/draft`, (route) => {
+    if (route.request().method() === 'GET')
+      return route.fulfill({ body: 'null', contentType: 'application/json' })
+    requested = route.request().postDataJSON().requirement
+    return route.fulfill({ json: { ...plan, status: 'DRAFTING' } })
+  })
+  await page.route('**/api/roadmap-plans/d1', (route) => route.fulfill({ json: draft }))
+  let submitted: { steps: { title: string }[]; max_run_minutes: number } | undefined
+  await page.route('**/api/roadmap-plans/d1/confirm', (route) => {
+    submitted = route.request().postDataJSON()
+    return route.fulfill({ json: { ...plan, status: 'RUNNING' } })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '自动开发', exact: true }).click()
+  await page.locator('.autonomous-form .el-select').first().click()
+  await page.getByRole('option', { name: '订单服务' }).click()
+  await page.getByPlaceholder('描述要实现的需求').fill('导出订单', { timeout: 5000 })
+  await page.getByRole('button', { name: '生成规划草案' }).click()
+  const editor = page.locator('.draft-editor')
+  await expect(editor).toBeVisible()
+  expect(requested).toBe('导出订单')
+  const confirm = editor.getByRole('button', { name: '确认并启动' })
+  await editor.getByRole('button', { name: '下移' }).first().click()
+  await expect(confirm).toBeDisabled()
+  await editor.getByRole('button', { name: '上移' }).last().click()
+  await editor.getByRole('button', { name: '插入版本' }).first().click()
+  await expect(editor.getByPlaceholder('版本标题')).toHaveCount(3)
+  await editor.getByRole('button', { name: '删除' }).nth(1).click()
+  await editor.getByPlaceholder('版本标题').first().fill('按客户查询')
+  await page.getByLabel('派发时长').fill('60')
+  expect(submitted).toBeUndefined()
+  await confirm.click()
+  await expect.poll(() => submitted?.steps[0]?.title).toBe('按客户查询')
+  expect(submitted?.max_run_minutes).toBe(60)
+  await expect(editor).toHaveCount(0)
 })

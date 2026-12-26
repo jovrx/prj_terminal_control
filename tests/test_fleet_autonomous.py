@@ -375,3 +375,33 @@ def test_node_without_target_stamp_retains_only_ordinary_dispatch(fleet):
         assert "target_stamp" not in frame
         (job,) = DispatchBatch.model_validate_json(frame).tasks
         assert node.execute(job).status == Status.RECEIVED
+
+
+def test_fleet_l2_pins_node_revision_without_exporting_file_names(fleet):
+    from terminal_agent.config import ProjectChecks
+    from terminal_agent.development import git
+
+    from .test_autonomous_development import finish
+    from .test_verification import commit
+
+    _, gateway, node, target, directory = fleet
+    git(directory, "init", "-b", "feature")
+    git(directory, "config", "user.name", "Test")
+    git(directory, "config", "user.email", "test@example.com")
+    commit(directory, "base")
+    node.manager.settings.autonomous_checks[target["project_id"]] = ProjectChecks(
+        directory=directory, minimum_level=2,
+    )
+    exchange(gateway, node)
+    gateway.autonomous.create(CHAT, target, "verify", steps=VERSIONS)
+    (first,) = exchange(gateway, node)
+    assert node.execute(first).status == Status.RECEIVED
+    assert node.execute(first).status == Status.RECEIVED
+    commit(directory, "first")
+    finish(node.store, first.task_id, "TERMLOOPER: PASS")
+    assert node.execute(first).status == Status.RUNNING
+    node.manager.acceptance.tick()
+    result = node.execute(first)
+    assert "L2" in result.result and "orders.py" not in result.result
+    (second,) = exchange(gateway, node, result)
+    assert second.task_id != first.task_id

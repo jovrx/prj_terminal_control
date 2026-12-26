@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElButton, ElInput, ElMessage, ElOption, ElSelect, ElTag } from 'element-plus'
 import { message } from '../domain'
+import DeliveryReport from './DeliveryReport.vue'
+import RoadmapDraftPanel from './RoadmapDraftPanel.vue'
 import type { AutonomousRun, Project, RequestApi, RoadmapPlan, RoadmapSnapshot, TaskAgent, Terminal } from '../types'
 
 const props = defineProps<{ projects: Project[]; terminals: Terminal[]; online: boolean; request: RequestApi }>()
@@ -88,7 +90,8 @@ async function loadRoadmap() {
   } finally { if (id === projectId.value) roadmapLoading.value = false }
 }
 function stepLabel(run: AutonomousRun, step: AutonomousRun['steps'][number]) {
-  if (step.status === 'COMPLETED') return '已验收'
+  if (step.status === 'COMPLETED') return step.check_status === 'PASS' ? '已验收' : '已完成 · 仅自报'
+  if (step.check_status === 'REVIEWING') return '独立审查中'
   if (step.status === 'PENDING') return '待执行'
   if (['FAILED', 'WAITING_MANUAL', 'CANCELLED'].includes(run.status)) return statusLabel(run.status)
   if (['RUNNING', 'PENDING'].includes(step.check_status || '')) return '命令验收中'
@@ -166,6 +169,11 @@ async function importRoadmap() {
   } catch (err) { ElMessage.error(message(err)) }
   finally { submitting.value = false }
 }
+function draftStarted() {
+  resetWindow()
+  dependsOn.value = []
+  void loadRuns()
+}
 async function start() {
   if (!projectId.value || !terminalId.value || steps.some((step) => !step.title.trim() || !step.instruction.trim())) { ElMessage.warning('请选择项目和终端，并填写每个版本的标题与需求'); return }
   submitting.value = true
@@ -189,7 +197,7 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
   <div class="autonomous-layout">
     <section class="panel autonomous-builder">
       <div class="section-heading"><h2>启动连续版本开发</h2><span class="section-meta">共用当前终端会话</span></div>
-      <p class="autonomous-help">可以让当前可见终端中的 Agent 生成项目路线图并自动启动，也可以读取已有 ROADMAP.md 后导入；每版末行需为 TERMLOOPER: PASS，已配置的本机检查也必须通过。未配置检查时仅依据 Agent 声明。</p>
+      <p class="autonomous-help">可先确认规划草案，也可直接执行路线图或手动计划。每版末行需为 TERMLOOPER: PASS，已配置的本机检查也必须通过。未配置检查时仅依据 Agent 声明。</p>
       <div class="autonomous-form">
         <label>项目<ElSelect v-model="projectId" placeholder="选择项目"><ElOption v-for="project in projects" :key="project.project_id" :label="project.name" :value="project.project_id" /></ElSelect></label>
         <label>终端<ElSelect v-model="terminalId" placeholder="选择项目终端" :disabled="!projectId"><ElOption v-for="terminal in availableTerminals" :key="terminal.terminal_id" :label="terminal.display_name || terminal.title" :value="terminal.terminal_id" /></ElSelect></label>
@@ -199,7 +207,16 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
         <label>定时启动（本地时间）<ElInput v-model="scheduledAt" type="datetime-local" /></label>
         <label>派发时长（分钟）<ElInput v-model="maxMinutes" type="number" min="1" max="10080" placeholder="不限" /></label>
       </div>
-      <small class="autonomous-help">留空立即启动。仅适用于导入和手动计划；到期不再派发新版本，不中断当前任务。</small>
+      <small class="autonomous-help">留空立即启动、不限时。到期只停止派发新版本，不中断当前任务。</small>
+      <label v-if="predecessors.length" class="autonomous-help">前置计划（仅草案和手动计划，全部验收后启动，不自动合并）
+        <ElSelect v-model="dependsOn" multiple collapse-tags :multiple-limit="20" placeholder="选择同项目的前置计划">
+          <ElOption v-for="prior in predecessors" :key="prior.run_id" :value="prior.run_id"
+            :label="`${prior.steps[0]?.title} · ${prior.agent} · ${statusLabel(prior.status)} · ${prior.run_id}`" />
+        </ElSelect>
+      </label>
+      <RoadmapDraftPanel :key="projectId" :project-id="projectId" :terminal-id="terminalId"
+        :agent="agent" :online="online" :request="request" :scheduled-at="scheduledAt" :max-minutes="maxMinutes" :dispatch-window="dispatchWindow"
+        :predecessors="dependsOn" @started="draftStarted" />
       <div class="roadmap-source">
         <div class="section-heading"><div><h3>从 ROADMAP.md 规划并执行</h3><small v-if="selectedProject">{{ selectedProject.directory }}/ROADMAP.md</small></div><ElButton text :loading="roadmapLoading" :disabled="!projectId" @click="loadRoadmap">读取 ROADMAP</ElButton></div>
         <div class="roadmap-actions">
@@ -214,12 +231,6 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
         <ol v-else class="roadmap-preview"><li v-for="step in roadmapSteps" :key="step.title"><span>{{ step.title }}</span><small>{{ step.status === 'IN_PROGRESS' ? '开发中' : '待开发' }}</small></li></ol>
       </div>
       <div class="manual-divider"><span>或手动输入版本</span></div>
-      <label v-if="predecessors.length" class="autonomous-help">前置计划（可选，全部验收后启动，不自动合并）
-        <ElSelect v-model="dependsOn" multiple collapse-tags :multiple-limit="20" placeholder="选择同项目的前置计划">
-          <ElOption v-for="prior in predecessors" :key="prior.run_id" :value="prior.run_id"
-            :label="`${prior.steps[0]?.title} · ${prior.agent} · ${statusLabel(prior.status)} · ${prior.run_id}`" />
-        </ElSelect>
-      </label>
       <div class="autonomous-steps">
         <div v-for="(step, index) in steps" :key="index" class="autonomous-step-editor">
           <div class="step-heading"><strong>版本 {{ index + 1 }}</strong><button v-if="steps.length > 1" class="text-action" @click="removeStep(index)">删除</button></div>
@@ -234,6 +245,7 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
       <div v-if="!runs.length" class="empty-state"><h3>还没有连续开发计划</h3><p>创建计划后，系统会自动按版本顺序推进。</p></div>
       <article v-for="run in runs" :key="run.run_id" class="autonomous-run-card">
         <div class="run-header"><div><strong>{{ runLabel(run) }}</strong><small>{{ run.agent }} · {{ run.run_id }}</small></div><ElTag :type="run.status === 'COMPLETED' ? 'success' : run.status === 'FAILED' ? 'danger' : run.status === 'WAITING_MANUAL' ? 'warning' : 'info'">{{ runLabel(run) }}</ElTag></div>
+        <small v-if="run.minimum_level">最低验收等级 L{{ run.minimum_level }}</small>
         <small v-if="run.scheduled_at">计划启动：{{ new Date(run.scheduled_at * 1000).toLocaleString() }}</small>
         <small v-if="run.dispatch_until">派发截止：{{ new Date(run.dispatch_until * 1000).toLocaleString() }}</small>
         <small v-for="parent in run.dependencies" :key="parent.run_id">
@@ -249,7 +261,7 @@ async function operate(run: AutonomousRun, action: 'pause' | 'resume' | 'cancel'
             <pre>{{ attempt.evidence }}</pre>
           </div>
         </details>
-        <div class="run-actions"><ElButton v-if="run.status === 'RUNNING' || run.waiting_task" size="small" @click="operate(run, 'pause')">暂停后续版本</ElButton><ElButton v-if="['PAUSED', 'FAILED', 'WAITING_MANUAL'].includes(run.status)" size="small" type="primary" @click="operate(run, 'resume')">恢复并继续</ElButton><ElButton v-if="!['COMPLETED', 'CANCELLED'].includes(run.status)" size="small" type="danger" plain @click="operate(run, 'cancel')">取消计划</ElButton></div>
+        <div class="run-actions"><DeliveryReport :run-id="run.run_id" :request="request" /><ElButton v-if="run.status === 'RUNNING' || run.waiting_task" size="small" @click="operate(run, 'pause')">暂停后续版本</ElButton><ElButton v-if="['PAUSED', 'FAILED', 'WAITING_MANUAL'].includes(run.status)" size="small" type="primary" @click="operate(run, 'resume')">恢复并继续</ElButton><ElButton v-if="!['COMPLETED', 'CANCELLED'].includes(run.status)" size="small" type="danger" plain @click="operate(run, 'cancel')">取消计划</ElButton></div>
       </article>
     </section>
   </div>

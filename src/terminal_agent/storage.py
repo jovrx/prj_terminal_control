@@ -1058,7 +1058,8 @@ class Store:
             terminal = self.get_terminal(request.terminal_id)
             if self._rows(
                 "SELECT 1 FROM version_checks c JOIN tasks t USING(task_id) "
-                "WHERE t.terminal_id=? AND c.status IN ('PENDING','RUNNING','CANCELLING')",
+                "WHERE t.terminal_id=? AND c.status IN "
+                "('PENDING','RUNNING','CANCELLING','REVIEWING')",
                 (request.terminal_id,),
             ):
                 raise Conflict("终端正在验收，请稍后再发送任务。")

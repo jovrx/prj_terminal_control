@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
+from . import delivery
 from .appearance import Appearance, public_appearance
 from .channel_api import channel_router
 from .channel_runtime import ChannelService
@@ -41,6 +42,7 @@ from .projects import (
     normalize_directory,
 )
 from .roadmap import RoadmapError, read_roadmap
+from .roadmap_draft import DraftStep
 from .scheduler import run_worker
 from .service import Manager
 from .storage import Conflict, NotFound, Store
@@ -110,6 +112,15 @@ class RoadmapPlanCreate(BaseModel):
     agent: Literal["codex", "claude", "deepseek"]
     version_count: int = Field(default=10, ge=1, le=100)
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+
+
+class RoadmapDraftCreate(RoadmapPlanCreate):
+    requirement: str = Field(min_length=1, max_length=500)
+
+
+class RoadmapDraftConfirm(DispatchWindow):
+    steps: list[DraftStep] = Field(min_length=1, max_length=100)
+    depends_on: list[str] = Field(default_factory=list, max_length=20)
 
 
 class RoadmapRunCreate(DispatchWindow):
@@ -506,6 +517,35 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.get("/api/projects/{project_id}/roadmap/draft", dependencies=protected)
+    def pending_roadmap_draft(project_id: str):
+        with store.lock:
+            store.get_project(project_id)
+            return manager.roadmap.pending_draft(project_id)
+
+    @app.post("/api/projects/{project_id}/roadmap/draft", status_code=201, dependencies=protected)
+    def draft_project_roadmap(project_id: str, body: RoadmapDraftCreate):
+        try:
+            with manager.lock:
+                return manager.roadmap.create(project_id, **body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/roadmap-plans/{plan_id}/confirm", status_code=201, dependencies=protected)
+    def confirm_roadmap_draft(plan_id: str, body: RoadmapDraftConfirm):
+        try:
+            with manager.lock:
+                return manager.roadmap.confirm(
+                    plan_id, body.steps, depends_on=body.depends_on, **body.window(),
+                )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/roadmap-plans/{plan_id}/discard", dependencies=protected)
+    def discard_roadmap_draft(plan_id: str):
+        with manager.lock:
+            return manager.roadmap.discard(plan_id)
+
     @app.get("/api/roadmap-plans/{plan_id}", dependencies=protected)
     def roadmap_plan(plan_id: str):
         return manager.roadmap.detail(plan_id)
@@ -558,6 +598,14 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.get("/api/autonomous-runs/{run_id}", dependencies=protected)
     def autonomous_run(run_id: str):
         return manager.autonomous.detail(run_id)
+
+    @app.get("/api/autonomous-runs/{run_id}/delivery", dependencies=protected)
+    def delivery_report(run_id: str):
+        return delivery.report(manager, run_id)
+
+    @app.get("/api/autonomous-runs/{run_id}/delivery/{task_id}/diff", dependencies=protected)
+    def delivery_diff(run_id: str, task_id: str):
+        return delivery.patch(store, run_id, task_id)
 
     @app.post("/api/autonomous-runs/{run_id}/pause", dependencies=protected)
     def pause_autonomous_run(run_id: str):

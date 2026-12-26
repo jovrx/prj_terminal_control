@@ -414,7 +414,17 @@ class ExecutionNode:
                     raise Conflict("目标终端与所选项目已变化，请重新选择。") from None
                 if blocked := self.chat.submit_block_reason(terminal, job.agent):
                     raise Conflict(blocked) from None
-                task, _ = self.store.create_task(request, source=source)
+                if job.autonomous:
+                    task = self.manager.acceptance.dispatch(request, source)
+                else:
+                    task, _ = self.store.create_task(request, source=source)
+            if job.autonomous and self.store._rows(
+                "SELECT 1 FROM version_evidence WHERE task_id=? AND minimum_level>=2",
+                (job.task_id,),
+            ):
+                request.instruction = self.manager.acceptance.with_commit_notice(
+                    request.instruction,
+                )
             if (task["terminal_id"], task["agent"], task["instruction"], task["source"]) != (
                 request.terminal_id, request.agent, request.instruction, source,
             ):

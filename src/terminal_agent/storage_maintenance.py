@@ -112,7 +112,7 @@ def prune_screenshots(store, cutoff, *, automatic=False):
             " AND NOT EXISTS (SELECT 1 FROM feishu_task_routes r WHERE r.task_id=t.task_id "
             "AND r.last_status!=t.status)"
             " AND NOT EXISTS (SELECT 1 FROM version_checks c WHERE c.task_id=t.task_id "
-            "AND c.status IN ('PENDING','RUNNING','CANCELLING'))"
+            "AND c.status IN ('PENDING','RUNNING','CANCELLING','REVIEWING'))"
         )
     last_id = ""
     while True:

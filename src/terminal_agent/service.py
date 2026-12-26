@@ -1242,6 +1242,11 @@ class Manager:
                 task_id, Status.NEEDS_MANUAL_CHECK, "终端项目或工作区已变化，已阻止输入。"
             )
             return
+        if not self.acceptance.ready_for_input(task):
+            self.store.transition(
+                task_id, Status.NEEDS_MANUAL_CHECK, "验收策略、分支或提交已变化，已阻止输入。"
+            )
+            return
         self.store.transition(task_id, Status.READY, "requested agent is ready")
         self.store.transition(
             task_id, Status.SENDING, "input attempt started; never automatically retry"

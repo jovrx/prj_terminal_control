@@ -501,3 +501,117 @@ def test_runtime_reports_only_blocker_counts(client):
     response = session.get("/api/diagnostics/runtime", headers=AUTH)
     assert response.json()["manual_blockers"] == {"context": 1, "quota": 0, "auth": 0}
     assert "secret" not in response.text and "private task" not in response.text
+
+
+@pytest.fixture
+def roadmap_draft(client, tmp_path):
+    session, store, manager = client
+    project = store.create_project("Draft", str(tmp_path), str(tmp_path))
+    terminal = store.list_terminals()[0]["terminal_id"]
+    store.assign_project(terminal, project["project_id"])
+    endpoint = f"/api/projects/{project['project_id']}/roadmap/draft"
+    body = {
+        "terminal_id": terminal, "agent": "codex", "version_count": 2, "requirement": "导出订单",
+    }
+    response = session.post(endpoint, headers=AUTH, json=body)
+    assert response.status_code == 201, response.text
+    plan = response.json()
+    assert plan["status"] == "DRAFTING"
+    path = tmp_path / f"ROADMAP.{plan['plan_id']}.md"
+    instruction = store.get_task(plan["task_id"])["instruction"]
+    assert path.name in instruction and "导出订单" in instruction
+    path.write_text(
+        "## V1 查询\n风险：中\n前置：无\n开发内容：查询订单\n验收标准：分页\n测试要求：空数据\n"
+        "## V2 导出\n风险：高\n前置：V1\n开发内容：导出\n验收标准：CSV\n测试要求：编码\n",
+        encoding="utf-8",
+    )
+
+    def finish(verdict="PASS"):
+        with store.transaction():
+            store.db.execute(
+                "UPDATE tasks SET status='COMPLETED',reserved=0,completed_at=updated_at,"
+                "result_summary=? WHERE task_id=?", (f"TERMLOOPER: {verdict}", plan["task_id"]),
+            )
+        manager.tick()
+        return session.get(f"/api/roadmap-plans/{plan['plan_id']}", headers=AUTH).json()
+
+    return endpoint, plan, path, finish
+
+
+def test_roadmap_draft_requires_confirmation_and_freezes_steps(client, roadmap_draft):
+    session, store, manager = client
+    endpoint, plan, path, finish = roadmap_draft
+    url = f"/api/roadmap-plans/{plan['plan_id']}/confirm"
+    draft = finish()
+    assert draft["status"] == "AWAITING_CONFIRMATION" and not draft["run_id"]
+    path.unlink()
+    manager.tick()
+    restored = session.get(endpoint, headers=AUTH).json()
+    assert restored["requirement"] == "导出订单"
+    first, second = restored["draft_steps"]
+    assert second["requires"] == ["V1"] and second["risk"] == "高"
+    for steps in ([second, first], [second], [first, first], [dict(first, tests=" ")]):
+        assert session.post(url, headers=AUTH, json={"steps": steps}).status_code == 422
+    assert not manager.autonomous.list()
+    assert len(store._rows("SELECT task_id FROM tasks")) == 1
+    edited = dict(first, title="按客户查询", acceptance="只返回本人的订单")
+    payload = {"steps": [edited, second], "scheduled_at": "2099-01-01T02:00:00Z",
+               "max_run_minutes": 90}
+    result = session.post(url, headers=AUTH, json=payload)
+    assert result.status_code == 201, result.text
+    run = result.json()["run"]
+    assert run["max_run_minutes"] == 90 and not run["steps"][0]["task_id"]
+    delivery = session.get(f"/api/autonomous-runs/{run['run_id']}/delivery", headers=AUTH)
+    assert delivery.json()["requirement"] == "导出订单"
+    assert delivery.json()["versions"][0]["attempts"] == []
+    assert run["steps"][0]["title"] == "V1 按客户查询"
+    assert "只返回本人的订单" in run["steps"][0]["instruction"]
+    assert "前置：V1" in run["steps"][1]["instruction"]
+    assert session.post(url, headers=AUTH, json=payload).status_code == 409
+    assert session.get(endpoint, headers=AUTH).json() is None
+    assert len(manager.autonomous.list()) == 1
+
+
+def test_roadmap_draft_target_change_blocks_confirmation_and_allows_discard(client, roadmap_draft):
+    session, store, manager = client
+    _, plan, _, finish = roadmap_draft
+    base = f"/api/roadmap-plans/{plan['plan_id']}"
+    steps = finish()["draft_steps"]
+    store.assign_project(plan["terminal_id"], None)
+    response = session.post(f"{base}/confirm", headers=AUTH, json={"steps": steps})
+    assert response.status_code == 409
+    assert session.post(f"{base}/discard", headers=AUTH).json()["status"] == "CANCELLED"
+    assert not manager.autonomous.list()
+
+
+@pytest.mark.parametrize("verdict", ["FAIL", "PASS"])
+def test_roadmap_draft_rejects_failed_or_incomplete_plan(client, roadmap_draft, verdict):
+    _, _, manager = client
+    _, _, path, finish = roadmap_draft
+    if verdict == "PASS":
+        path.write_text("## V1 不完整\n没有验收标准", encoding="utf-8")
+    draft = finish(verdict)
+    assert draft["status"] == "FAILED" and draft["last_error"]
+    assert not manager.autonomous.list()
+
+
+def test_confirmed_draft_runs_in_edited_order_and_stops_on_failure(client, roadmap_draft):
+    from .test_autonomous_development import finish as complete
+
+    session, store, manager = client
+    endpoint, plan, _, finish = roadmap_draft
+    first, second = finish()["draft_steps"]
+    duplicate = {"terminal_id": plan["terminal_id"], "agent": "codex", "requirement": "覆盖"}
+    assert session.post(endpoint, headers=AUTH, json=duplicate).status_code == 409
+    url = f"/api/roadmap-plans/{plan['plan_id']}/confirm"
+    steps = [dict(second, requires=[]), dict(first, requires=["V2"])]
+    assert session.post(url, json={"steps": steps}).status_code == 401
+    result = session.post(url, headers=AUTH, json={"steps": steps})
+    assert result.status_code == 201, result.text
+    run = result.json()["run"]
+    assert [s["title"] for s in run["steps"]] == ["V2 导出", "V1 查询"]
+    task = store.get_task(run["steps"][0]["task_id"])
+    assert "测试要求：编码" in task["instruction"]
+    complete(store, task["task_id"], "TERMLOOPER: FAIL")
+    manager.autonomous.reconcile()
+    assert not manager.autonomous.detail(run["run_id"])["steps"][1]["task_id"]

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .acceptance import REPORT, task_verdict
+from .acceptance import REPORT, task_checkout, task_verdict
 from .models import STOPPED, Status, TaskRequest, now_iso
+from .roadmap_draft import draft_instruction, execution_steps, parse_draft
 from .storage import Conflict, NotFound
 
 MAX_STEPS = 100
@@ -170,11 +173,16 @@ def initialize_automation(store):
         );
         CREATE INDEX IF NOT EXISTS roadmap_plans_project
             ON roadmap_plans(project_id, updated_at);
+        CREATE TABLE IF NOT EXISTS roadmap_drafts (
+            plan_id TEXT PRIMARY KEY REFERENCES roadmap_plans(plan_id) ON DELETE CASCADE,
+            requirement TEXT NOT NULL,
+            steps_json TEXT NOT NULL DEFAULT '[]'
+        );
     """)
 
 
 class RoadmapAutomation:
-    """Turn a completed roadmap-planning task into a sequential autonomous run."""
+    """Finish planning by saving a reviewable draft or starting a legacy automatic run."""
 
     def __init__(self, store, autonomous):
         self.store = store
@@ -190,6 +198,10 @@ class RoadmapAutomation:
 
     def detail(self, plan_id):
         plan = self._plan(plan_id)
+        draft = self.store._rows("SELECT * FROM roadmap_drafts WHERE plan_id=?", (plan_id,))
+        if draft:
+            plan["requirement"] = draft[0]["requirement"]
+            plan["draft_steps"] = json.loads(draft[0]["steps_json"])
         plan["task"] = self.store.get_task(plan["task_id"])
         if plan["run_id"]:
             plan["run"] = self.autonomous.detail(plan["run_id"])
@@ -197,21 +209,41 @@ class RoadmapAutomation:
             plan["run"] = None
         return plan
 
-    def create(self, project_id, terminal_id, agent, version_count=10, timeout_seconds=None):
-        project = self.store.get_project(project_id)
-        terminal = self.store.get_terminal(terminal_id)
-        if terminal["project_id"] != project_id:
-            raise Conflict("终端不属于指定项目")
+    def pending_draft(self, project_id):
+        rows = self.store._rows(
+            "SELECT plan_id FROM roadmap_plans WHERE project_id=? "
+            "AND status IN ('DRAFTING','AWAITING_CONFIRMATION')", (project_id,),
+        )
+        return self.detail(rows[0]["plan_id"]) if rows else None
+
+    def create(
+        self, project_id, terminal_id, agent, version_count=10, timeout_seconds=None,
+        *, requirement=None,
+    ):
         if agent not in {"codex", "claude", "deepseek"}:
             raise ValueError("agent must be codex, claude or deepseek")
         plan_id = "roadmap-" + uuid.uuid4().hex[:12]
         now = now_iso()
         with self.store.transaction():
+            project = self.store.get_project(project_id)
+            terminal = self.store.get_terminal(terminal_id)
+            if (
+                terminal["project_id"] != project_id
+                or project["machine_id"] != self.store.machine_id
+            ):
+                raise Conflict("终端不属于指定本机项目")
+            if requirement is not None:
+                TaskRequest.safe_text(requirement)
+                if self.pending_draft(project_id):
+                    raise Conflict("该项目已有生成中或待确认的规划草案。")
+                instruction = draft_instruction(plan_id, requirement, version_count)
+            else:
+                instruction = planning_instruction(version_count)
             task, _ = self.store.create_task(
                 TaskRequest(
                     agent=agent,
                     terminal_id=terminal_id,
-                    instruction=planning_instruction(version_count),
+                    instruction=instruction,
                     timeout_seconds=timeout_seconds,
                 ),
                 source="roadmap",
@@ -228,11 +260,36 @@ class RoadmapAutomation:
                     task["task_id"],
                     version_count,
                     timeout_seconds,
-                    "PLANNING",
+                    "DRAFTING" if requirement is not None else "PLANNING",
                     now,
                     now,
                 ),
             )
+            if requirement is not None:
+                self.store.db.execute(
+                    "INSERT INTO roadmap_drafts(plan_id,requirement) VALUES(?,?)",
+                    (plan_id, requirement),
+                )
+        return self.detail(plan_id)
+
+    def _awaiting_confirmation(self, plan_id):
+        plan = self._plan(plan_id)
+        if plan["status"] != "AWAITING_CONFIRMATION" or plan["run_id"]:
+            raise Conflict("规划草案不在待确认状态，请刷新。")
+        return plan
+
+    def discard(self, plan_id):
+        with self.store.transaction():
+            self._awaiting_confirmation(plan_id)
+            self._set_plan(plan_id, "CANCELLED")
+        return self.detail(plan_id)
+
+    def confirm(self, plan_id, steps, **window):
+        with self.store.transaction():
+            plan = self._awaiting_confirmation(plan_id)
+            task = self.store.get_task(plan["task_id"])
+            self._check_target(plan, task)
+            self._start(plan, execution_steps(steps), **window)
         return self.detail(plan_id)
 
     def _set_plan(self, plan_id, status, *, run_id=None, last_error=None):
@@ -247,30 +304,49 @@ class RoadmapAutomation:
             (*fields.values(), plan_id),
         )
 
-    def _start_from_completed_task(self, plan, task):
+    def _check_target(self, plan, task):
         terminal = self.store.get_terminal(plan["terminal_id"])
         if not self.store.task_target_matches(task, terminal):
             raise Conflict("规划期间终端绑定或项目目录已变化。")
-        project = self.store.get_project(plan["project_id"])
-        roadmap = read_roadmap(project["directory"])
-        # A restart must not leave a successfully created run attached to a PLANNING row.
+
+    def _start(self, plan, steps, **window):
+        run = self.autonomous.create(
+            plan["project_id"], plan["terminal_id"], plan["agent"], steps,
+            plan["timeout_seconds"], **window,
+        )
+        self._set_plan(plan["plan_id"], "RUNNING", run_id=run["run_id"], last_error="")
+
+    def _finish_planning(self, plan, task):
+        self._check_target(plan, task)
+        directory = Path(self.store.get_project(plan["project_id"])["directory"])
+        plan_id = plan["plan_id"]
+        if plan["status"] == "DRAFTING":
+            checkout = task_checkout(self.store, task, directory.resolve(strict=True))
+            path = checkout / f"ROADMAP.{plan_id}.md"
+            if path.is_symlink():
+                raise RoadmapError("规划草案不能是符号链接。")
+            sections = parse_roadmap(path)
+            steps = parse_draft(sections, plan["version_count"])
+        else:
+            steps = read_roadmap(directory)["steps"]
         with self.store.transaction():
-            terminal = self.store.get_terminal(plan["terminal_id"])
-            if not self.store.task_target_matches(task, terminal):
-                raise Conflict("规划期间终端绑定或项目目录已变化。")
-            run = self.autonomous.create(
-                plan["project_id"], plan["terminal_id"], plan["agent"], roadmap["steps"],
-                plan["timeout_seconds"],
-            )
-            self._set_plan(plan["plan_id"], "RUNNING", run_id=run["run_id"], last_error="")
+            self._check_target(plan, task)
+            if plan["status"] == "DRAFTING":
+                self.store.db.execute(
+                    "UPDATE roadmap_drafts SET steps_json=? WHERE plan_id=?",
+                    (json.dumps(steps, ensure_ascii=False), plan_id),
+                )
+                self._set_plan(plan_id, "AWAITING_CONFIRMATION")
+            else:
+                self._start(plan, steps)
 
     def reconcile(self):
         for plan in self.store._rows(
-            "SELECT * FROM roadmap_plans WHERE status='PLANNING' OR "
+            "SELECT * FROM roadmap_plans WHERE status IN ('PLANNING','DRAFTING') OR "
             "(run_id IS NOT NULL AND status NOT IN ('COMPLETED','CANCELLED')) "
             "ORDER BY created_at"
         ):
-            if plan["status"] == "PLANNING":
+            if plan["status"] in {"PLANNING", "DRAFTING"}:
                 task = self.store.get_task(plan["task_id"])
                 if task["status"] not in STOPPED:
                     continue
@@ -278,13 +354,15 @@ class RoadmapAutomation:
                     try:
                         if task_verdict(self.store, task) != "PASS":
                             raise RoadmapError("规划结果未确认通过，未启动版本。")
-                        self._start_from_completed_task(plan, task)
-                    except (Conflict, NotFound, OSError, RoadmapError, ValueError) as exc:
+                        self._finish_planning(plan, task)
+                    except (
+                        Conflict, NotFound, OSError, ValueError, subprocess.SubprocessError,
+                    ) as exc:
                         with self.store.transaction():
                             self._set_plan(
                                 plan["plan_id"],
                                 "FAILED",
-                                last_error=f"无法根据 ROADMAP.md 自动启动：{exc}",
+                                last_error=f"路线图规划失败：{exc}",
                             )
                     continue
                 status = "WAITING_MANUAL" if task["status"] in {

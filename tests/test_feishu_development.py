@@ -648,3 +648,28 @@ def test_manual_checkout_before_send_blocks_automatic_input(cards_context, manag
     task = store.get_task(run["steps"][0]["task_id"])
     assert not manager.backend.sent
     assert task["status"] == "NEEDS_MANUAL_CHECK" and "工作区" in task["error"]
+
+
+def test_draft_uses_planning_checkout_not_main_project(cards_context, managed):
+    from terminal_agent.roadmap_draft import DraftStep
+
+    from .test_autonomous_development import finish
+
+    manager, workspace, root = managed
+    store, terminal_id, *_ = cards_context
+    plan = manager.roadmap.create(
+        workspace["project_id"], terminal_id, "codex", 1, requirement="查询订单",
+    )
+    name = f"ROADMAP.{plan['plan_id']}.md"
+    content = "## V1 查询\n风险：低\n前置：无\n开发内容：查询\n验收标准：分页\n测试要求：空数据"
+    (Path(workspace["path"]) / name).write_text(content, encoding="utf-8")
+    (root / name).write_text(content.replace("查询", "其他需求"), encoding="utf-8")
+    finish(store, plan["task_id"], "TERMLOOPER: PASS")
+    manager.roadmap.reconcile()
+    draft = manager.roadmap.pending_draft(workspace["project_id"])
+    step = DraftStep(**draft["draft_steps"][0])
+    assert step.title == "查询"
+    git(workspace["path"], "switch", "-c", "unrelated")
+    with pytest.raises(Conflict):
+        manager.roadmap.confirm(plan["plan_id"], [step])
+    assert not manager.autonomous.list()
