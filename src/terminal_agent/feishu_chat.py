@@ -11,7 +11,7 @@ from datetime import datetime
 from pydantic import ValidationError
 
 from .agent_discovery import AGENTS as SUPPORTED_AGENTS
-from .detector import DRAFT_REASON
+from .detector import DRAFT_REASON, UNKNOWN_CODEX_FOOTER
 from .feishu import EventError, FeishuBusy
 from .models import TaskRequest
 from .storage import Conflict, NotFound
@@ -81,6 +81,11 @@ class FeishuChat:
                 "终端空闲后再点击「查看状态」。"
             )
         if terminal.get("agent") == "unknown":
+            if terminal.get("reason") == UNKNOWN_CODEX_FOOTER:
+                return (
+                    "无法识别 Codex 状态栏格式。请展开窗口后在「终端管理」重新识别；"
+                    "若仍失败，请检查执行机器上的 TermLooper 版本。"
+                )
             return "尚未识别终端中的 Agent，请确认受支持的 Agent 已启动且输入区可见。"
         if terminal.get("agent") != agent:
             return "终端中的 Agent 已变化，请重新选择终端。"

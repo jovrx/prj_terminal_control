@@ -45,6 +45,7 @@ BATCH_SIZE = 16
 MAX_FRAME = 2_000_000
 MAX_SCREENSHOT = 1_200_000
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+TERMINAL_HEADER = "x-termlooper-terminal-controls"
 CONTROLS_HEADER = "x-termlooper-task-controls"
 ROADMAP_HEADER = "x-termlooper-fleet-roadmap"
 ACCEPTANCE_HEADER = "x-termlooper-acceptance"
@@ -55,7 +56,7 @@ GROUP_RESULTS_HEADER = "x-termlooper-group-results"
 TASK_HISTORY_HEADER = "x-termlooper-task-history"
 TASK_TIMING_HEADER = "x-termlooper-task-timing"
 TASK_HISTORY_LIMIT = 100
-PROJECT_ASSIGNMENT_TIMEOUT = 45
+CONTROL_TIMEOUT = 45
 
 
 class FleetMessage(BaseModel):
@@ -88,6 +89,9 @@ class Terminal(FleetMessage):
     name: str = Field(min_length=1, max_length=160)
     agent: Agent
     ready: bool
+    # None denotes an older peer without terminal management support.
+    block_reason: str | None = Field(default=None, max_length=300)
+    reservation: str | None = Field(default=None, max_length=128)
 
 
 class TaskUpdate(TaskTiming):
@@ -127,7 +131,24 @@ class ProjectAssignmentResult(FleetMessage):
     error: str = Field(default="", max_length=250)
 
 
+class TerminalControl(FleetMessage):
+    request_id: uuid.UUID
+    project_id: str = Field(min_length=1, max_length=80)
+    terminal_id: str = Field(min_length=1, max_length=80)
+    expires: float
+    # A rescan never changes a reservation. Release must name the exact fleet task.
+    release_task_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    actor: str = Field(min_length=1, max_length=700)
+    group_scoped: bool = False
+
+
+class ControlResult(FleetMessage):
+    request_id: uuid.UUID
+    error: str = Field(default="", max_length=250)
+
+
 class Snapshot(FleetMessage):
+    terminal_control: ControlResult | None = None
     name: str = Field(min_length=1, max_length=100)
     projects: list[Project] = Field(max_length=500)
     terminals: list[Terminal] = Field(max_length=1000)
@@ -169,6 +190,7 @@ class Dispatch(FleetMessage):
 
 
 class DispatchBatch(FleetMessage):
+    terminal_control: TerminalControl | None = None
     tasks: list[Dispatch] = Field(max_length=BATCH_SIZE)
     project_assignment: ProjectAssignmentRequest | None = None
 
@@ -204,7 +226,9 @@ class ExecutionNode:
             for task in self.store.list_tasks(limit=TASK_HISTORY_LIMIT, local_only=True)
         ])
 
-    def snapshot(self, updates, *, project_activity=True, project_assignment=False):
+    def snapshot(
+        self, updates, *, project_activity=True, project_assignment=False, terminal_controls=True,
+    ):
         with self.store.lock:
             if project_activity:
                 projects = [Project(**p) for p in self.store.fleet_projects_by_activity()]
@@ -222,7 +246,9 @@ class ExecutionNode:
                     project_id=t["project_id"],
                     name=(t["display_name"] or t["title"] or t["terminal_id"])[:160],
                     agent=t["agent"],
-                    ready=not self.chat.submit_block_reason(t, t["agent"]),
+                    ready=not (reason := self.chat.submit_block_reason(t, t["agent"])),
+                    block_reason=reason if terminal_controls else None,
+                    reservation=t["current_task_id"] if terminal_controls else None,
                 )
                 for t in present
                 if t["visible"] and t["project_id"] in project_ids
@@ -233,6 +259,46 @@ class ExecutionNode:
                 project_assignment and any(t["visible"] and not t["project_id"] for t in present)
             ),
         )
+
+    def terminal_control(self, request, *, guard):
+        result = ControlResult(request_id=request.request_id)
+        try:
+            with self.manager.lock:
+                with self.store.lock:
+                    if time.time() >= request.expires or not guard():
+                        raise Conflict("请求已过期或授权已变化，请重新打开终端。")
+                    terminal = self.store.get_terminal(request.terminal_id)
+                    if (
+                        not terminal["present"] or not terminal["visible"]
+                        or terminal["project_id"] != request.project_id
+                        or self.store.get_project(request.project_id)["machine_id"]
+                        != self.store.machine_id
+                    ):
+                        raise Conflict("项目或终端已变化，请重新选择。")
+                    if task_id := request.release_task_id:
+                        task = self.store.get_task(task_id)
+                        source = FLEET_GROUP_SOURCE if request.group_scoped else "fleet"
+                        if (
+                            task["source"] != source or not task["reserved"]
+                            or task["terminal_id"] != request.terminal_id
+                            or task["task_project_id"] != request.project_id
+                        ):
+                            raise Conflict("占用任务已变化，请刷新后重新确认。")
+                        self.manager.force_release(
+                            task_id, request.terminal_id,
+                            f"Feishu fleet force release; {request.actor}; tracking stopped; "
+                            "terminal not interrupted",
+                        )
+                        return result
+                self.manager.rescan(request.terminal_id)
+        except Conflict as exc:
+            result.error = str(exc)[:250]
+        except NotFound:
+            result.error = "项目、终端或任务已变化，请重新选择。"
+        except Exception as exc:
+            log.warning("Terminal control failed (%s)", type(exc).__name__)
+            result.error = "无法确认操作结果，请刷新终端状态。"
+        return result
 
     def project_assignment(self, request, *, guard=None):
         def valid():
@@ -387,12 +453,12 @@ class ExecutionNode:
             return None
 
     def run(self, config, stop):
-        with ThreadPoolExecutor(max_workers=1) as assignments:
-            self._run(config, stop, assignments)
+        with ThreadPoolExecutor(max_workers=1) as control_worker:
+            self._run(config, stop, control_worker)
 
-    def _run(self, config, stop, assignments):
+    def _run(self, config, stop, control_worker):
         updates = []
-        assignment = None
+        pending = None
         while not stop.is_set():
             try:
                 with connect(
@@ -401,6 +467,7 @@ class ExecutionNode:
                         "Authorization": f"Bearer {config.node_token}",
                         "X-TermLooper-Node": self.store.machine_id,
                         CONTROLS_HEADER: "1",
+                        TERMINAL_HEADER: "1",
                         ROADMAP_HEADER: "1",
                         ACCEPTANCE_HEADER: "1",
                         PROJECT_GROUPS_HEADER: "1",
@@ -412,6 +479,7 @@ class ExecutionNode:
                     },
                     open_timeout=5, close_timeout=2, max_size=MAX_FRAME,
                 ) as socket:
+                    terminal_controls = socket.response.headers.get(TERMINAL_HEADER) == "1"
                     controls = socket.response.headers.get(CONTROLS_HEADER) == "1"
                     roadmap = socket.response.headers.get(ROADMAP_HEADER) == "1"
                     activity = socket.response.headers.get(PROJECT_ACTIVITY_HEADER) == "1"
@@ -433,22 +501,33 @@ class ExecutionNode:
                             })
                             for report in updates
                         ]
-                        assignment_result = (
-                            assignment.result()
-                            if assignment_enabled and assignment is not None and assignment.done()
+                        control_result = (
+                            pending.result()
+                            if pending is not None and pending.done()
                             else None
                         )
                         snapshot = self.snapshot(
                             reports, project_activity=activity,
                             project_assignment=assignment_enabled,
+                            terminal_controls=terminal_controls,
                         )
-                        snapshot.project_assignment = assignment_result
+                        if terminal_controls and isinstance(control_result, ControlResult):
+                            snapshot.terminal_control = control_result
+                        if assignment_enabled and isinstance(
+                            control_result, ProjectAssignmentResult,
+                        ):
+                            snapshot.project_assignment = control_result
                         socket.send(snapshot.model_dump_json(exclude_defaults=True))
                         batch = DispatchBatch.model_validate_json(socket.recv(timeout=10))
-                        if assignment_result is not None:
-                            assignment = None
-                        if assignment_enabled and batch.project_assignment:
-                            assignment = assignments.submit(
+                        if control_result is not None:
+                            pending = None
+                        if terminal_controls and batch.terminal_control:
+                            pending = control_worker.submit(
+                                self.terminal_control, batch.terminal_control,
+                                guard=lambda: not stop.is_set(),
+                            )
+                        elif assignment_enabled and batch.project_assignment:
+                            pending = control_worker.submit(
                                 self.project_assignment, batch.project_assignment,
                                 guard=lambda: not stop.is_set(),
                             )
@@ -490,7 +569,7 @@ class FleetGateway:
         self.store, self.node, self.credentials, self.clock = store, node, credentials, clock
         self.groups = ProjectGroups(store)
         self.snapshots = {}
-        self.project_assignments = {}
+        self.pending_controls = {}
         self.connections = set()
         with store.lock:
             store.db.executescript("""
@@ -596,28 +675,47 @@ class FleetGateway:
 
     def request_project_assignment(self, machine_id, project_id, *, guard, candidate=None):
         local = machine_id == self.store.machine_id
-        lifetime = 120 if local else PROJECT_ASSIGNMENT_TIMEOUT
+        lifetime = 120 if local else CONTROL_TIMEOUT
         request = ProjectAssignmentRequest(
             request_id=uuid.uuid4(), project_id=project_id, candidate=candidate,
             expires=time.time() + lifetime,
         )
         if local:
             return self.node.project_assignment(request, guard=guard)
+        return self._remote_control(machine_id, request, guard)
+
+    def request_terminal_control(self, key, target, release_task_id, *, guard):
+        machine_id = target["machine_id"]
+        request = TerminalControl(
+            request_id=uuid.uuid4(), project_id=target["project_id"],
+            terminal_id=target["terminal_id"], release_task_id=release_task_id,
+            expires=time.time() + CONTROL_TIMEOUT,
+            actor=f"app={key[0]}; user={key[1]}; chat={key[2]}",
+            group_scoped=bool(target.get("group_route_id")),
+        )
+        if machine_id == self.store.machine_id:
+            return self.node.terminal_control(request, guard=guard)
+        return self._remote_control(machine_id, request, guard)
+
+    def _remote_control(self, machine_id, request, guard):
         result = Future()
         with self.store.lock:
-            self.target(machine_id, project_id)
-            if not self.project_assignment_supported(machine_id):
+            self.target(machine_id, request.project_id)
+            if (
+                isinstance(request, ProjectAssignmentRequest)
+                and not self.project_assignment_supported(machine_id)
+            ):
                 raise Conflict("请先更新目标机器的执行节点。")
-            if machine_id in self.project_assignments:
-                raise Conflict("目标机器正在处理项目归属，请稍后重试。")
-            self.project_assignments[machine_id] = request, guard, result
+            if machine_id in self.pending_controls:
+                raise Conflict("目标机器正在处理其他操作，请稍后重试。")
+            self.pending_controls[machine_id] = request, guard, result
         try:
-            return result.result(timeout=lifetime)
+            return result.result(timeout=CONTROL_TIMEOUT)
         except TimeoutError:
-            raise Conflict("目标机器未及时返回项目归属结果，请刷新后重试。") from None
+            raise Conflict("目标机器未及时返回操作结果，请先刷新状态。") from None
         finally:
             with self.store.lock:
-                self.project_assignments.pop(machine_id, None)
+                self.pending_controls.pop(machine_id, None)
 
     def inventory(self):
         local = self.node.snapshot([])
@@ -668,32 +766,40 @@ class FleetGateway:
 
     def exchange(
         self, machine_id, snapshot, *, task_controls=False, roadmap=False, project_groups=False,
-        project_assignment=False, acceptance=False,
+        project_assignment=False, acceptance=False, terminal_controls=False,
     ):
         with self.store.transaction():
             if machine_id != self.store.machine_id:
                 self.snapshots[machine_id] = (
                     time.monotonic(),
-                    snapshot.model_copy(update={"tasks": [], "project_assignment": None}),
+                    snapshot.model_copy(update={
+                        "tasks": [], "project_assignment": None, "terminal_control": None,
+                    }),
                     task_controls, roadmap, project_groups, project_assignment, acceptance,
                 )
                 self.store.register_machine(machine_id, snapshot.name)
             self.update_tasks(machine_id, snapshot.tasks)
             self.expire()
             self.autonomous.reconcile(machine_id)
-            if project_assignment and (pending := self.project_assignments.get(machine_id)):
+            if pending := self.pending_controls.get(machine_id):
                 request, guard, result = pending
-                report = snapshot.project_assignment
-                if report and report.request_id == request.request_id and result.running():
+                terminal = isinstance(request, TerminalControl)
+                supported = terminal_controls if terminal else project_assignment
+                report = snapshot.terminal_control if terminal else snapshot.project_assignment
+                if not supported and not result.done():
+                    result.set_exception(Conflict("目标节点未启用此操作，请更新节点后重试。"))
+                elif report and report.request_id == request.request_id and result.running():
                     result.set_result(report)
                 elif result.running():
-                    # The directory probe holds the node's manager lock. Keep heartbeats flowing.
+                    # Node operations may hold the manager lock. Keep heartbeats flowing.
                     return DispatchBatch(tasks=[])
                 elif not result.done():
                     if guard() and time.time() < request.expires:
                         result.set_running_or_notify_cancel()
+                        if terminal:
+                            return DispatchBatch(tasks=[], terminal_control=request)
                         return DispatchBatch(tasks=[], project_assignment=request)
-                    result.set_exception(Conflict("项目群绑定已变化或请求已过期，请重新打开。"))
+                    result.set_exception(Conflict("授权已变化或请求已过期，请重新打开。"))
             rows = self.store._rows(
                 "SELECT t.task_id,project_id,terminal_id,agent,instruction,expires,roadmap_mode,"
                 "group_scoped,(source='fleet_autonomous' AND roadmap_mode='') AS autonomous,"
@@ -801,6 +907,9 @@ class FleetGateway:
                 websocket.headers.get(PROJECT_ASSIGNMENT_HEADER) == "1" and project_groups
             )
             headers = [(CONTROLS_HEADER.encode(), b"1")] if task_controls else []
+            terminal_controls = websocket.headers.get(TERMINAL_HEADER) == "1" and task_controls
+            if terminal_controls:
+                headers.append((TERMINAL_HEADER.encode(), b"1"))
             if acceptance:
                 headers.append((ACCEPTANCE_HEADER.encode(), b"1"))
             if roadmap:
@@ -840,6 +949,7 @@ class FleetGateway:
                     self.exchange, machine_id, snapshot, task_controls=task_controls,
                     roadmap=roadmap, project_groups=project_groups,
                     project_assignment=project_assignment, acceptance=acceptance,
+                    terminal_controls=terminal_controls,
                 )
                 await websocket.send_text(batch.model_dump_json(exclude_defaults=True))
         except WebSocketDisconnect:
@@ -1077,7 +1187,7 @@ class FleetGateway:
     def owned_task(self, key, task_id):
         rows = self.store._rows(
             "SELECT t.task_id,t.machine_id,t.project_id,t.machine_name,t.project_name,"
-            "t.group_scoped,t.sent,t.finished,"
+            "t.terminal_id,t.group_scoped,t.sent,t.finished,"
             "s.task_id IS NOT NULL AS stopping FROM fleet_tasks t "
             "LEFT JOIN fleet_stop_requests s USING(task_id) "
             "WHERE source='feishu' AND app_id=? AND user_id=? AND chat_id=? "

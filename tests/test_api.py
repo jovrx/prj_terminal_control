@@ -434,3 +434,17 @@ def test_auto_retention_is_opt_in_and_preserves_pending_delivery(client):
     assert run_retention(store, manager.settings)["count"] == 1
     assert store.task_screenshot("pending") == b"png"
     assert store.get_task("done")["screenshot_status"] == "pruned"
+
+
+def test_runtime_diagnostics_count_unknown_codex_footer_without_text(client):
+    from terminal_agent.models import Screen
+
+    session, store, manager = client
+    tid = store.list_terminals()[0]["terminal_id"]
+    screen = Screen(text="› Ask Codex to do anything\nGPT-7 future effort · private-path")
+    store.observation(tid, manager.detector.detect(screen))
+    result = session.get("/api/diagnostics/runtime", headers=AUTH)
+    assert "private-path" not in result.text
+    assert result.json()["terminal_detection"] == {
+        "visible": 1, "unknown_agent": 1, "unrecognized_codex_footer": 1,
+    }

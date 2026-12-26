@@ -596,6 +596,7 @@ def test_force_release_rolls_back_if_history_fails(cards_context, monkeypatch):
     [
         ({"screen_state": "busy"}, "正在执行"),
         ({"agent": "unknown", "screen_state": "unknown", "confidence": 0.1}, "未识别"),
+        ({"agent": "unknown", "reason": "unrecognized Codex status footer"}, "状态栏"),
         ({"updated_at": "invalid-time"}, "采样"),
         ({"confidence": 0.5}, "置信度"),
         ({"screen_state": "approval"}, "确认"),
@@ -608,7 +609,7 @@ def test_submit_block_reason_names_actual_condition(cards_context, changes, expe
     assert not cards.chat._can_submit(terminal, terminal["agent"])
 
 
-def test_busy_workspace_without_reservation_offers_rescan_instead_of_release(cards_context):
+def test_busy_workspace_without_reservation_offers_rescan_and_disabled_release(cards_context):
     store, target, settings, cards, outgoing = cards_context
     store.observation(target, Observation(Agent.CODEX, ScreenState.BUSY, 0.95, "running"))
     listing = panel(cards, settings, outgoing)
@@ -616,7 +617,8 @@ def test_busy_workspace_without_reservation_offers_rescan_instead_of_release(car
     controls = {item["text"]["content"]: item for item in buttons(selected)}
     assert controls["发送任务"]["disabled"]
     assert "重新识别" in controls
-    assert "强制释放占用" not in controls
+    assert controls["强制释放占用"]["disabled"]
+    assert "没有任务占用" in str(selected)
 
 
 def test_workspace_screenshot_is_independent_of_task_form(cards_context):
@@ -2029,3 +2031,18 @@ def test_single_screen_restore_failure_reports_manual_recovery(cards_context):
             SimpleNamespace(history_screenshot=capture),
         )
     assert "手动回到底部" in messages[0]
+
+
+def test_release_from_stale_workspace_does_not_offer_new_task(cards_context):
+    from terminal_agent.models import TaskRequest
+
+    store, tid, settings, cards, outgoing = cards_context
+    request = TaskRequest(terminal_id=tid, agent="codex", instruction="test")
+    first, _ = store.create_task(request)
+    listing = panel(cards, settings, outgoing)
+    workspace = click(cards, settings, listing, "选择此终端")["card"]["data"]
+    store.force_release(first["task_id"], tid, "fixture")
+    second, _ = store.create_task(request)
+    rejected = click(cards, settings, workspace, "强制释放占用")
+    assert rejected["toast"]["type"] == "error" and "card" not in rejected
+    assert store.get_task(second["task_id"])["reserved"]

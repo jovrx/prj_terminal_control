@@ -12,6 +12,7 @@ from .command_catalog import input_kind, shortcut_catalog
 from .feishu import FeishuAPIError, FeishuBusy
 from .feishu_autonomous import FeishuAutonomousControls, autonomous_form_card, autonomous_menu
 from .feishu_cards import (
+    NO_TASK,
     TASK_HINTS,
     TASK_STATES,
     actions,
@@ -20,6 +21,7 @@ from .feishu_cards import (
     collapsed,
     completed_result_card,
     plain,
+    release_controls,
     response,
     row,
     shortcut_controls,
@@ -711,6 +713,7 @@ class FeishuFleetControls:
             button("查看状态", token, "fleet_task_status"),
             button("新任务", token, "fleet_new_task", type="primary_filled"),
         ))
+        elements.append(row(button("终端管理", token, "fleet_manage_terminal")))
         return card("任务状态", elements)
 
     def group_task_status(self, task, token, *, image_upload_failed=False):
@@ -752,6 +755,7 @@ class FeishuFleetControls:
             elements.append(row(text_result))
         if task["finished"]:
             elements.append(row(new_task))
+        elements.append(row(button("终端管理", token, "fleet_manage_terminal")))
         return card("任务状态", elements)
 
     def group_task_result(self, key, task_id, token):
@@ -968,6 +972,134 @@ class FeishuFleetControls:
             "terminal_id": terminal_id, "agent": agent,
         })
 
+    def release_reason(self, key, target, terminal):
+        if terminal.block_reason is None:
+            return "请升级目标执行节点并启用终端管理协议。"
+        if not terminal.reservation:
+            return NO_TASK
+        try:
+            task = self.gateway.owned_task(key, terminal.reservation)
+            if (
+                task["task_id"] == terminal.reservation
+                and all(task[k] == target[k] for k in ("machine_id", "project_id", "terminal_id"))
+                and bool(task["group_scoped"]) == bool(self.group(key))
+            ):
+                return ""
+        except Conflict:
+            pass
+        return "只能释放本人在此会话提交的任务。其他占用请在原会话或执行机器处理。"
+
+    def terminal_action(self, settings, key, context, operation, token, event_id):
+        confirm = operation == "fleet_confirm_release"
+        if context["kind"] != ("fleet_release" if confirm else "fleet_workspace"):
+            raise Conflict("请重新打开终端并确认操作。")
+        if not self.gateway.feishu_authorized(key, context):
+            raise Conflict("项目授权已变化，请重新打开终端。")
+        machine, project, terminal = self.gateway.target(
+            context["machine_id"], context["project_id"], context["terminal_id"],
+            require_ready=False,
+        )
+        if terminal.block_reason is None:
+            raise Conflict("请升级目标执行节点并启用终端管理协议。")
+        if operation != "fleet_rescan":
+            if why := self.release_reason(key, context, terminal):
+                raise Conflict(why)
+            if context.get("release_task_id") != terminal.reservation:
+                raise Conflict("占用任务已变化，请刷新后重新确认。")
+            if not confirm:
+                target = {field: context[field] for field in TARGET}
+                confirmation = self.context(
+                    settings, key, kind="fleet_release", release_task_id=terminal.reservation,
+                    **target,
+                )
+                return response("请核对任务和终端", card("确认强制释放", [
+                    text_block(f"机器：{machine}\n项目：{project.name}\n终端：{terminal.name}"
+                               f"\n任务：{terminal.reservation}"),
+                    text_block("停止跟踪并解除占用，不会中断终端执行。仍忙时不能发送新任务。"),
+                    row(
+                        button(
+                            "确认强制释放", confirmation, "fleet_confirm_release", type="danger",
+                        ),
+                        button("返回终端", token, "fleet_workspace"),
+                    ),
+                ], "orange"))
+        if not isinstance(event_id, str) or not 1 <= len(event_id) <= 200:
+            raise ValueError("invalid event id")
+        self.cards.send(settings, "", {
+            "fleet_terminal_control": token, "request_id": event_id,
+            "queued_at": self.cards.clock(),
+        })
+        return response("已请求强制释放，稍后发送最新状态。" if confirm else "已请求重新识别。")
+
+    def deliver_terminal_control(self, settings, payload, notifier):
+        token = payload["fleet_terminal_control"]
+        context = self.store.feishu_card(token, self.cards.clock())
+        if not context or context["app_id"] != settings.app_id:
+            return
+        key = tuple(context[k] for k in OWNER)
+        release = context["kind"] == "fleet_release"
+        task_id = context.get("release_task_id") if release else None
+        if not task_id and context["kind"] != "fleet_workspace":
+            return
+
+        def valid():
+            if not self.store.feishu_card(token, self.cards.clock()):
+                return False
+            if route := context.get("group_route_id"):
+                return self.group_reply_allowed(key, route) and self.gateway.feishu_authorized(
+                    key, context,
+                )
+            return (
+                self.private_enabled and not self.group(key) and self.gateway.feishu_authorized(key)
+            )
+
+        def authorized():
+            if not valid() or not 0 <= self.cards.clock() - payload["queued_at"] <= 120:
+                return False
+            if release:
+                try:
+                    _, _, terminal = self.gateway.target(
+                        context["machine_id"], context["project_id"], context["terminal_id"],
+                        require_ready=False,
+                    )
+                except Conflict:
+                    return False
+                return terminal.reservation == task_id and not self.release_reason(
+                    key, context, terminal,
+                )
+            return True
+
+        claim = f"fleet-control:{settings.app_id}:{token if release else payload['request_id']}"
+        if not valid() or not self.store.claim_capture_request(claim, self.cards.clock()):
+            return
+        try:
+            result = self.gateway.request_terminal_control(key, context, task_id, guard=authorized)
+            if result.error:
+                raise Conflict(result.error)
+            with self.store.lock:
+                if not valid():
+                    return
+                panel = self.current_workspace(settings, key, context)
+                if release:
+                    panel["body"]["elements"].insert(0, text_block(
+                        f"任务 {task_id[:8]} 的占用已解除，终端执行未中断。"
+                    ))
+        except Conflict as exc:
+            panel = card("终端管理", [text_block(str(exc))], "orange")
+        if valid():
+            notifier.send_card(key[2], panel, uuid=claim, valid=valid)
+
+    def current_workspace(self, settings, key, context):
+        target = {field: context[field] for field in TARGET}
+        _, _, current = self.gateway.target(
+            target["machine_id"], target["project_id"], target["terminal_id"], require_ready=False,
+        )
+        target["agent"] = current.agent
+        return self.workspace(
+            settings, key, target, draft=context.get("draft", ""),
+            submission=context.get("submission"),
+        )
+
     def workspace(
         self, settings, key, target, *, draft="", category="favorites", menu="closed",
         submission=None, catalog=None,
@@ -989,8 +1121,11 @@ class FeishuFleetControls:
                 ]
                 for category, items in source.items()
             }
+        disabled_reason = self.release_reason(key, target, terminal)
         token = self.context(
-            settings, key, kind="fleet_workspace", catalog=catalog, category=category, menu=menu,
+            settings, key, kind="fleet_workspace",
+            release_task_id=None if disabled_reason else terminal.reservation,
+            catalog=catalog, category=category, menu=menu,
             draft=draft, submission=submission or secrets.token_hex(16), **target,
         )
         auto_token = self.context(settings, key, kind="fleet_autonomous_target", **target)
@@ -1000,6 +1135,11 @@ class FeishuFleetControls:
         summary = [text_block(
             f"{terminal_summary(project.name, terminal.name, terminal.agent)} · {admission}"
         )]
+        if not terminal.ready:
+            reason = terminal.block_reason or "旧版节点未提供原因，请更新节点后重新识别。"
+            if terminal.reservation and disabled_reason:
+                reason = "其他任务仍占用此窗口。" + disabled_reason
+            summary.append(text_block(f"发送限制：{reason}"))
         if group:
             summary.append(text_block(f"本群已绑定项目 · {name}", muted=True))
         if not local_group:
@@ -1013,7 +1153,11 @@ class FeishuFleetControls:
         form_controls.extend(shortcut_controls(
             token, catalog, category, menu, available=terminal.ready, prefix="fleet_",
         ))
-        management = [row(button("切换终端", token, "fleet_terminals", page=0))]
+        management = [row(
+            button("切换终端", token, "fleet_terminals", page=0),
+            button("重新识别", token, "fleet_rescan", disabled=terminal.block_reason is None),
+        )]
+        management.extend(release_controls(token, "fleet_release", disabled_reason))
         if group:
             management.append(self.project_suggestions.control(token, target["machine_id"]))
         else:
@@ -1040,6 +1184,8 @@ class FeishuFleetControls:
         else:
             self.guard(key)
         kind = context["kind"]
+        if operation in {"fleet_rescan", "fleet_release", "fleet_confirm_release"}:
+            return self.terminal_action(settings, key, context, operation, token, event_id)
         if group:
             suggestion = self.project_suggestions.action(
                 settings, context, operation, value, token, event_id,
@@ -1096,9 +1242,11 @@ class FeishuFleetControls:
                     "group_task_image": token, "request_id": event_id,
                 })
                 return response("已请求截图，结果将发送到本群。")
-            if operation == "fleet_new_task":
+            if operation in {"fleet_new_task", "fleet_manage_terminal"}:
                 self.gateway.owned_task(key, task_id)
                 task = self.gateway.console_task(task_id)
+                if operation == "fleet_manage_terminal":
+                    return response("已打开当前终端", self.current_workspace(settings, key, task))
                 target = {field: task[field] for field in TARGET}
                 return response("请填写任务", self.workspace(settings, key, target))
         if kind in {

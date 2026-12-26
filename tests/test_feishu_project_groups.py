@@ -1042,3 +1042,125 @@ def test_deferred_card_ack_only_after_success(groups, monkeypatch):
     assert not sent
     notifier.retry_messages()
     assert sent == [True]
+
+
+def test_local_group_rescan_unknown_and_no_release_without_reservation(groups, monkeypatch):
+    from terminal_agent.models import Observation, ScreenState
+
+    _, runtime, gateway, _, _, _, _ = groups
+    tid = gateway.store.list_terminals()[0]["terminal_id"]
+    gateway.store.observation(tid, Observation(Agent.UNKNOWN, ScreenState.UNKNOWN, 0.1, "unknown"))
+    panel = open_group(runtime, GROUP_A, 824)
+    assert "尚未识别" in str(panel)
+    controls = {item["text"]["content"]: item for item in buttons(panel)}
+    assert controls["强制释放占用"]["disabled"] and controls["发送任务"]["disabled"]
+    assert press(runtime, GROUP_A, panel, "强制释放占用")["toast"]["type"] == "error"
+    delivered = []
+    monkeypatch.setattr(runtime.manager, "backend", FakeWindows("OpenAI Codex v1\n›"))
+    monkeypatch.setattr(runtime.notifier, "send_card", lambda chat, panel, *, uuid, valid:
+                        delivered.append(panel) if valid() else None)
+    assert press(runtime, GROUP_A, panel, "重新识别")["toast"]["type"] == "success"
+    runtime.flush()
+    assert "可发送任务" in str(delivered[0])
+    assert gateway.store.list_tasks() == []
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_group_release_confirmed_owned_task_only(groups, monkeypatch, revoke):
+    client, runtime, gateway, _, _, _, _ = groups
+    panel = open_group(runtime, GROUP_A, 830)
+    status = press(runtime, GROUP_A, panel, "发送任务", form="test")["card"]["data"]
+    gateway.local_tick()
+    task = gateway.store.list_tasks()[0]
+    panel = press(runtime, GROUP_A, status, "终端管理")["card"]["data"]
+    assert "仍占用" in str(panel)
+    confirmation = press(runtime, GROUP_A, panel, "强制释放占用")["card"]["data"]
+    assert task["task_id"][:8] in str(confirmation)
+    rejected = press(runtime, GROUP_A, confirmation, "确认强制释放", user="ou_other")
+    assert rejected["toast"]["type"] == "error"
+    assert press(runtime, GROUP_A, confirmation, "确认强制释放")["toast"]["type"] == "success"
+    assert gateway.store.get_task(task["task_id"])["reserved"]
+    if revoke:
+        assert client.delete(f"{URL}/{GROUP_A}", headers=ADMIN).is_success
+    monkeypatch.setattr(runtime.notifier, "send_card", lambda *a, **kw: None)
+    runtime.flush()
+    assert bool(gateway.store.get_task(task["task_id"])["reserved"]) == revoke
+    assert bool(gateway.store._rows(
+        "SELECT 1 FROM audit WHERE task_id=? AND action='reservation_force_released'",
+        (task["task_id"],),
+    )) != revoke
+
+
+def test_group_cannot_release_other_channel_reservation(groups):
+    _, runtime, gateway, _, _, _, _ = groups
+    tid = gateway.store.list_terminals()[0]["terminal_id"]
+    task, _ = gateway.store.create_task(
+        TaskRequest(terminal_id=tid, agent="codex", instruction="x")
+    )
+    panel = open_group(runtime, GROUP_A, 833)
+    assert task["task_id"][:8] not in str(panel)
+    assert next(b for b in buttons(panel) if b["text"]["content"] == "强制释放占用")["disabled"]
+    assert press(runtime, GROUP_A, panel, "强制释放占用")["toast"]["type"] == "error"
+    assert gateway.store.get_task(task["task_id"])["reserved"]
+
+
+def test_remote_private_terminal_control_negotiation_and_release(groups, monkeypatch):
+    from terminal_agent.machine_fleet import TERMINAL_HEADER, DispatchBatch
+
+    client, runtime, gateway, node, _, remote, tid = groups
+    gateway.store.bind_feishu(*CHAT)
+    fleet = runtime.chat.fleet
+    key = ("dev-b", remote["project_id"], tid, "codex")
+    old = node.snapshot([], terminal_controls=False)
+    assert "block_reason" not in old.model_dump_json(exclude_defaults=True)
+    gateway.exchange("dev-b", old)
+    panel = fleet.select_terminal(runtime.settings, CHAT, *key)
+    assert next(b for b in buttons(panel) if b["text"]["content"] == "重新识别")["disabled"]
+    assert press(runtime, CHAT[2], panel, "重新识别")["toast"]["type"] == "error"
+    delivered = []
+    monkeypatch.setattr(runtime.notifier, "send_card", lambda chat, panel, *, uuid, valid:
+                        delivered.append(panel) if valid() else None)
+    with client.websocket_connect(SOCKET_PATH, headers={
+        "X-TermLooper-Node": "dev-b", "Authorization": f"Bearer {NODE_TOKEN}",
+        CONTROLS_HEADER: "1", TERMINAL_HEADER: "1",
+    }) as socket, ThreadPoolExecutor(max_workers=1) as worker:
+        assert (TERMINAL_HEADER.encode(), b"1") in socket.extra_headers
+
+        def exchange(*reports, result=None):
+            snapshot = node.snapshot(list(reports))
+            snapshot.terminal_control = result
+            socket.send_text(snapshot.model_dump_json(exclude_defaults=True))
+            return DispatchBatch.model_validate_json(socket.receive_text())
+
+        def process(task_id=None):
+            pending = worker.submit(runtime._deliver_reply, *runtime.replies.get_nowait())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if request := exchange().terminal_control:
+                    assert request.terminal_id == tid and request.release_task_id == task_id
+                    assert not exchange().terminal_control
+                    result = node.terminal_control(request, guard=lambda: True)
+                    assert not result.error
+                    batch = exchange(result=result)
+                    pending.result(timeout=5)
+                    return batch
+                time.sleep(0.01)
+            pytest.fail("No terminal control received")
+
+        exchange()
+        panel = fleet.select_terminal(runtime.settings, CHAT, *key)
+        assert press(runtime, CHAT[2], panel, "重新识别")["toast"]["type"] == "success"
+        process()
+        assert "可发送任务" in str(delivered[-1])
+        press(runtime, CHAT[2], delivered[-1], "发送任务", form="test")
+        job, = exchange().tasks
+        exchange(node.execute(job))
+        panel = fleet.select_terminal(runtime.settings, CHAT, *key)
+        confirmation = press(runtime, CHAT[2], panel, "强制释放占用")["card"]["data"]
+        press(runtime, CHAT[2], confirmation, "确认强制释放")
+        assert node.store.get_task(job.task_id)["reserved"]
+        batch = process(job.task_id)
+        assert not node.store.get_task(job.task_id)["reserved"]
+        assert "占用已解除" in str(delivered[-1])
+        exchange(node.execute(batch.tasks[0]))
+        assert gateway.console_task(job.task_id)["status"] == "CANCELLED"

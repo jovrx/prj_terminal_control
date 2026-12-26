@@ -39,7 +39,8 @@ PERSISTENT_CARD_KINDS = {
     "group_setup",
 }
 CONFIRMATION_CARD_KINDS = {
-    "release", "clear_confirmation", "unbind_confirmation", "group_unbind_confirmation",
+    "release", "fleet_release", "clear_confirmation", "unbind_confirmation",
+    "group_unbind_confirmation",
     "close_terminal_confirmation", "recover_close_confirmation", "fleet_stop_confirmation",
 }
 QUEUED_CARD_KINDS = {
@@ -260,6 +261,18 @@ def task_entry(
         instruction_input("任务内容", placeholder, default),
         form_button(label, token, operation, type="primary_filled", disabled=disabled),
     ]
+
+
+NO_TASK = "当前没有任务占用。重新识别只刷新状态，不会中断终端执行。"
+
+
+def release_controls(token, operation, disabled_reason):
+    controls = [row(button(
+        "强制释放占用", token, operation, type="danger", disabled=bool(disabled_reason),
+    ))]
+    if disabled_reason:
+        controls.append(text_block(disabled_reason, muted=True))
+    return controls
 
 
 def terminal_workspace(summary, form_controls, controls):
@@ -499,8 +512,7 @@ class FeishuCards:
         # Closing protection and recovery must remain visible outside the collapsed area.
         if not self.store.closing_terminal(target["terminal_id"]):
             controls.extend(self.terminal_controls.close_controls(target, token))
-        if can_release:
-            controls.append(row(button("强制释放占用", token, "force_release", type="danger")))
+        controls.extend(release_controls(token, "force_release", "" if can_release else NO_TASK))
         return collapsed("终端管理", controls)
 
     def _details(self, target, *, task=None):
@@ -881,6 +893,7 @@ class FeishuCards:
             agent=target["agent"],
             task_id=task_id,
             follow_up_task_id=current_task_id if follow_up else "",
+            release_task_id=current_task_id,
             quick_tasks=quick_tasks,
             shortcut_catalog=catalog,
             shortcut_category=category,
@@ -1162,6 +1175,7 @@ class FeishuCards:
             if isinstance(operation, str) and operation.startswith("fleet_") and self.chat.fleet:
                 return self.chat.fleet.action(
                     settings, context, operation, value, action.get("form_value") or {}, token,
+                    event_id=header.get("event_id"),
                 )
             if isinstance(operation, str) and operation.startswith("autonomous_"):
                 return self.autonomous.handle(
@@ -1344,9 +1358,9 @@ class FeishuCards:
                     raise Conflict("此卡片无权释放该任务，请刷新终端状态。")
                 terminal_id = context["terminal_id"]
                 task_id = context.get("release_task_id")
+                if not self._matches_fixed(settings, context):
+                    raise Conflict("机器人的终端或项目绑定已变化，请重新打开控制台。")
                 if context["kind"] == "workspace":
-                    if not self._matches_fixed(settings, context):
-                        raise Conflict("机器人的终端或项目绑定已变化，请重新打开控制台。")
                     task_id = next(
                         (
                             terminal["current_task_id"]
@@ -1357,6 +1371,8 @@ class FeishuCards:
                     )
                     if not task_id:
                         return response("当前终端没有任务占用。请查看截图确认窗口状态后刷新卡片。")
+                    if task_id != context.get("release_task_id"):
+                        raise Conflict("占用任务已变化，请刷新终端状态后重新确认。")
                 if not self._release_allowed(settings, user_id, chat_id, task_id, terminal_id):
                     raise Conflict("此卡片无权释放该任务，请刷新终端状态。")
                 task = self.store.get_task(task_id)
@@ -2000,6 +2016,7 @@ class FeishuCards:
             if (
                 not context
                 or context.get("kind") != "release"
+                or not self._matches_fixed(settings, context)
                 or context["app_id"] != settings.app_id
                 or not self._bound(settings, context["user_id"], context["chat_id"])
                 or not self._release_allowed(

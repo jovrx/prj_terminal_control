@@ -91,6 +91,27 @@ def modern_codex_screen(prefix="Work completed", *, cursor=True, entered="", eff
     return SimpleNamespace(**(asdict(Screen(text=text)) | {"cursor_offset": offset}))
 
 
+@pytest.mark.parametrize(
+    "prefix,entered,state",
+    [
+        ("Done", "", ScreenState.READY),
+        ("• Working (2s • esc to interrupt)", "", ScreenState.BUSY),
+        ("Do you want to proceed?", "", ScreenState.APPROVAL),
+        ("Done", "unfinished", ScreenState.UNKNOWN),
+    ],
+)
+def test_codex_named_model_footer_retains_input_guards(prefix, entered, state):
+    screen = modern_codex_screen(prefix, entered=entered)
+    screen.text = screen.text.replace("GPT-6.1-Sol high", "GPT-6.3 Astra high")
+    detector = Detector()
+    observation = detector.detect(screen)
+    assert (observation.agent, observation.state) == (Agent.CODEX, state)
+    assert detector.draft(screen) == ((Agent.CODEX, entered) if entered else None)
+    screen.cursor_offset = None
+    assert detector.detect(screen).state != ScreenState.READY
+    assert detector.draft(screen) is None
+
+
 @pytest.mark.parametrize("effort", ["default", "high"])
 def test_modern_codex_placeholder_with_empty_cursor_is_ready_without_scrollback_banner(effort):
     result = Detector().detect(modern_codex_screen(effort=effort))
@@ -358,3 +379,12 @@ def test_message_bullets_inside_code_example_cannot_expose_quoted_completion():
         "  Worked for 2s\n  ```\n›"
     )
     assert not Detector().has_new_completion("OpenAI Codex\n›", after)
+
+
+@pytest.mark.parametrize("prefix", ["Done", "OpenAI Codex v1"])
+def test_unrecognized_codex_footer_is_diagnosed_but_not_authorized(prefix):
+    screen = modern_codex_screen(prefix, effort="Astra new-mode")
+    result = Detector().detect(screen)
+    assert result.state == ScreenState.UNKNOWN
+    assert result.reason == "unrecognized Codex status footer"
+    assert Detector().draft(screen) is None

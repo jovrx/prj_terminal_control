@@ -29,8 +29,10 @@ DEFAULT_RULES = {
     "error": r"(?i)^\s*(?:error:|fatal:|agent exited|错误[:：]|执行失败)",
 }
 
+UNKNOWN_CODEX_FOOTER = "unrecognized Codex status footer"
 CODEX_MODEL_STATUS = re.compile(
-    r"(?i)^GPT-[\w.-]+\s+(?:default|minimal|low|medium|high|xhigh|max|ultra)\s+·\s+.+$"
+    r"(?i)^GPT-[\w.-]+[ \t]+(?:[a-z][a-z0-9.-]{0,31}[ \t]+)?"
+    r"(?:default|minimal|low|medium|high|xhigh|max|ultra)\s+·\s+.+$"
 )
 CODEX_SHORTCUTS = re.compile(
     r"^(?:(?:← for agents · )?\? for shortcuts(?:\s.*)?|⚠ \d+ warnings? · f2 to view)$"
@@ -198,6 +200,16 @@ class Detector:
                 0.5,
                 "Codex input is not empty or cursor unavailable",
             )
+        # Diagnose layout drift without treating a possible footer as an editable draft.
+        footer = lines[-2] if len(lines) > 1 and CODEX_SHORTCUTS.fullmatch(
+            lines[-1].strip()
+        ) else lines[-1]
+        if (
+            footer.lstrip().upper().startswith("GPT-") and "·" in footer
+            and not CODEX_MODEL_STATUS.fullmatch(footer.strip())
+            and any(line.startswith("›") for line in lines[-6:])
+        ):
+            return result(Agent.UNKNOWN, ScreenState.UNKNOWN, 0.1, UNKNOWN_CODEX_FOOTER)
         # Use the latest banner; historical banners from another CLI must not win.
         identities = []
         for agent in (Agent.CODEX, Agent.CLAUDE):

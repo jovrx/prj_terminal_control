@@ -207,6 +207,8 @@ class FeishuRuntime:
             self.cards.project_suggestions.deliver(config, content, self.notifier, self.manager)
         elif isinstance(content, dict) and "group_project_suggestions" in content:
             self.chat.fleet.project_suggestions.deliver(config, content, self.notifier)
+        elif isinstance(content, dict) and "fleet_terminal_control" in content:
+            self.chat.fleet.deliver_terminal_control(config, content, self.notifier)
         elif isinstance(content, dict) and "group_task_image" in content:
             self.chat.fleet.deliver_group_task_image(config, content, self.notifier)
         elif isinstance(content, dict) and "project_control" in content:

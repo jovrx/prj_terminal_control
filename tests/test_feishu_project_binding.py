@@ -109,7 +109,8 @@ def test_project_terminal_menu_can_rescan_an_unready_terminal(cards_context):
     )
     labels = [b["text"]["content"] for b in buttons(management)]
     assert "重新识别" in labels
-    assert "强制释放占用" not in labels
+    release = next(b for b in buttons(management) if b["text"]["content"] == "强制释放占用")
+    assert release["disabled"]
     assert next(b for b in buttons(content) if b["text"]["content"] == "发送任务")["disabled"]
 
     click(cards, settings, management, "重新识别")

@@ -1,11 +1,17 @@
 """Read-only operational totals. Do not include tasks, paths, user IDs or credentials."""
 
+from .detector import UNKNOWN_CODEX_FOOTER
 from .storage_maintenance import _reader
 
 
 def runtime_summary(manager, gateway):
     store, settings = manager.store, manager.settings
     with _reader(store.path) as db:
+        visible, unknown, footer = db.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER(WHERE agent='unknown'), "
+            "COUNT(*) FILTER(WHERE reason=?) FROM terminals WHERE present=1 AND visible=1",
+            (UNKNOWN_CODEX_FOOTER,),
+        ).fetchone()
         counts = dict(db.execute("SELECT status,COUNT(*) FROM tasks GROUP BY status"))
         finished = sum(counts.get(s, 0) for s in ("COMPLETED", "FAILED", "TIMEOUT"))
         duration = db.execute(
@@ -39,6 +45,11 @@ def runtime_summary(manager, gateway):
         "last_tick_at": manager.last_tick_at,
         "scheduler_error": bool(manager.last_error),
         "nodes": nodes,
+        "terminal_detection": {
+            "visible": visible,
+            "unknown_agent": unknown,
+            "unrecognized_codex_footer": footer,
+        },
         "local_tasks": {
             "by_status": counts,
             "completion_rate": counts.get("COMPLETED", 0) / finished if finished else None,
