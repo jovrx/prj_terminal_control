@@ -48,6 +48,7 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 TERMINAL_HEADER = "x-termlooper-terminal-controls"
 CONTROLS_HEADER = "x-termlooper-task-controls"
 ROADMAP_HEADER = "x-termlooper-fleet-roadmap"
+TARGET_HEADER = "x-termlooper-target-stamp"
 ACCEPTANCE_HEADER = "x-termlooper-acceptance"
 PROJECT_GROUPS_HEADER = "x-termlooper-project-groups"
 PROJECT_ACTIVITY_HEADER = "x-termlooper-project-activity"
@@ -84,6 +85,7 @@ class Project(FleetMessage):
 
 
 class Terminal(FleetMessage):
+    target_stamp: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     terminal_id: str = Field(min_length=1, max_length=80)
     project_id: str = Field(min_length=1, max_length=80)
     name: str = Field(min_length=1, max_length=160)
@@ -177,6 +179,7 @@ NODE_MESSAGE = TypeAdapter(Snapshot | NodeTaskHistory)
 
 
 class Dispatch(FleetMessage):
+    target_stamp: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     project_id: str = Field(min_length=1, max_length=80)
     terminal_id: str = Field(min_length=1, max_length=80)
@@ -228,6 +231,7 @@ class ExecutionNode:
 
     def snapshot(
         self, updates, *, project_activity=True, project_assignment=False, terminal_controls=True,
+        target_stamps=True,
     ):
         with self.store.lock:
             if project_activity:
@@ -240,9 +244,11 @@ class ExecutionNode:
                 ][:500]
             project_ids = {p.project_id for p in projects}
             present = self.store.list_terminals()
+            stamps = self.store.automation_targets() if target_stamps else {}
             terminals = [
                 Terminal(
                     terminal_id=t["terminal_id"],
+                    target_stamp=stamps.get(t["terminal_id"]),
                     project_id=t["project_id"],
                     name=(t["display_name"] or t["title"] or t["terminal_id"])[:160],
                     agent=t["agent"],
@@ -348,11 +354,19 @@ class ExecutionNode:
             result = "任务内容无效。" if isinstance(exc, ValidationError) else str(exc)
             return TaskUpdate(task_id=job.task_id, status="REJECTED", result=result[:2500])
 
+    def _check_target(self, job):
+        if job.autonomous or job.roadmap_mode:
+            stamp = self.store.automation_targets(job.terminal_id).get(job.terminal_id)
+            if not stamp or stamp != job.target_stamp:
+                raise Conflict("无法确认项目目录或工作区，已阻止自动开发。")
+
     def _read_roadmap(self, job):
         if job.roadmap_mode == "read" and job.expires <= time.time():
             raise Conflict("读取路线图的请求已超过派发时限。")
-        project = self.store.get_project(job.project_id)
-        terminal = self.store.get_terminal(job.terminal_id)
+        with self.store.lock:
+            self._check_target(job)
+            project = self.store.get_project(job.project_id)
+            terminal = self.store.get_terminal(job.terminal_id)
         if job.roadmap_mode == "plan" and not self.store.task_target_matches(
             self.store.get_task(job.task_id), terminal,
         ):
@@ -387,6 +401,7 @@ class ExecutionNode:
                     return TaskUpdate(task_id=job.task_id, status=Status.CANCELLED)
                 if job.expires <= time.time():
                     raise Conflict("任务已超过派发时限，请刷新终端后重新提交。") from None
+                self._check_target(job)
                 project = self.store.get_project(job.project_id)
                 terminal = next(
                     (t for t in self.store.list_terminals() if t["terminal_id"] == job.terminal_id),
@@ -470,6 +485,7 @@ class ExecutionNode:
                         TERMINAL_HEADER: "1",
                         ROADMAP_HEADER: "1",
                         ACCEPTANCE_HEADER: "1",
+                        TARGET_HEADER: "1",
                         PROJECT_GROUPS_HEADER: "1",
                         PROJECT_ACTIVITY_HEADER: "1",
                         PROJECT_ASSIGNMENT_HEADER: "1",
@@ -508,6 +524,7 @@ class ExecutionNode:
                         )
                         snapshot = self.snapshot(
                             reports, project_activity=activity,
+                            target_stamps=socket.response.headers.get(TARGET_HEADER) == "1",
                             project_assignment=assignment_enabled,
                             terminal_controls=terminal_controls,
                         )
@@ -803,7 +820,9 @@ class FleetGateway:
             rows = self.store._rows(
                 "SELECT t.task_id,project_id,terminal_id,agent,instruction,expires,roadmap_mode,"
                 "group_scoped,(source='fleet_autonomous' AND roadmap_mode='') AS autonomous,"
-                "s.task_id IS NOT NULL AS stop_tracking FROM fleet_tasks t "
+                "(SELECT r.target_stamp FROM fleet_autonomous_steps a "
+                "JOIN fleet_autonomous_runs r USING(run_id) WHERE a.task_id=t.task_id) "
+                "AS target_stamp,s.task_id IS NOT NULL AS stop_tracking FROM fleet_tasks t "
                 "LEFT JOIN fleet_stop_requests s USING(task_id) "
                 "WHERE machine_id=? AND finished=0 AND (? OR s.task_id IS NULL) "
                 "AND (? OR roadmap_mode='') "
@@ -901,7 +920,10 @@ class FleetGateway:
         try:
             task_controls = websocket.headers.get(CONTROLS_HEADER) == "1"
             roadmap = websocket.headers.get(ROADMAP_HEADER) == "1" and task_controls
-            acceptance = websocket.headers.get(ACCEPTANCE_HEADER) == "1" and task_controls
+            acceptance = (
+                task_controls and websocket.headers.get(ACCEPTANCE_HEADER) == "1"
+                and websocket.headers.get(TARGET_HEADER) == "1"
+            )
             project_groups = websocket.headers.get(PROJECT_GROUPS_HEADER) == "1" and task_controls
             project_assignment = (
                 websocket.headers.get(PROJECT_ASSIGNMENT_HEADER) == "1" and project_groups
@@ -912,6 +934,7 @@ class FleetGateway:
                 headers.append((TERMINAL_HEADER.encode(), b"1"))
             if acceptance:
                 headers.append((ACCEPTANCE_HEADER.encode(), b"1"))
+                headers.append((TARGET_HEADER.encode(), b"1"))
             if roadmap:
                 headers.append((ROADMAP_HEADER.encode(), b"1"))
             if websocket.headers.get(PROJECT_ACTIVITY_HEADER) == "1":

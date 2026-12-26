@@ -2258,3 +2258,32 @@ test('autonomous plan shows dependencies and command evidence', async ({ page })
   await report.locator('summary').click()
   await expect(report.getByText('#1 exit 5')).toBeVisible()
 })
+
+test('autonomous plan schedules roadmap and allows pause while waiting', async ({ page }) => {
+  const state = await backend(page)
+  state.projects.push({ project_id: 'night', name: '隔夜项目', directory: 'C:/night' })
+  await page.route('**/api/terminals', (route) =>
+    route.fulfill({ json: [{ ...terminal, project_id: 'night' }] }),
+  )
+  const path = '**/api/projects/night'
+  const steps = [{ title: 'V1', instruction: '测试', step_no: 0, status: 'PENDING' }]
+  await page.route(`${path}/roadmap`, (route) => route.fulfill({ json: { exists: true, steps } }))
+  await page.route(`${path}/autonomous-runs`, (route) =>
+    route.fulfill({ json: [{ run_id: 'night-run', agent: 'codex', status: 'WAITING_MANUAL', waiting_task: 1, steps }] }),
+  )
+  let submitted: { scheduled_at: string; max_run_minutes: number } | undefined
+  await page.route(`${path}/autonomous-runs/from-roadmap`, (route) => {
+    submitted = route.request().postDataJSON()
+    return route.fulfill({ json: {} })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '自动开发', exact: true }).click()
+  await page.locator('.autonomous-form .el-select').first().click()
+  await page.getByRole('option', { name: '隔夜项目' }).click()
+  await expect(page.getByRole('button', { name: '暂停后续版本' })).toBeVisible()
+  await page.getByLabel('定时启动').fill('2099-01-01T22:00')
+  await page.getByLabel('派发时长').fill('480')
+  await page.getByRole('button', { name: '定时导入计划' }).click()
+  await expect.poll(() => submitted?.max_run_minutes).toBe(480)
+  expect(submitted?.scheduled_at).toBe(await page.evaluate(() => new Date('2099-01-01T22:00').toISOString()))
+})

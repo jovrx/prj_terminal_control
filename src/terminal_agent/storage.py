@@ -1,3 +1,4 @@
+import hashlib
 import json
 import socket
 import sqlite3
@@ -18,6 +19,7 @@ from .models import (
     TaskRequest,
     now_iso,
 )
+from .terminal_names import git_branch
 
 FEISHU_CARD_NO_EXPIRY = -1
 # Only workspaces launched with the creation-time default use a fixed title.
@@ -693,6 +695,28 @@ class Store:
             self.db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
         return {"deleted": True}
 
+    def automation_targets(self, terminal_id=None):
+        """Pin a plan to the registered project and managed checkout, without sharing paths."""
+        rows = self._rows(
+            "SELECT t.terminal_id,p.project_id,p.directory_key,w.workspace_id,w.path,w.branch "
+            "FROM terminals t JOIN projects p ON p.project_id=t.project_id "
+            "LEFT JOIN (terminal_launches l JOIN development_workspaces w "
+            "ON w.launch_id=l.request_id) ON l.terminal_id=t.terminal_id "
+            "WHERE p.machine_id=? AND "
+            + ("t.terminal_id=?" if terminal_id else "t.present=1 AND t.visible=1"),
+            (self.machine_id, terminal_id) if terminal_id else (self.machine_id,),
+        )
+        targets = {}
+        for row in rows:
+            key = row["terminal_id"]
+            # More than one checkout for the same terminal is ambiguous.
+            if key in targets:
+                targets[key] = None
+            else:
+                data = json.dumps(row, sort_keys=True).encode()
+                targets[key] = hashlib.sha256(data).hexdigest()
+        return targets
+
     def task_target_matches(self, task, terminal):
         # Old rows have no snapshot; never guess the destination of an unsent task.
         if (task["terminal_id"] != terminal["terminal_id"]
@@ -701,6 +725,22 @@ class Store:
             return False
         if not task["task_project_id"]:
             return True
+        workspace = self._rows(
+            "SELECT w.workspace_id,w.branch,w.path,w.project_id FROM development_workspaces w "
+            "JOIN terminal_launches l ON w.launch_id=l.request_id WHERE l.terminal_id=?",
+            (task["terminal_id"],),
+        )
+        if workspace or task["development_workspace"]:
+            if len(workspace) != 1:
+                return False
+            current = workspace[0]
+            if (
+                current["workspace_id"] != task["development_workspace"]
+                or current["project_id"] != task["task_project_id"]
+                or current["branch"] != task["development_branch"]
+                or git_branch(current["path"]) != current["branch"]
+            ):
+                return False
         project = self.get_project(task["task_project_id"])
         return (
             project["machine_id"] == self.machine_id

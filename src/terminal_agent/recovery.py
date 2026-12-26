@@ -192,6 +192,12 @@ class AutomaticRecovery:
             and observation.confidence >= self.manager.settings.minimum_confidence
         )
 
+    def _budget_exhausted(self, task):
+        if task["recovery_attempts"] < self.manager.settings.recovery_max_attempts:
+            return False
+        self._stop(task, "已达到本任务自动恢复次数上限，请人工检查。")
+        return True
+
     def handle(self, task, runtime, observation):
         """Own waiting/probing tasks; intercept only explicit temporary request failures."""
         task_id, now = task["task_id"], self.wall_clock()
@@ -205,6 +211,22 @@ class AutomaticRecovery:
             runtime.created = self.manager.clock() - entry["active_seconds"]
             runtime.sent = runtime.sent if runtime.sent is not None else self.manager.clock()
             runtime.baseline = entry["baseline"]
+        if (
+            runtime.sent is not None and task["input_kind"] == "task" and observation
+            and observation.agent == task["agent"]
+            and observation.state in {ScreenState.READY, ScreenState.ERROR}
+            and observation.confidence >= self.manager.settings.minimum_confidence
+        ):
+            reason = self.manager.detector.manual_blocker(
+                runtime.baseline, observation.text, task["instruction"]
+            )
+            if reason:
+                if recovering:
+                    self._stop(task, reason)
+                else:
+                    self.store.transition(task_id, Status.NEEDS_MANUAL_CHECK, reason)
+                return True
+        if recovering:
             if not self.manager.settings.auto_recovery:
                 self._stop(task, "自动恢复已关闭，请人工检查终端。")
                 return True
@@ -255,6 +277,8 @@ class AutomaticRecovery:
                 elif now - entry["attempted_at"] >= 120:
                     self._stop(task, "恢复指令已发送，但两分钟内未确认有效进展，请检查终端。")
                 return True
+            if self._budget_exhausted(task):
+                return True
             if observation and observation.state == ScreenState.BUSY:
                 self._stop(task, "等待期间终端开始执行，已停止自动输入，请人工确认执行状态。")
                 return True
@@ -279,6 +303,8 @@ class AutomaticRecovery:
             or not self.temporary_error(runtime.baseline, observation.text, task["instruction"])
         ):
             return False
+        if self._budget_exhausted(task):
+            return True
         with self.store.transaction():
             schedule = self.schedule()
             waiting = self.store._rows(
@@ -328,6 +354,8 @@ class AutomaticRecovery:
         return datetime.fromtimestamp(value, UTC).astimezone().isoformat(timespec="seconds")
 
     def _failed_attempt(self, task, baseline):
+        if self._budget_exhausted(task):
+            return
         self.store.transition(
             task["task_id"],
             Status.WAITING_RECOVERY,

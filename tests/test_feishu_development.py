@@ -615,3 +615,36 @@ def test_old_pending_requests_are_accessible_with_paging(cards_context, managed)
     assert (
         cards.development.development.for_terminal(terminal_id)["workspace_id"] == w["workspace_id"]
     )
+
+
+def test_autonomous_target_pins_managed_branch(cards_context, managed):
+    from .test_autonomous_development import finish, versions
+
+    manager, workspace, _ = managed
+    store, terminal_id, *_ = cards_context
+    auto = manager.autonomous
+    run = auto.create(workspace["project_id"], terminal_id, "codex", versions())
+    first = run["steps"][0]["task_id"]
+    store.db.execute(
+        "UPDATE development_workspaces SET branch='another' WHERE workspace_id=?",
+        (workspace["workspace_id"],),
+    )
+    assert not store.task_target_matches(store.get_task(first), store.get_terminal(terminal_id))
+    finish(store, first, "TERMLOOPER: PASS")
+    auto.reconcile()
+    assert auto.detail(run["run_id"])["status"] == "WAITING_MANUAL"
+    assert not auto.resume(run["run_id"])["steps"][1]["task_id"]
+
+
+def test_manual_checkout_before_send_blocks_automatic_input(cards_context, managed):
+    from .test_autonomous_development import versions
+
+    manager, workspace, _ = managed
+    store, terminal_id, *_ = cards_context
+    run = manager.autonomous.create(workspace["project_id"], terminal_id, "codex", versions())
+    git(workspace["path"], "switch", "-c", "unrelated")
+    for _ in range(4):
+        manager.tick()
+    task = store.get_task(run["steps"][0]["task_id"])
+    assert not manager.backend.sent
+    assert task["status"] == "NEEDS_MANUAL_CHECK" and "工作区" in task["error"]

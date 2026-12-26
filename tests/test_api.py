@@ -448,3 +448,56 @@ def test_runtime_diagnostics_count_unknown_codex_footer_without_text(client):
     assert result.json()["terminal_detection"] == {
         "visible": 1, "unknown_agent": 1, "unrecognized_codex_footer": 1,
     }
+
+
+def test_scheduled_run_api_limits_dispatch_window(client, tmp_path):
+    from .test_autonomous_development import finish, versions
+
+    session, store, manager = client
+    clock = [1893456000.0]  # 2030-01-01 00:00 UTC
+    auto = manager.autonomous
+    auto.wall_clock = lambda: clock[0]
+    terminal = store.list_terminals()[0]["terminal_id"]
+    project = store.create_project("Night", str(tmp_path), str(tmp_path))["project_id"]
+    store.assign_project(terminal, project)
+    endpoint = f"/api/projects/{project}/autonomous-runs"
+    body = dict(terminal_id=terminal, agent="codex", steps=versions(), max_run_minutes=60)
+    for value in ("2030-01-01T00:30", "2029-12-31T00:30Z"):
+        invalid = session.post(endpoint, headers=AUTH, json=body | dict(scheduled_at=value))
+        assert invalid.status_code == 422
+    result = session.post(
+        endpoint, headers=AUTH, json=body | dict(scheduled_at="2030-01-01T08:30+08:00")
+    )
+    assert result.status_code == 201
+    run_id = result.json()["run_id"]
+    auto.reconcile()
+    assert not store.list_tasks()
+    auto.pause(run_id)
+    clock[0] += 1800
+    auto.reconcile()
+    assert not store.list_tasks()
+    first = auto.resume(run_id)["steps"][0]["task_id"]
+    assert first
+    clock[0] += 3600
+    finish(store, first, "TERMLOOPER: PASS")
+    auto.reconcile()
+    paused = auto.detail(run_id)
+    assert paused["status"] == "PAUSED" and not paused["steps"][1]["task_id"]
+    assert paused["steps"][0]["status"] == "COMPLETED"
+    assert auto.resume(run_id)["steps"][1]["task_id"]
+    assert len(store.list_tasks()) == 2
+
+
+def test_runtime_reports_only_blocker_counts(client):
+    from terminal_agent.models import Status, TaskRequest
+
+    session, store, manager = client
+    terminal = store.list_terminals()[0]["terminal_id"]
+    task, _ = store.create_task(
+        TaskRequest(terminal_id=terminal, agent="codex", instruction="private task")
+    )
+    reason = manager.detector.manual_blocker("", "API Error: 400 context_length_exceeded secret")
+    store.transition(task["task_id"], Status.NEEDS_MANUAL_CHECK, reason)
+    response = session.get("/api/diagnostics/runtime", headers=AUTH)
+    assert response.json()["manual_blockers"] == {"context": 1, "quota": 0, "auth": 0}
+    assert "secret" not in response.text and "private task" not in response.text

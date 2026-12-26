@@ -56,6 +56,12 @@ class FleetAutonomous:
                 );
             """)
 
+            columns = self.store.db.execute("PRAGMA table_info(fleet_autonomous_runs)")
+            if "target_stamp" not in {row[1] for row in columns}:
+                self.store.db.execute(
+                    "ALTER TABLE fleet_autonomous_runs ADD COLUMN target_stamp TEXT"
+                )
+
     def authorized(self, key, target=None):
         return self.gateway.feishu_authorized(key, target)
 
@@ -109,6 +115,8 @@ class FleetAutonomous:
             _, _, controls, roadmap, _, _, acceptance = self.gateway.snapshots[machine]
             if not controls or not acceptance or (roadmap_mode and not roadmap):
                 raise Conflict("目标执行节点需要更新后才能执行此自动开发计划。")
+        if not terminal.target_stamp:
+            raise Conflict("请更新执行节点并确认目标工作区。")
         return name, project, terminal
 
     def create(self, key, selection, submission, *, steps=(), roadmap_mode="", count=None):
@@ -134,8 +142,9 @@ class FleetAutonomous:
             self.store.db.execute(
                 "INSERT INTO fleet_autonomous_runs("
                 "run_id,app_id,user_id,chat_id,machine_id,project_id,terminal_id,agent,"
-                "machine_name,project_name,terminal_name,roadmap_mode,status,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "machine_name,project_name,terminal_name,roadmap_mode,status,updated_at,"
+                "target_stamp) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     *key,
@@ -149,6 +158,7 @@ class FleetAutonomous:
                     roadmap_mode,
                     status,
                     now_iso(),
+                    terminal.target_stamp,
                 ),
             )
             if roadmap_mode:
@@ -301,7 +311,7 @@ class FleetAutonomous:
                 else:
                     self._change(run_id, "PLANNING" if step["step_no"] == -1 else "RUNNING")
                 return
-        if paused:
+        if paused or (run["status"] == "WAITING_MANUAL" and step and not step["task_id"]):
             return
         if not step:
             self._change(run_id, "COMPLETED")
@@ -309,6 +319,13 @@ class FleetAutonomous:
         try:
             mode = run["roadmap_mode"] if step["step_no"] == -1 else ""
             _, _, terminal = self._target(run, roadmap_mode=mode)
+            if terminal.target_stamp != run["target_stamp"]:
+                self._change(
+                    run_id, "WAITING_MANUAL",
+                    "项目目录或工作区已变化，请恢复后重试。" if run["target_stamp"]
+                    else "旧计划缺少目标快照，请取消并重新创建。",
+                )
+                return
             occupied = self.store._rows(
                 "SELECT 1 FROM fleet_tasks WHERE machine_id=? AND terminal_id=? AND finished=0",
                 (run["machine_id"], run["terminal_id"]),

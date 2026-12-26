@@ -10,6 +10,7 @@ from terminal_agent.machine_fleet import (
     CONTROLS_HEADER,
     ROADMAP_HEADER,
     SOCKET_PATH,
+    TARGET_HEADER,
     DispatchBatch,
     ExecutionNode,
     FleetGateway,
@@ -149,6 +150,7 @@ def test_remote_roadmap_fetches_only_selected_project_over_websocket(fleet):
         CONTROLS_HEADER: "1",
         ROADMAP_HEADER: "1",
         ACCEPTANCE_HEADER: "1",
+        TARGET_HEADER: "1",
     }
     (directory / "ROADMAP.md").write_text(
         "## V0 [已完成]\n完成\n## V1\n开发节点上的版本",
@@ -302,3 +304,74 @@ def test_fleet_checks_run_on_node_and_repair_is_bounded(fleet):
     assert not exchange(gateway, node, node.execute(retry))
     detail = gateway.autonomous.detail(run["run_id"], CHAT)
     assert detail["status"] == "FAILED" and len(detail["attempts"]) == 2
+
+
+@pytest.mark.parametrize("mode", ["", "plan", "read"])
+def test_fleet_rejects_directory_change_after_dispatch(fleet, mode):
+    _, gateway, node, target, directory = fleet
+    exchange(gateway, node)
+    gateway.autonomous.create(
+        CHAT,
+        target,
+        "pin",
+        steps=VERSIONS,
+        roadmap_mode=mode,
+        count=2,
+    )
+    (job,) = exchange(gateway, node)
+    other = directory.parent / "other"
+    other.mkdir()
+    (other / "ROADMAP.md").write_text("## V1\nwrong project", encoding="utf-8")
+    node.store.update_project(
+        target["project_id"], dict(directory=str(other), directory_key=str(other))
+    )
+    report = node.execute(job)
+    assert report.status == "REJECTED" and "目录" in report.result
+    assert not node.store.list_tasks() and not report.roadmap
+
+
+def test_fleet_pins_target_across_restart_and_repeated_reports(fleet):
+    _, gateway, node, target, directory = fleet
+    exchange(gateway, node)
+    run = gateway.autonomous.create(CHAT, target, "restart-pin", steps=VERSIONS)
+    (first,) = exchange(gateway, node)
+    other = str(directory.parent / "changed")
+    node.store.update_project(target["project_id"], dict(directory=other, directory_key=other))
+    done = TaskUpdate(task_id=first.task_id, status=Status.COMPLETED, result="TERMLOOPER: PASS")
+    with closing(Store(directory.parent / "a.db", machine_id="dev-a")) as store:
+        reopened = FleetGateway(store, gateway.node, gateway.credentials)
+        for _ in range(2):
+            assert not exchange(reopened, node, done)
+        blocked = reopened.autonomous.detail(run["run_id"], CHAT)
+        assert blocked["status"] == "WAITING_MANUAL" and "目录" in blocked["last_error"]
+        assert not reopened.autonomous.control(CHAT, run["run_id"], "resume")["steps"][1]["task_id"]
+        node.store.update_project(
+            target["project_id"], dict(directory=str(directory), directory_key=str(directory))
+        )
+        assert not exchange(reopened, node, done)
+        reopened.autonomous.control(CHAT, run["run_id"], "resume")
+        (second,) = exchange(reopened, node, done)
+        assert second.task_id != first.task_id and second.instruction.endswith("完成第二版本")
+
+
+def test_node_without_target_stamp_retains_only_ordinary_dispatch(fleet):
+    client, gateway, node, target, _ = fleet
+    headers = {
+        "X-TermLooper-Node": "dev-b",
+        "Authorization": f"Bearer {NODE_TOKEN}",
+        CONTROLS_HEADER: "1",
+        ACCEPTANCE_HEADER: "1",
+    }
+    with client.websocket_connect(SOCKET_PATH, headers=headers) as socket:
+        snapshot = node.snapshot([], target_stamps=False).model_dump_json(exclude_defaults=True)
+        assert "target_stamp" not in snapshot
+        socket.send_text(snapshot)
+        assert not DispatchBatch.model_validate_json(socket.receive_text()).tasks
+        with pytest.raises(Conflict, match="更新"):
+            gateway.autonomous.create(CHAT, target, "legacy-node", steps=VERSIONS)
+        gateway.enqueue("feishu", CHAT, "ordinary", "普通任务", target)
+        socket.send_text(snapshot)
+        frame = socket.receive_text()
+        assert "target_stamp" not in frame
+        (job,) = DispatchBatch.model_validate_json(frame).tasks
+        assert node.execute(job).status == Status.RECEIVED

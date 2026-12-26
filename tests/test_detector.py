@@ -388,3 +388,12 @@ def test_unrecognized_codex_footer_is_diagnosed_but_not_authorized(prefix):
     assert result.state == ScreenState.UNKNOWN
     assert result.reason == "unrecognized Codex status footer"
     assert Detector().draft(screen) is None
+
+
+def test_manual_blocker_ignores_stale_quoted_echo_and_resolved_errors():
+    detector = Detector()
+    line = "API Error: 400 context_length_exceeded"
+    assert not detector.manual_blocker(line, line + "\n›")
+    assert not detector.manual_blocker("", line, line)
+    assert not detector.manual_blocker("", f"```\n{line}\n```\n›")
+    assert not detector.manual_blocker("", f"{line}\nWorked for 2s\n任务已完成\n›")

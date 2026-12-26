@@ -137,3 +137,81 @@ def test_old_routes_do_not_starve_new_plan_notifications(autonomous_context):
     for _ in range(3):
         cards.autonomous.flush(settings, notifier)
     assert len(sent) == 1
+
+
+def test_approval_card_can_pause_later_versions(autonomous_context):
+    store, _, settings, cards, _, _, manager, _ = autonomous_context
+    opened = click(cards, settings, workspace(autonomous_context), "自动开发")["card"]["data"]
+    form = click(cards, settings, opened, "手动填写版本")["card"]["data"]
+    status = click(cards, settings, form, "启动自动开发", fields={"steps": "V1 控制\n测试"})[
+        "card"
+    ]["data"]
+    store.db.execute("UPDATE tasks SET status='WAITING_APPROVAL'")
+    manager.autonomous.reconcile()
+    waiting = click(cards, settings, status, "刷新进度")["card"]["data"]
+    click(cards, settings, waiting, "暂停后续版本")
+    assert store._rows("SELECT status FROM autonomous_runs")[0]["status"] == "PAUSED"
+
+
+def test_daily_digest_defers_quiet_notifications_and_deduplicates(autonomous_context):
+    from datetime import datetime, timedelta
+
+    from .test_autonomous_development import finish
+
+    store, _, settings, cards, _, _, manager, _ = autonomous_context
+    manager.settings.autonomous_quiet_hours = (22, 7)
+    manager.settings.autonomous_digest_hour = 8
+    today = datetime.now().replace(hour=23, minute=0)
+    cards.clock = lambda: today.timestamp()
+    opened = click(cards, settings, workspace(autonomous_context), "自动开发")["card"]["data"]
+    form = click(cards, settings, opened, "手动填写版本")["card"]["data"]
+    click(
+        cards,
+        settings,
+        form,
+        "启动自动开发",
+        fields={"steps": "V1 初始化\n测试\n---\nV2 完善\n测试"},
+    )
+    finish(store, store.list_tasks()[0]["task_id"], "TERMLOOPER: PASS")
+    manager.autonomous.reconcile()
+    sent = []
+    notifier = SimpleNamespace(send_card=lambda chat, content, **kw: sent.append((content, kw)))
+    assert cards.autonomous.flush(settings, notifier) is None
+    today += timedelta(hours=9)
+    assert cards.autonomous.flush(settings, notifier) is True
+    assert "每日简报" in str(sent[0]) and "已通过 1/2" in str(sent[0])
+    assert "自报" in str(sent[0]) and "独立检查通过 0" in str(sent[0])
+    assert cards.autonomous.flush(settings, notifier) is None
+    assert len(sent) == 1
+    today += timedelta(days=1)
+
+    def unavailable(chat, content, **kw):
+        sent.append((content, kw))
+        raise OSError("temporarily offline")
+
+    assert cards.autonomous.flush(settings, SimpleNamespace(send_card=unavailable)) is False
+    assert cards.autonomous.flush(settings, notifier) is None
+    today += timedelta(seconds=3)
+    assert cards.autonomous.flush(settings, notifier) is True
+    assert sent[0][1]["uuid"] != sent[1][1]["uuid"] == sent[2][1]["uuid"]
+    assert cards.autonomous.flush(settings, notifier) is None
+
+
+def test_feishu_manual_window(autonomous_context):
+    store, _, settings, cards, _, _, _, _ = autonomous_context
+    opened = click(cards, settings, workspace(autonomous_context), "自动开发")["card"]["data"]
+    form = click(cards, settings, opened, "手动填写版本")["card"]["data"]
+    result = click(
+        cards,
+        settings,
+        form,
+        "启动自动开发",
+        fields={
+            "steps": "V1 开发\n测试",
+            "scheduled_at": "2099-01-01 22:00",
+            "max_run_minutes": "480",
+        },
+    )
+    assert not store.list_tasks() and "待定时启动" in str(result)
+    run = store._rows("SELECT * FROM autonomous_runs")[0]
+    assert run["dispatch_until"] - run["scheduled_at"] == 480 * 60

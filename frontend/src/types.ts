@@ -178,6 +178,9 @@ export interface AutonomousRun {
   terminal_id: string
   agent: TaskAgent
   status: 'RUNNING' | 'PAUSED' | 'WAITING_MANUAL' | 'FAILED' | 'COMPLETED' | 'CANCELLED'
+  scheduled_at?: number | null
+  dispatch_until?: number | null
+  waiting_task?: number
   current_step: number
   last_error: string
   created_at: string

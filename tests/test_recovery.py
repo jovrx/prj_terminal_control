@@ -473,3 +473,52 @@ def test_claude_plain_reply_confirms_recovery_without_tool_calls(tmp_path):
         assert store.get_task(task["task_id"])["status"] == "RUNNING"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        ("■ Codex ran out of room in the model’s context window. private-data", "上下文"),
+        ("API Error: 400 context_length_exceeded private-data", "上下文"),
+        ("Context left until auto-compact: 0%", "正常"),
+        ("API Error: 429 insufficient_quota private-data", "额度"),
+        ("API Error: 401 Unauthorized private-data", "鉴权"),
+        ("错误：上下文长度超出限制 private-data", "上下文"),
+    ],
+)
+def test_new_manual_blockers_do_not_retry_or_leak(fleet, error, reason):
+    store, backend, _, manager, tasks = fleet
+    backend.screens[10] = Screen(text=f"OpenAI Codex v1\n{error}\n›")
+    manager.tick()
+    task = store.get_task(tasks[0])
+    if reason == "正常":
+        assert task["status"] not in {"NEEDS_MANUAL_CHECK", "WAITING_RECOVERY"}
+        return
+    assert task["status"] == "NEEDS_MANUAL_CHECK"
+    assert reason in task["error"] and "private-data" not in task["error"]
+    assert not manager.recovery.entry(tasks[0])
+
+
+def test_context_exhaustion_during_backoff_cancels_input(fleet):
+    store, backend, clock, manager, tasks = fleet
+    interrupt(fleet)
+    backend.screens[10] = Screen(text="OpenAI Codex v1\nContext window exceeded\n›")
+    manager.tick()
+    assert store.get_task(tasks[0])["status"] == "NEEDS_MANUAL_CHECK"
+    clock.advance(600)
+    manager.tick()
+    assert sum(hwnd == 10 for hwnd, _ in backend.deliveries) == 1
+
+
+def test_recovery_attempt_budget_stops_repeated_temporary_error(fleet):
+    store, backend, clock, manager, tasks = fleet
+    manager.settings.recovery_max_attempts = 1
+    interrupt(fleet)
+    clock.value = 600
+    manager.tick()
+    assert store.get_task(tasks[0])["status"] == "RECOVERING"
+    backend.screens[10] = Screen(text="OpenAI Codex v1\nAPI Error: 503 overloaded\n›")
+    manager.tick()
+    task = store.get_task(tasks[0])
+    assert task["status"] == "NEEDS_MANUAL_CHECK" and "次数" in task["error"]
+    assert task["recovery_attempts"] == 1

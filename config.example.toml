@@ -11,10 +11,14 @@ timeout_seconds = 1800
 startup_seconds = 45
 unknown_seconds = 30
 # One shared allowance: round-robin attempts after 10, 15, 20, then 30 minutes.
+# 飞书本机自动开发计划通知，按服务所在机器的本地时间，默认关闭
+# autonomous_digest_hour = 8
+# autonomous_quiet_hours = [22, 7]
 auto_recovery = true
 recovery_min_minutes = 10
 recovery_max_minutes = 30
 recovery_max_wait_hours = 24
+recovery_max_attempts = 10  # 每个任务的自动恢复输入次数上限，重启后继续计数
 stable_samples = 2
 # Codex completion requires a new Worked for line, 3 stable samples, and 6 seconds of quiet output.
 completion_stable_samples = 3

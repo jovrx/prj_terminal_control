@@ -1,6 +1,7 @@
 """Feishu cards and delivery for sequential autonomous development runs."""
 
 import re
+from datetime import datetime, timedelta
 
 from .acceptance import attempt_summary
 from .roadmap import (
@@ -48,10 +49,18 @@ def autonomous_form_card(token, mode, operation):
             "required": True, "max_length": 8000, "rows": 8, "label": plain("版本列表"),
             "placeholder": plain("V1 终端优化\n实现内容和验收标准\n---\nV2 ..."),
         }
+    schedule = []
+    if operation == "autonomous_manual_submit":
+        schedule = [
+            {"tag": "input", "name": "scheduled_at", "label": plain("定时启动（可选）"),
+             "placeholder": plain("服务端本地时间 YYYY-MM-DD HH:MM，留空立即启动")},
+            {"tag": "input", "name": "max_run_minutes", "label": plain("派发时长（可选）"),
+             "placeholder": plain("1–10080 分钟，到期暂停后续版本")},
+        ]
     return card(title, [
         text_block(description),
         {"tag": "form", "name": f"autonomous_{mode}_form", "elements": [
-            field, form_button(label, token, operation, type="primary_filled"),
+            field, *schedule, form_button(label, token, operation, type="primary_filled"),
         ]},
     ])
 
@@ -74,6 +83,21 @@ def initialize(store):
         CREATE INDEX IF NOT EXISTS feishu_autonomous_routes_chat
             ON feishu_autonomous_routes(app_id, user_id, chat_id, updated_at);
     """)
+    columns = store.db.execute("PRAGMA table_info(feishu_autonomous_routes)")
+    if "digest_date" not in {row[1] for row in columns}:
+        store.db.execute("ALTER TABLE feishu_autonomous_routes ADD COLUMN digest_date TEXT")
+
+
+def digest_summary(run):
+    steps = run["steps"]
+    passed = [step for step in steps if step["status"] == "COMPLETED"]
+    verified = sum(step["check_status"] == "PASS" for step in passed)
+    attempts = run["attempts"]
+    retries = len(attempts) - len({a["step_no"] for a in attempts})
+    return (
+        f"已通过 {len(passed)}/{len(steps)} · 独立检查通过 {verified} · "
+        f"仅自报 {len(passed) - verified} · 重复验收 {retries} 次"
+    )
 
 
 class FeishuAutonomousControls:
@@ -239,6 +263,12 @@ class FeishuAutonomousControls:
         if plan and not run:
             elements.append(text_block(f"规划版本数：{plan['version_count']}"))
         if run:
+            if run["scheduled_at"] and run["scheduled_at"] > self.manager.wall_clock():
+                start = datetime.fromtimestamp(run["scheduled_at"])
+                elements.append(text_block(f"待定时启动：{start:%Y-%m-%d %H:%M}"))
+            if run["dispatch_until"]:
+                end = datetime.fromtimestamp(run["dispatch_until"])
+                elements.append(text_block(f"派发截止：{end:%Y-%m-%d %H:%M}"))
             total = len(run["steps"])
             elements.append(text_block(f"当前版本：{min(run['current_step'] + 1, total)}/{total}"))
             if summary := attempt_summary(run):
@@ -249,7 +279,7 @@ class FeishuAutonomousControls:
         elif plan["last_error"]:
             elements.append(text_block(f"需要处理：{plan['last_error']}"))
         controls = []
-        if status == "RUNNING":
+        if status == "RUNNING" or (run and run.get("waiting_task")):
             controls.append(button("暂停后续版本", token, "autonomous_pause"))
         if status in {"PAUSED", "WAITING_MANUAL", "FAILED"}:
             controls.append(button("恢复当前版本", token, "autonomous_resume"))
@@ -324,9 +354,17 @@ class FeishuAutonomousControls:
             steps.append({"title": title, "instruction": instruction})
         return steps
 
-    def _create_run(self, settings, user_id, chat_id, terminal_id, steps):
+    def _create_run(self, settings, user_id, chat_id, terminal_id, steps, *, form=None):
         terminal = self._terminal(terminal_id)
         project = self._project(terminal)
+        fields = form or {}
+        start = str(fields.get("scheduled_at") or "").strip()
+        minutes = str(fields.get("max_run_minutes") or "").strip()
+        try:
+            scheduled = datetime.strptime(start, "%Y-%m-%d %H:%M").timestamp() if start else None
+            limit = int(minutes) if minutes else None
+        except (ValueError, OverflowError, OSError) as exc:
+            raise Conflict("启动时间格式为 YYYY-MM-DD HH:MM，派发时长为整数分钟。") from exc
         try:
             with self.manager.lock:
                 run = self.manager.autonomous.create(
@@ -334,6 +372,8 @@ class FeishuAutonomousControls:
                     terminal_id,
                     terminal["agent"],
                     steps,
+                    scheduled_at=scheduled,
+                    max_run_minutes=limit,
                 )
         except ValueError as exc:
             raise Conflict(str(exc)) from exc
@@ -442,11 +482,12 @@ class FeishuAutonomousControls:
             except ValueError as exc:
                 raise Conflict(str(exc)) from exc
             return {
-                "toast": {"type": "success", "content": "自动开发已启动"},
+                "toast": {"type": "success", "content": "自动开发计划已创建"},
                 "card": {
                     "type": "raw",
                     "data": self._create_run(
-                        settings, context["user_id"], context["chat_id"], terminal_id, steps
+                        settings, context["user_id"], context["chat_id"], terminal_id, steps,
+                        form=form_value,
                     ),
                 },
             }
@@ -484,7 +525,28 @@ class FeishuAutonomousControls:
     def _notification_snapshot(self, route):
         return self._plan_snapshot(route)
 
+    def _digest_date(self, now, route, run):
+        hour = self.manager.settings.autonomous_digest_hour
+        if hour is None or not run:
+            return None
+        due = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if due > now or route["digest_date"] == due.date().isoformat():
+            return None
+        if datetime.fromisoformat(run["created_at"]) > due:
+            return None
+        if run["status"] in {"COMPLETED", "CANCELLED", "FAILED"} and (
+            datetime.fromisoformat(run["updated_at"]) < due - timedelta(days=1)
+        ):
+            return None
+        return due.date().isoformat()
+
     def flush(self, settings, notifier):
+        if not getattr(self.cards, "manager", None):
+            return None
+        now = datetime.fromtimestamp(self.cards.clock()).astimezone()
+        quiet = self.manager.settings.autonomous_quiet_hours
+        if quiet and (now.hour - quiet[0]) % 24 < (quiet[1] - quiet[0]) % 24:
+            return None
         # Rotate through bounded pages, including unchanged and revoked routes.
         app = settings.app_id
         routes = self.store._rows(
@@ -501,19 +563,29 @@ class FeishuAutonomousControls:
             try:
                 snapshot = self._notification_snapshot(route)
                 signature = self._signature(snapshot)
-                if signature == route["last_signature"]:
+                date = self._digest_date(now, route, snapshot["run"])
+                if not date and signature == route["last_signature"]:
                     continue
                 content = self._status_card(settings, route, snapshot)
+                if date:
+                    from .feishu_cards import plain, text_block
+
+                    content["header"]["title"] = plain(f"自动开发每日简报 · {date}")
+                    content["body"]["elements"].insert(
+                        0, text_block(digest_summary(snapshot["run"]))
+                    )
+                delivery = f"digest:{date}" if date else signature
                 notifier.send_card(
                     route["chat_id"],
                     content,
-                    uuid=f"autonomous:{route['route_id']}:{signature}",
+                    uuid=f"autonomous:{route['route_id']}:{delivery}",
                 )
                 with self.store.transaction():
                     self.store.db.execute(
                         "UPDATE feishu_autonomous_routes SET last_signature=?,attempts=0,"
-                        "next_attempt=0,updated_at=datetime('now') WHERE route_id=?",
-                        (signature, route["route_id"]),
+                        "digest_date=COALESCE(?,digest_date),next_attempt=0,"
+                        "updated_at=datetime('now') WHERE route_id=?",
+                        (signature, date, route["route_id"]),
                     )
                 return True
             except Exception:

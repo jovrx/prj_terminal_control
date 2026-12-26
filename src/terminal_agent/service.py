@@ -97,7 +97,7 @@ class Manager:
         from .autonomous import AutonomousDevelopment
 
         self.acceptance = Acceptance(store, settings)
-        self.autonomous = AutonomousDevelopment(store, self.acceptance)
+        self.autonomous = AutonomousDevelopment(store, self.acceptance, wall_clock=wall_clock)
         from .roadmap import RoadmapAutomation
 
         self.roadmap = RoadmapAutomation(store, self.autonomous)
@@ -808,7 +808,7 @@ class Manager:
         observation = observations.get(task["terminal_id"])
         terminal = self.store.get_terminal(task["terminal_id"])
         if runtime.sent is None and not self.store.task_target_matches(task, terminal):
-            change(Status.NEEDS_MANUAL_CHECK, "终端项目已变化或无法确认，已阻止输入。")
+            change(Status.NEEDS_MANUAL_CHECK, "终端项目已变化或工作区无法确认，已阻止输入。")
             return
         if self.recovery.handle(task, runtime, observation):
             return
@@ -1239,7 +1239,7 @@ class Manager:
         task_id = task["task_id"]
         if not self.store.task_target_matches(task, self.store.get_terminal(task["terminal_id"])):
             self.store.transition(
-                task_id, Status.NEEDS_MANUAL_CHECK, "终端项目已变化，已阻止输入。"
+                task_id, Status.NEEDS_MANUAL_CHECK, "终端项目或工作区已变化，已阻止输入。"
             )
             return
         self.store.transition(task_id, Status.READY, "requested agent is ready")

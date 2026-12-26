@@ -29,6 +29,33 @@ DEFAULT_RULES = {
     "error": r"(?i)^\s*(?:error:|fatal:|agent exited|错误[:：]|执行失败)",
 }
 
+# Match CLI error lines, not prose about quotas or the ordinary context meter.
+_BLOCKER_PREFIX = (
+    r"(?i)^[\s!✕×⚠■⎿│●]*(?:(?:api error|error|fatal|错误|unexpected status)[:：\s]+"
+    r"(?:\d{3}\b[:\s-]*)?)?"
+)
+BLOCKER_MESSAGES = {
+    "context": "上下文已耗尽，请检查当前任务并整理上下文。",
+    "quota": "账户额度不足，请检查余额或计费状态。",
+    "auth": "鉴权失败，请检查登录状态或凭据。",
+}
+MANUAL_BLOCKERS = {
+    "context": re.compile(
+        _BLOCKER_PREFIX + r"(?:context_length_exceeded|context (?:window|length) "
+        r"(?:is full|exceeded|limit reached)|(?:codex )?ran out of room in the model['’]s "
+        r"context window|(?:this model['’]s )?maximum context length (?:is|exceeded)|"
+        r"prompt is too long|上下文(?:窗口|长度)?(?:已耗尽|已满|超出限制|超过限制))"
+    ),
+    "quota": re.compile(
+        _BLOCKER_PREFIX + r"(?:insufficient_quota|credits? exhausted|credit balance is too low|"
+        r"payment required|you exceeded your current quota|余额不足|额度不足|欠费)"
+    ),
+    "auth": re.compile(
+        _BLOCKER_PREFIX + r"(?:unauthorized\b|invalid (?:api[ _-]?key|token)|"
+        r"authentication_error|鉴权失败|认证失败)"
+    ),
+}
+
 UNKNOWN_CODEX_FOOTER = "unrecognized Codex status footer"
 CODEX_MODEL_STATUS = re.compile(
     r"(?i)^GPT-[\w.-]+[ \t]+(?:[a-z][a-z0-9.-]{0,31}[ \t]+)?"
@@ -327,6 +354,15 @@ class Detector:
             ):
                 return False
         return True
+
+    def manual_blocker(self, baseline, current, instruction=""):
+        tail = current.splitlines()[-12:]
+        for category, rule in MANUAL_BLOCKERS.items():
+            if any(rule.search(line) for line in tail) and self.has_new_error(
+                baseline, current, instruction, error_rule=rule
+            ):
+                return BLOCKER_MESSAGES[category]
+        return None
 
     def has_command_menu(self, baseline, current):
         new = set(self.new_lines(baseline, current))

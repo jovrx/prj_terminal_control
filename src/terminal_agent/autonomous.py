@@ -1,11 +1,15 @@
 """Persistent sequential development runs for unattended multi-version work."""
 
+import time
 import uuid
 
 from .acceptance import attempts, record_attempt, repair_hint, version_instruction
 from .models import STOPPED, Status, TaskRequest, now_iso
 from .storage import Conflict, NotFound
 
+TARGET_CHANGED = (
+    "终端项目、目录或工作区已变化，请恢复后重试；旧计划缺少快照时请取消并重新创建。"
+)
 ATTENTION_TASK_STATES = {
     Status.WAITING_APPROVAL,
     Status.WAITING_RECOVERY,
@@ -54,6 +58,14 @@ def initialize(store):
             "UPDATE autonomous_runs SET directory_key=(SELECT directory_key FROM projects p "
             "WHERE p.project_id=autonomous_runs.project_id)"
         )
+    for name, definition in (
+        ("scheduled_at", "REAL"), ("max_run_minutes", "INTEGER"), ("dispatch_until", "REAL"),
+    ):
+        if name not in columns:
+            store.db.execute(f"ALTER TABLE autonomous_runs ADD COLUMN {name} {definition}")
+    if "target_stamp" not in columns:
+        # Historical runs have no proven checkout; do not infer one from today's binding.
+        store.db.execute("ALTER TABLE autonomous_runs ADD COLUMN target_stamp TEXT")
     if "waiting_task" not in columns:
         store.db.execute("ALTER TABLE autonomous_runs ADD COLUMN waiting_task INTEGER DEFAULT 0")
     if "timeout_seconds" not in columns:
@@ -69,8 +81,9 @@ def initialize(store):
 class AutonomousDevelopment:
     """Advance one persisted development step only after its task is complete."""
 
-    def __init__(self, store, acceptance):
+    def __init__(self, store, acceptance, *, wall_clock=time.time):
         self.store, self.acceptance = store, acceptance
+        self.wall_clock = wall_clock
 
     def _run(self, run_id):
         rows = self.store._rows("SELECT * FROM autonomous_runs WHERE run_id=?", (run_id,))
@@ -85,6 +98,10 @@ class AutonomousDevelopment:
             terminal["project_id"] == run["project_id"]
             and project["machine_id"] == self.store.machine_id
             and project["directory_key"] == run["directory_key"]
+            and bool(run["target_stamp"])
+            and run["target_stamp"] == self.store.automation_targets(run["terminal_id"]).get(
+                run["terminal_id"]
+            )
         )
 
     def _steps(self, run_id):
@@ -124,7 +141,17 @@ class AutonomousDevelopment:
             )
             return [self._report(run) for run in runs]
 
-    def create(self, project_id, terminal_id, agent, steps, timeout_seconds=None, *, depends_on=()):
+    def create(
+        self, project_id, terminal_id, agent, steps, timeout_seconds=None, *, depends_on=(),
+        scheduled_at=None, max_run_minutes=None,
+    ):
+        start = self.wall_clock()
+        if scheduled_at is not None:
+            if scheduled_at <= start:
+                raise ValueError("定时启动时间必须晚于当前时间。")
+            start = scheduled_at
+        if max_run_minutes is not None and not 1 <= max_run_minutes <= 10080:
+            raise ValueError("派发时长必须在 1 到 10080 分钟之间。")
         project = self.store.get_project(project_id)
         terminal = self.store.get_terminal(terminal_id)
         if (
@@ -147,9 +174,14 @@ class AutonomousDevelopment:
             )
             if active:
                 raise Conflict("该终端已有未完成的自动开发计划")
+            stamp = self.store.automation_targets(terminal_id).get(terminal_id)
+            if not stamp:
+                raise Conflict("无法确认终端项目或工作区。")
             self.store.db.execute(
-                "INSERT INTO autonomous_runs(run_id,project_id,terminal_id,agent,status,current_step,last_error,created_at,updated_at,timeout_seconds,directory_key) "  # noqa: E501
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO autonomous_runs(run_id,project_id,terminal_id,agent,status,"
+                "current_step,last_error,created_at,updated_at,timeout_seconds,directory_key,"
+                "target_stamp,scheduled_at,max_run_minutes,dispatch_until) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     project_id,
@@ -162,6 +194,10 @@ class AutonomousDevelopment:
                     now,
                     timeout_seconds,
                     project["directory_key"],
+                    stamp,
+                    scheduled_at,
+                    max_run_minutes,
+                    start + max_run_minutes * 60 if max_run_minutes else None,
                 ),
             )
             # Only immutable edges to pre-existing runs: cycles cannot be introduced.
@@ -191,10 +227,16 @@ class AutonomousDevelopment:
         if pending is None:
             self._set_run(run_id, "COMPLETED", current_step=len(steps), last_error="")
             return
-        if not self._target_matches(run):
+        now = self.wall_clock()
+        if run["scheduled_at"] is not None and now < run["scheduled_at"]:
+            return
+        if run["dispatch_until"] is not None and now >= run["dispatch_until"]:
             self._set_run(
-                run_id, "WAITING_MANUAL", last_error="终端项目或目录已变化，请恢复后重试。"
+                run_id, "PAUSED", last_error="已到派发时限。手动恢复将开启同样时长的新窗口。"
             )
+            return
+        if not self._target_matches(run):
+            self._set_run(run_id, "WAITING_MANUAL", last_error=TARGET_CHANGED)
             return
         if pending["step_no"] == 0:
             dependencies = self._dependencies(run_id)
@@ -326,9 +368,9 @@ class AutonomousDevelopment:
         self._enqueue_next(run_id)
 
     def pause(self, run_id):
-        run = self._run(run_id)
-        if run["status"] == "RUNNING":
-            with self.store.transaction():
+        with self.store.transaction():
+            run = self._run(run_id)
+            if run["status"] == "RUNNING" or run["waiting_task"]:
                 self._set_run(run_id, "PAUSED")
         return self.detail(run_id)
 
@@ -339,7 +381,7 @@ class AutonomousDevelopment:
                 raise Conflict("该自动开发计划已经结束")
             if not self._target_matches(run):
                 self._set_run(
-                    run_id, "WAITING_MANUAL", last_error="终端项目或目录已变化，请恢复后重试。"
+                    run_id, "WAITING_MANUAL", last_error=TARGET_CHANGED
                 )
                 return self.detail(run_id)
             if self.store._rows(
@@ -348,6 +390,15 @@ class AutonomousDevelopment:
                 (run["terminal_id"], run_id),
             ):
                 raise Conflict("该终端已有其他未完成的自动开发计划")
+            now = self.wall_clock()
+            if (
+                run["status"] != "RUNNING" and run["dispatch_until"] is not None
+                and now >= run["dispatch_until"]
+            ):
+                self.store.db.execute(
+                    "UPDATE autonomous_runs SET dispatch_until=? WHERE run_id=?",
+                    (now + run["max_run_minutes"] * 60, run_id),
+                )
             if timeout_seconds is not None:
                 self.store.db.execute(
                     "UPDATE autonomous_runs SET timeout_seconds=? WHERE run_id=?",

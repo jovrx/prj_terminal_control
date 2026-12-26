@@ -86,7 +86,18 @@ class AutonomousStepCreate(BaseModel):
     instruction: str = Field(min_length=1, max_length=850)
 
 
-class AutonomousRunCreate(BaseModel):
+class DispatchWindow(BaseModel):
+    scheduled_at: AwareDatetime | None = None
+    max_run_minutes: int | None = Field(default=None, ge=1, le=10080)
+
+    def window(self):
+        return {
+            "scheduled_at": self.scheduled_at.timestamp() if self.scheduled_at else None,
+            "max_run_minutes": self.max_run_minutes,
+        }
+
+
+class AutonomousRunCreate(DispatchWindow):
     depends_on: list[str] = Field(default_factory=list, max_length=20)
     terminal_id: str = Field(min_length=1, max_length=80)
     agent: Literal["codex", "claude", "deepseek"]
@@ -101,7 +112,7 @@ class RoadmapPlanCreate(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
 
 
-class RoadmapRunCreate(BaseModel):
+class RoadmapRunCreate(DispatchWindow):
     terminal_id: str = Field(min_length=1, max_length=80)
     agent: Literal["codex", "claude", "deepseek"]
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
@@ -518,6 +529,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                     body.agent,
                     roadmap["steps"],
                     body.timeout_seconds,
+                    **body.window(),
                 )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -538,6 +550,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
                     [step.model_dump() for step in body.steps],
                     body.timeout_seconds,
                     depends_on=body.depends_on,
+                    **body.window(),
                 )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc

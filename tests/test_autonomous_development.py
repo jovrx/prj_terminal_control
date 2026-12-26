@@ -182,3 +182,72 @@ def test_directory_change_blocks_next_version(tmp_path):
         assert not auto.resume(run["run_id"])["steps"][1]["task_id"]
     finally:
         store.close()
+
+
+def test_pause_during_approval_survives_completion_and_restart(tmp_path):
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        auto = manager.autonomous
+        run = auto.create(project, terminal, "codex", versions())
+        task_id = run["steps"][0]["task_id"]
+        store.db.execute("UPDATE tasks SET status='WAITING_APPROVAL' WHERE task_id=?", (task_id,))
+        auto.reconcile()
+        assert auto.pause(run["run_id"])["status"] == "PAUSED"
+        finish(store, task_id, "TERMLOOPER: PASS")
+    finally:
+        store.close()
+    store = Store(tmp_path / "autonomous.db")
+    try:
+        auto = Manager(Settings(), store, FakeWindows()).autonomous
+        auto.reconcile()
+        assert not auto.detail(run["run_id"])["steps"][1]["task_id"]
+        second = auto.resume(run["run_id"])["steps"][1]["task_id"]
+        assert second and second != task_id
+        assert auto.resume(run["run_id"])["steps"][1]["task_id"] == second
+    finally:
+        store.close()
+
+
+def test_ten_scheduled_versions_reopen_db_without_duplicate_dispatch(tmp_path):
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        manager.autonomous.wall_clock = lambda: 100
+        run = manager.autonomous.create(
+            project, terminal, "codex", versions() * 5, scheduled_at=200
+        )
+        assert not store.list_tasks()
+    finally:
+        store.close()
+    for step in range(10):
+        store = Store(tmp_path / "autonomous.db")
+        try:
+            auto = Manager(Settings(), store, FakeWindows(), wall_clock=lambda: 200).autonomous
+            auto.reconcile()
+            auto.reconcile()
+            current = auto.detail(run["run_id"])["steps"][step]
+            assert current["task_id"] and len(store.list_tasks()) == step + 1
+            finish(store, current["task_id"], "TERMLOOPER: PASS")
+            if step == 9:
+                auto.reconcile()
+                result = auto.detail(run["run_id"])
+                assert result["status"] == "COMPLETED" and len(result["attempts"]) == 10
+        finally:
+            store.close()
+
+
+def test_missing_legacy_snapshot_and_expired_schedule_do_not_dispatch(tmp_path):
+    store, manager, project, terminal = setup(tmp_path)
+    try:
+        auto = manager.autonomous
+        auto.wall_clock = lambda: 100
+        run = auto.create(
+            project, terminal, "codex", versions(), scheduled_at=200, max_run_minutes=1
+        )
+        auto.wall_clock = lambda: 300
+        auto.reconcile()
+        assert auto.detail(run["run_id"])["status"] == "PAUSED" and not store.list_tasks()
+        store.db.execute("UPDATE autonomous_runs SET target_stamp=NULL")
+        assert auto.resume(run["run_id"])["status"] == "WAITING_MANUAL"
+        assert not store.list_tasks()
+    finally:
+        store.close()

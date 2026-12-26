@@ -189,6 +189,7 @@ class Settings(BaseModel):
     auto_recovery: bool = True
     recovery_min_minutes: int = Field(default=10, ge=1, le=1440)
     recovery_max_minutes: int = Field(default=30, ge=1, le=1440)
+    recovery_max_attempts: int = Field(default=10, ge=1, le=100)
     recovery_max_wait_hours: int = Field(default=24, ge=1, le=168)
     stable_samples: int = Field(default=2, ge=2, le=10)
     completion_stable_samples: int = Field(default=3, ge=2, le=10)
@@ -201,6 +202,8 @@ class Settings(BaseModel):
     deepseek_command: str = "dsh"
     screenshot_retention_days: int | None = Field(default=None, ge=1, le=3650)
     autonomous_checks: dict[str, ProjectChecks] = Field(default_factory=dict, repr=False)
+    autonomous_digest_hour: int | None = Field(default=None, ge=0, le=23)
+    autonomous_quiet_hours: tuple[int, int] | None = None
     autonomous_max_repairs: int = Field(default=0, ge=0, le=5)
     development_target_branch: str = ""
     development_check_commands: list[list[str]] = Field(default_factory=list)
@@ -219,6 +222,10 @@ class Settings(BaseModel):
             self.fleet.node_token, *self.fleet.node_tokens.values(),
         ):
             raise ValueError("节点令牌与管理 API 令牌必须不同")
+        if self.autonomous_quiet_hours:
+            start, end = self.autonomous_quiet_hours
+            if not (0 <= start <= 23 and 0 <= end <= 23 and start != end):
+                raise ValueError("自动开发免打扰起止小时须为两个不同的 0–23 整数")
         if self.recovery_max_minutes < self.recovery_min_minutes:
             raise ValueError("自动恢复最大间隔不能小于最小间隔")
         app_ids = [

@@ -1,6 +1,6 @@
 """Read-only operational totals. Do not include tasks, paths, user IDs or credentials."""
 
-from .detector import UNKNOWN_CODEX_FOOTER
+from .detector import BLOCKER_MESSAGES, UNKNOWN_CODEX_FOOTER
 from .storage_maintenance import _reader
 
 
@@ -13,6 +13,10 @@ def runtime_summary(manager, gateway):
             (UNKNOWN_CODEX_FOOTER,),
         ).fetchone()
         counts = dict(db.execute("SELECT status,COUNT(*) FROM tasks GROUP BY status"))
+        blockers = dict(db.execute(
+            "SELECT error,COUNT(*) FROM tasks WHERE status='NEEDS_MANUAL_CHECK' AND reserved=1 "
+            "AND error IN (?,?,?) GROUP BY error", tuple(BLOCKER_MESSAGES.values()),
+        ))
         finished = sum(counts.get(s, 0) for s in ("COMPLETED", "FAILED", "TIMEOUT"))
         duration = db.execute(
             "SELECT AVG(duration_seconds) FROM tasks WHERE status='COMPLETED'"
@@ -49,6 +53,9 @@ def runtime_summary(manager, gateway):
             "visible": visible,
             "unknown_agent": unknown,
             "unrecognized_codex_footer": footer,
+        },
+        "manual_blockers": {
+            key: blockers.get(reason, 0) for key, reason in BLOCKER_MESSAGES.items()
         },
         "local_tasks": {
             "by_status": counts,
