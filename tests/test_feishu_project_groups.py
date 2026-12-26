@@ -111,6 +111,89 @@ def press(runtime, group, card, label, **kwargs):
     return click(runtime.cards, runtime.settings, card, label, chat=group, **kwargs)
 
 
+def shortcut(runtime, group, panel, label, event_id="shortcut"):
+    result = press(runtime, group, panel, label, event_id=event_id)
+    assert result["toast"]["type"] == "success" and "card" not in result
+    _, message_id, payload = runtime.replies.get_nowait()
+    assert not message_id and payload["key"][2] == group
+    return payload["group_panel"]
+
+
+def check_shortcuts(panel):
+    footer = panel["body"]["elements"][-1]
+    labels = ["终端", "最近任务", "自动开发"]
+    assert [btn["text"]["content"] for btn in buttons(footer)] == labels
+    for label in labels:
+        assert sum(b["text"]["content"] == label for b in buttons(panel)) == 1
+
+
+def test_group_plain_terminal_is_exact_authorized_and_idempotent(groups):
+    _, runtime, gateway, *_ = groups
+    for number, text in enumerate(("终端", "任务：执行", "菜单", "自动开发", "我的终端")):
+        user = "ou_legacy" if not number else CHAT[1]
+        assert incoming(runtime, GROUP_A, number, text, mentioned=None, user=user) == {
+            "ignored": True,
+        }
+    assert runtime.replies.empty()
+    assert incoming(runtime, GROUP_A, 9, " 终端 ", mentioned=None) == {"handled": True}
+    assert incoming(runtime, GROUP_A, 9, "终端", mentioned=None)["duplicate"]
+    panel = runtime.replies.get_nowait()[2]["group_reply"]["card"]
+    assert panel["header"]["title"]["content"] == "终端操作"
+    check_shortcuts(panel)
+    assert runtime.replies.empty() and not gateway.store.list_tasks()
+
+
+def test_group_shortcuts_post_fresh_scoped_cards(groups, monkeypatch):
+    client, runtime, gateway, _, local, remote, _ = groups
+    local = dict(local, operators=[CHAT[1], "ou_second"])
+    assert client.put(f"{URL}/{GROUP_A}", headers=ADMIN, json=local).status_code == 200
+    panel = open_group(runtime, GROUP_A, 10)
+    check_shortcuts(panel)
+    assert press(runtime, GROUP_B, panel, "终端")["toast"]["type"] == "error"
+    assert press(runtime, GROUP_A, panel, "终端", user="ou_legacy")["toast"]["type"] == "error"
+    delivered = []
+
+    def send(chat, card, *, uuid, valid):
+        if valid():
+            delivered.append((chat, uuid, card))
+
+    monkeypatch.setattr(runtime.notifier, "send_card", send)
+    for event_id in ("first", "first", "second"):
+        result = press(runtime, GROUP_A, panel, "终端", user="ou_second", event_id=event_id)
+        assert "card" not in result and result["toast"]["type"] == "success"
+    assert runtime.replies.qsize() == 2
+    runtime.flush()
+    runtime.flush()
+    assert [chat for chat, _, _ in delivered] == [GROUP_A, GROUP_A]
+    assert delivered[0][1] != delivered[1][1]
+    assert delivered[0][2] != delivered[1][2]
+    assert gateway.selection((CHAT[0], "ou_second", GROUP_A))["project_id"] == local["project_id"]
+    assert press(runtime, GROUP_A, delivered[0][2], "查看状态")["toast"]["type"] == "error"
+    assert press(runtime, GROUP_A, panel, "终端", event_id="queued")["toast"]["type"] == "success"
+    assert client.put(f"{URL}/{GROUP_A}", headers=ADMIN, json=remote).status_code == 200
+    assert press(runtime, GROUP_A, panel, "终端", event_id="stale")["toast"]["type"] == "error"
+    runtime.flush()
+    assert not runtime.reply_failed and len(delivered) == 2
+
+
+def test_terminal_shortcut_uses_current_project_inventory(groups):
+    _, runtime, gateway, _, local, *_ = groups
+    panel = open_group(runtime, GROUP_A, 11)
+    backend = FakeWindows()
+    backend.windows.append(replace(backend.window, hwnd=11, pid=101, title="第二个终端"))
+    rows = gateway.store.sync_windows(backend.windows)
+    second = next(row["terminal_id"] for row in rows if row["hwnd"] == 11)
+    gateway.store.assign_project(second, local["project_id"])
+    listing = shortcut(runtime, GROUP_A, panel, "终端", event_id="many")
+    assert listing["header"]["title"]["content"] == "终端控制台"
+    assert sum(b["text"]["content"] == "选择此终端" for b in buttons(listing)) == 2
+    check_shortcuts(listing)
+    gateway.store.assign_project(second, None)
+    workspace = shortcut(runtime, GROUP_A, listing, "终端", event_id="one")
+    assert workspace["header"]["title"]["content"] == "终端操作"
+    check_shortcuts(workspace)
+
+
 def select_project(runtime, group, projects, project_label):
     item = next(
         row for row in projects["body"]["elements"]
@@ -327,7 +410,7 @@ def test_project_group_menu_publishes_shared_console_and_opens_scoped_cards(grou
         if path == menu_path:
             addition = data["menu_tree"]["chat_menu_top_levels"]
             assert addition == [
-                menu_item("终端", 12),
+                menu_item("定位面板", 12),
                 {
                     "chat_menu_item": {"name": "项目管理", "action_type": "NONE"},
                     "children": [menu_item("绑定项目", 12), menu_item("解绑项目", 12)],
@@ -381,11 +464,11 @@ def test_project_group_menu_publishes_shared_console_and_opens_scoped_cards(grou
         assert len(menus) == 2
         assert len(menu_writes) == 2
         assert f"{link}12" in replies[0]
-        assert replies[1:] == ["已设置群菜单「终端」和「项目管理」。"] * 2
+        assert replies[1:] == ["已设置群菜单「定位面板」和「项目管理」。"] * 2
         assert console["header"]["title"]["content"] == "终端控制台"
         assert [btn["text"]["content"] for btn in buttons(console)] == [
-            "选择此终端", "刷新终端", "检测项目归属", "最近任务", "自动开发",
-            "绑定项目", "解绑项目",
+            "选择此终端", "刷新终端", "检测项目归属", "绑定项目", "解绑项目",
+            "终端", "最近任务", "自动开发",
         ]
         denied = press(runtime, GROUP_A, console, "选择此终端", user="ou_legacy")
         assert denied["toast"]["type"] == "error"
@@ -449,7 +532,8 @@ def test_project_group_menu_publishes_shared_console_and_opens_scoped_cards(grou
         assert gateway.groups.menu_card(CHAT[0], GROUP_A, "终端")["message_app_link"] == f"{link}17"
 
 
-def test_project_group_menu_upgrades_the_managed_legacy_entry(groups, monkeypatch):
+@pytest.mark.parametrize("old_name", ["项目控制台", "终端"])
+def test_project_group_menu_upgrades_the_managed_legacy_entry(groups, monkeypatch, old_name):
     _, runtime, gateway, _, _, _, _ = groups
     app_id = runtime.settings.app_id
     links = {
@@ -468,7 +552,7 @@ def test_project_group_menu_upgrades_the_managed_legacy_entry(groups, monkeypatc
         {
             "chat_menu_top_level_id": "old",
             "chat_menu_item": {
-                "name": "项目控制台", "action_type": "REDIRECT_LINK",
+                "name": old_name, "action_type": "REDIRECT_LINK",
                 "redirect_link": {"common_url": links["终端"]},
             },
         },
@@ -490,8 +574,8 @@ def test_project_group_menu_upgrades_the_managed_legacy_entry(groups, monkeypatc
                 menus.append(manager | {"chat_menu_top_level_id": "new"})
             elif request.method == "PATCH":
                 assert path.endswith("/menu_items/old")
-                assert data == {"update_fields": ["NAME"], "chat_menu_item": {"name": "终端"}}
-                menus[1]["chat_menu_item"]["name"] = "终端"
+                assert data == {"update_fields": ["NAME"], "chat_menu_item": {"name": "定位面板"}}
+                menus[1]["chat_menu_item"]["name"] = "定位面板"
             else:
                 order = data["chat_menu_top_level_ids"]
                 assert order == ["old", "new", "other"]
@@ -505,7 +589,7 @@ def test_project_group_menu_upgrades_the_managed_legacy_entry(groups, monkeypatc
         for _ in range(2):
             assert runtime.notifier.install_group_menu(GROUP_A, links, valid=lambda: True)
     assert writes == ["menu_tree", "old", "sort"]
-    assert [item["chat_menu_item"]["name"] for item in menus] == ["终端", "项目管理", "群资料"]
+    assert [item["chat_menu_item"]["name"] for item in menus] == ["定位面板", "项目管理", "群资料"]
 
 
 def test_group_binding_command_checks_actual_mention_and_target_availability(groups, monkeypatch):
@@ -613,7 +697,7 @@ def test_same_bot_isolates_two_project_groups_and_dispatches_scoped_task(
     assert [item["chat_id"] for item in bindings["groups"]] == [GROUP_A, GROUP_B]
     assert incoming(runtime, GROUP_A, 1, "终端", user="ou_legacy") == {"ignored": True}
     assert incoming(runtime, GROUP_A, 2, "终端", mentioned="ou_other") == {"ignored": True}
-    assert incoming(runtime, GROUP_A, 3, "终端", mentioned=None) == {"ignored": True}
+    assert incoming(runtime, GROUP_A, 3, "终端状态", mentioned=None) == {"ignored": True}
     assert runtime.replies.empty()
 
     a = open_group(runtime, GROUP_A, 4)
@@ -680,6 +764,7 @@ def test_same_bot_isolates_two_project_groups_and_dispatches_scoped_task(
         report(status)
     assert not delivered
     report(Status.WAITING_APPROVAL)
+    check_shortcuts(delivered[-1][1])
     assert "等待人工确认" in json.dumps(delivered[-1][1], ensure_ascii=False)
     report(Status.RUNNING, tracking_overdue=True)
     assert "执行时间较长" in json.dumps(delivered[-1][1], ensure_ascii=False)
@@ -698,17 +783,20 @@ def test_same_bot_isolates_two_project_groups_and_dispatches_scoped_task(
     text = press(runtime, GROUP_B, result, "查看任务结果")["card"]["data"]
     assert "只发项目 B" in json.dumps(text, ensure_ascii=False)
     assert press(runtime, GROUP_A, result, "查看任务结果")["toast"]["type"] == "error"
-    recent = press(runtime, GROUP_B, selected, "最近任务")["card"]["data"]
+    check_shortcuts(result)
+    check_shortcuts(text)
+    recent = shortcut(runtime, GROUP_B, result, "最近任务")
     assert recent["header"]["title"]["content"] == "最近任务"
     assert press(runtime, GROUP_A, recent, "查看任务")["toast"]["type"] == "error"
     task = press(runtime, GROUP_B, recent, "查看任务")["card"]["data"]
+    check_shortcuts(task)
     assert "查看任务结果" in [item["text"]["content"] for item in buttons(task)]
 
 
 def test_rebinding_revokes_old_cards_queued_replies_and_autonomous_runs(groups, monkeypatch):
     client, runtime, gateway, node, local, target, _ = groups
     terminal = open_group(runtime, GROUP_B, 6)
-    panel = press(runtime, GROUP_B, terminal, "自动开发")["card"]["data"]
+    panel = shortcut(runtime, GROUP_B, terminal, "自动开发")
     manual = press(runtime, GROUP_B, panel, "手动填写版本")["card"]["data"]
     started = press(
         runtime, GROUP_B, manual, "启动自动开发", fields={"steps": "V1\n执行第一版\n---\nV2\n继续"},
@@ -789,7 +877,7 @@ def test_standalone_group_dispatch_preserves_private_terminal_card(tmp_path, mon
             b["text"]["content"] for b in buttons(selected) if not b.get("disabled")
         }
         assert {"查看截图", "查看当前终端文字", "回车", "最近任务"} <= group_labels
-        group_auto = press(runtime, GROUP_A, selected, "自动开发")["card"]["data"]
+        group_auto = shortcut(runtime, GROUP_A, selected, "自动开发")
         private_auto = press(runtime, CHAT[2], private_panel, "自动开发")["card"]["data"]
         assert group_auto["header"] == private_auto["header"]
         assert [b["text"] for b in buttons(group_auto)] == [

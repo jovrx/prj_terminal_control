@@ -24,6 +24,8 @@ from .storage import Conflict
 
 log = logging.getLogger(__name__)
 API_ROOT = "https://open.feishu.cn/open-apis"
+# Keep the stored link key for existing installations; this is a locator, not a callback.
+GROUP_LOCATOR = "定位面板"
 
 
 class FeishuBusy(Conflict):
@@ -662,7 +664,7 @@ class Notifier:
         for level in levels:
             item = level.get("chat_menu_item") or {}
             link = (item.get("redirect_link") or {}).get("common_url")
-            if item.get("name") in {"终端", "项目控制台"} and link in {
+            if item.get("name") in {GROUP_LOCATOR, "终端", "项目控制台"} and link in {
                 links["终端"], previous_links["终端"],
             }:
                 terminal = level
@@ -685,7 +687,7 @@ class Notifier:
         terminal, management = self._find_project_group_menus(levels, links)
         return bool(
             terminal and management and levels[:2] == [terminal, management]
-            and terminal["chat_menu_item"]["name"] == "终端"
+            and terminal["chat_menu_item"]["name"] == GROUP_LOCATOR
         )
 
     def install_group_menu(self, chat_id, links, *, valid, previous_links=None):
@@ -693,7 +695,7 @@ class Notifier:
 
         def redirect(name):
             return {"chat_menu_item": {
-                "name": name, "action_type": "REDIRECT_LINK",
+                "name": GROUP_LOCATOR if name == "终端" else name, "action_type": "REDIRECT_LINK",
                 "redirect_link": {"common_url": links[name]},
             }}
 
@@ -725,8 +727,9 @@ class Notifier:
         ):
             existing = item["chat_menu_item"]
             updates, fields = {}, []
-            if existing["name"] != entry:
-                updates["name"] = entry
+            label = GROUP_LOCATOR if entry == "终端" else entry
+            if existing["name"] != label:
+                updates["name"] = label
                 fields.append("NAME")
             if (existing.get("redirect_link") or {}).get("common_url") != links[entry]:
                 updates["redirect_link"] = {"common_url": links[entry]}

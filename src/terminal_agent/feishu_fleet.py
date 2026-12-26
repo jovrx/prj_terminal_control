@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from .acceptance import attempt_summary
 from .command_catalog import input_kind, shortcut_catalog
-from .feishu import FeishuAPIError, FeishuBusy
+from .feishu import GROUP_LOCATOR, FeishuAPIError, FeishuBusy
 from .feishu_autonomous import FeishuAutonomousControls, autonomous_form_card, autonomous_menu
 from .feishu_cards import (
     NO_TASK,
@@ -263,7 +263,8 @@ class FeishuFleetControls:
                 machine_id=machine_id, project_id=project_id, operators={user_id},
             )
             self.gateway.groups.set(app_id, chat_id, binding["bot_open_id"], target)
-            route_id = self.group(key)["route_id"]
+            route = self.group(key)
+            route_id = route["route_id"]
             try:
                 rename_queued = self.cards.send(settings, message_id, {
                     "group_rename": group_name, "key": key, "route_id": route_id,
@@ -277,7 +278,8 @@ class FeishuFleetControls:
         return response("项目群已绑定", card("项目群已绑定", [
             text_block(label),
             text_block(rename_status),
-            text_block("使用群菜单「终端」，或发送「@机器人 菜单」补建入口。"),
+            text_block("点击下方「终端」打开新卡片，或在群里发送「终端」。"),
+            self.group_shortcuts(settings, chat_id, route),
         ], "green"))
 
     def deliver_group_rename(self, message_id, content, notifier):
@@ -353,7 +355,7 @@ class FeishuFleetControls:
             if installed:
                 text = (
                     "群菜单已初始化。请打开「项目管理 → 绑定项目」选择机器和项目。"
-                    if initialize else "已设置群菜单「终端」和「项目管理」。"
+                    if initialize else f"已设置群菜单「{GROUP_LOCATOR}」和「项目管理」。"
                 )
             elif initialize:
                 text = "群菜单未建成。请检查机器人管理群菜单的权限和菜单位置，再点击初始化重试。"
@@ -412,10 +414,25 @@ class FeishuFleetControls:
                 links[entry] = link
         return links
 
+    @staticmethod
+    def shortcut_row(token):
+        return row(
+            button("终端", token, "group_console_open", entry="终端"),
+            button("最近任务", token, "group_console_open", entry="任务状态"),
+            button("自动开发", token, "group_console_open", entry="自动开发"),
+        )
+
+    def group_shortcuts(self, settings, chat_id, route, *, target=None):
+        # Navigation is shared, but the new card belongs to the operator who clicked.
+        token = self.cards._context(
+            settings, "", chat_id, kind="group_shortcuts", route_id=route["route_id"],
+            target={field: target[field] for field in TARGET} if target else None,
+        )
+        return self.shortcut_row(token)
+
     def group_console_card(self, settings, chat_id, bot_open_id, *, initialize):
         token = self.cards._context(settings, "", chat_id, kind="group_console")
-        elements = [row(*(button(entry, token, "group_console_open", entry=entry)
-                          for entry in GROUP_CONSOLE_ITEMS))]
+        elements = [self.shortcut_row(token)]
         elements.extend(self.group_management_controls(settings, chat_id, bot_open_id))
         if initialize:
             token = self.cards._context(settings, "", chat_id, kind="group_setup")
@@ -464,8 +481,8 @@ class FeishuFleetControls:
             control("所有终端" if len(terminals) > PAGE_SIZE else "刷新终端", "终端"),
             control("检测项目归属", "scan", disabled=not can_scan),
         ))
-        elements.append(row(control("最近任务", "任务状态"), control("自动开发", "自动开发")))
         elements.extend(self.group_management_controls(settings, chat_id, route["bot_open_id"]))
+        elements.append(self.shortcut_row(token))
         return card("终端控制台", elements)
 
     def refresh_group_menu(self, settings, notifier):
@@ -558,7 +575,7 @@ class FeishuFleetControls:
         app_id, user_id, chat_id = key
         if (
             not context or context["kind"] not in {
-                "group_console", "group_management", "group_terminal_menu",
+                "group_console", "group_management", "group_terminal_menu", "group_shortcuts",
             }
             or (context["app_id"], context["chat_id"]) != (app_id, chat_id)
         ):
@@ -578,9 +595,13 @@ class FeishuFleetControls:
                 raise Conflict("本群尚未绑定，请打开「项目管理 → 绑定项目」。")
             elif not permits(route, user_id):
                 raise Conflict("请联系项目群管理员开通操作权限。")
-            if terminal_menu and context["route_id"] != route["route_id"]:
-                raise Conflict("项目群绑定已变化，请重新打开群菜单中的「终端」。")
-            event_id = header["event_id"]
+            if (terminal_menu or context["kind"] == "group_shortcuts") and (
+                context["route_id"] != route["route_id"]
+            ):
+                raise Conflict("项目群绑定已变化，请在群里重新发送「终端」。")
+            event_id = header.get("event_id")
+            if not isinstance(event_id, str) or not 1 <= len(event_id) <= 200:
+                raise ValueError("invalid event id")
             claim = f"feishu-group-console:{app_id}:{chat_id}:{event_id}"
             if self.store.claim_capture_request(claim, self.cards.clock()):
                 revision = route["route_id"] if route else None
@@ -598,6 +619,10 @@ class FeishuFleetControls:
                     )
                     self.project_suggestions.queue(settings, token, event_id)
                     return response("正在检测项目归属，完成后将在本群发送结果。")
+                elif entry == "自动开发" and (target := context.get("target")):
+                    if not permits(route, user_id, target):
+                        raise Conflict("终端不属于当前绑定项目。")
+                    panel = self.autonomous_panel(settings, key, target)
                 else:
                     panel = self.group_panel(settings, key, route, entry)
                 self.cards.send(settings, "", {
@@ -691,14 +716,18 @@ class FeishuFleetControls:
             button("刷新任务", token, "fleet_recent"),
             button("选择终端", token, "fleet_terminals", page=0),
         ))
+        if route := self.group(key):
+            elements.append(self.group_shortcuts(settings, key[2], route))
         return card("最近任务", elements)
 
     def task_status(self, settings, key, task_id, *, image_upload_failed=False):
         self.gateway.owned_task(key, task_id)
         task = self.gateway.console_task(task_id)
         token = self.context(settings, key, kind="fleet_task_status", task_id=task_id)
-        if self.group(key):
-            return self.group_task_status(task, token, image_upload_failed=image_upload_failed)
+        if route := self.group(key):
+            panel = self.group_task_status(task, token, image_upload_failed=image_upload_failed)
+            panel["body"]["elements"].append(self.group_shortcuts(settings, key[2], route))
+            return panel
         status = FLEET_TASK_STATES.get(task["status"], "处理中")
         elements = [
             text_block(f"{status} · {task_id[:12]}"),
@@ -758,12 +787,13 @@ class FeishuFleetControls:
         elements.append(row(button("终端管理", token, "fleet_manage_terminal")))
         return card("任务状态", elements)
 
-    def group_task_result(self, key, task_id, token):
+    def group_task_result(self, settings, key, task_id, token):
         self.gateway.owned_task(key, task_id)
         task = self.gateway.console_task(task_id)
         return card("任务文字结果", [
             text_block(task["result"] or "此任务没有已保存的文字结果。"),
             row(button("返回任务", token, "fleet_task_status")),
+            self.group_shortcuts(settings, key[2], self.group(key)),
         ], "green")
 
     def group_reply_allowed(self, key, route_id):
@@ -834,7 +864,10 @@ class FeishuFleetControls:
         if not permits(route, key[1]):
             return {"ignored": True}
         mentioned, command = group_mention(message, content)
-        if mentioned != route["bot_open_id"]:
+        text = content.get("text")
+        if not message.get("mentions") and isinstance(text, str) and text.strip() == "终端":
+            command = "终端"
+        elif mentioned != route["bot_open_id"]:
             return {"ignored": True}
         task = re.fullmatch(r"任务\s*[:：]\s*(.*)", command, re.S)
         stop = re.fullmatch(r"停止跟踪\s+([a-fA-F0-9]{8}|[a-fA-F0-9]{32})", command)
@@ -955,13 +988,13 @@ class FeishuFleetControls:
                 else "请在目标机器打开终端，将它分配到此项目并启动 Agent。"
             ))
         elements.extend(self.navigation(token, "fleet_terminals", page, last))
-        elements.append(row(
-            button("最近任务", token, "fleet_recent"),
-            button("刷新终端", token, "fleet_terminals", page=page),
-        ))
+        refresh = button("刷新终端", token, "fleet_terminals", page=page)
         if group:
+            elements.append(row(refresh))
             elements.append(self.project_suggestions.control(token, machine_id))
+            elements.append(self.group_shortcuts(settings, key[2], group))
         else:
+            elements.append(row(button("最近任务", token, "fleet_recent"), refresh))
             elements.append(row(button("返回项目", token, "fleet_projects", page=0)))
         return terminal_list_card(elements, page, last + 1)
 
@@ -1128,7 +1161,6 @@ class FeishuFleetControls:
             catalog=catalog, category=category, menu=menu,
             draft=draft, submission=submission or secrets.token_hex(16), **target,
         )
-        auto_token = self.context(settings, key, kind="fleet_autonomous_target", **target)
         admission = "可发送任务" if terminal.ready else "暂不可发送"
         group = self.group(key)
         local_group = bool(group and target["machine_id"] == self.store.machine_id)
@@ -1164,15 +1196,20 @@ class FeishuFleetControls:
             management.append(row(button("切换项目", token, "fleet_projects", page=0)))
         controls = [
             terminal_preview(token, prefix="fleet_", enabled=local_group),
-            row(button("自动开发", auto_token, "fleet_autonomous_open")),
             terminal_keys(token, terminal.agent, prefix="fleet_", enabled=local_group),
             collapsed("终端管理", management),
             collapsed("终端详情", [text_block(
                 f"项目：{project.name}\n机器：{name}\n终端：{terminal.name}\n状态：{admission}"
             )]),
-            row(button("查看状态", token, "fleet_workspace"),
-                button("最近任务", token, "fleet_recent")),
         ]
+        status = button("查看状态", token, "fleet_workspace")
+        if group:
+            controls.append(row(status))
+            controls.append(self.group_shortcuts(settings, key[2], group, target=target))
+        else:
+            auto_token = self.context(settings, key, kind="fleet_autonomous_target", **target)
+            controls.insert(1, row(button("自动开发", auto_token, "fleet_autonomous_open")))
+            controls.append(row(status, button("最近任务", token, "fleet_recent")))
         return terminal_workspace(summary, form_controls, controls)
 
     def action(self, settings, context, operation, value, form_value, token, *, event_id=None):
@@ -1233,7 +1270,8 @@ class FeishuFleetControls:
             if operation == "fleet_task_status":
                 return response("状态已刷新", self.task_status(settings, key, task_id))
             if group and operation == "fleet_task_result":
-                return response("已打开任务文字结果", self.group_task_result(key, task_id, token))
+                result = self.group_task_result(settings, key, task_id, token)
+                return response("已打开任务文字结果", result)
             if group and operation == "fleet_task_image":
                 self.gateway.owned_task(key, task_id)
                 if not isinstance(event_id, str) or not 1 <= len(event_id) <= 200:
@@ -1451,6 +1489,8 @@ class FeishuFleetControls:
                 "取消会撤回待派发版本并停止跟踪。已启动的 Agent 会继续运行。"
             ))
         elements.extend(row(*controls[i:i + 2]) for i in range(0, len(controls), 2))
+        if route := self.group(key):
+            elements.append(self.group_shortcuts(settings, key[2], route))
         return card("自动开发计划", elements, "green" if status == "COMPLETED" else "blue")
 
     def confirm_stop(self, settings, key, task_id):
