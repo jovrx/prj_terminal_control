@@ -359,6 +359,7 @@ def test_failed_start_releases_prepared_database_and_http_resources(tmp_path):
 @pytest.mark.skipif(__import__("sys").platform != "win32", reason="Win32 tray cleanup")
 def test_native_setup_failure_closes_controller_and_preserves_original_error(monkeypatch):
     import uuid
+    from concurrent.futures import ThreadPoolExecutor
 
     import win32gui
 
@@ -376,10 +377,16 @@ def test_native_setup_failure_closes_controller_and_preserves_original_error(mon
     monkeypatch.setattr(tray_windows, "TrayInstance", lambda: instance("Local\\" + name))
     icon = tray_windows.WindowsTray(managed)
     icon.show_icon = lambda **kwargs: (_ for _ in ()).throw(RuntimeError("simulated icon failure"))
-    with pytest.raises(RuntimeError, match="simulated icon failure"):
-        icon.run()
-    assert closed == [True]
-    assert not win32gui.IsWindow(icon.hwnd)
+
+    def check_cleanup():
+        with pytest.raises(RuntimeError, match="simulated icon failure"):
+            icon.run()
+        assert closed == [True]
+        assert not win32gui.IsWindow(icon.hwnd)
+
+    # WM_DESTROY posts WM_QUIT. Keep it off the test runner's dialog message queue.
+    with ThreadPoolExecutor(max_workers=1) as ui:
+        ui.submit(check_cleanup).result()
 
 
 def test_summary_updates_and_clears_on_disconnect_or_monitor_error():

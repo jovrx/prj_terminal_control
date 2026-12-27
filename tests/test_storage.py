@@ -132,3 +132,53 @@ def test_existing_database_adds_long_running_tracking_fields_without_changing_hi
         assert historical["summary"] == "historical timeout"
     finally:
         reopened.close()
+
+
+def test_recent_reads_skip_unrelated_archived_rows(store):
+    target, other = store.sync_windows(
+        [
+            RawWindow(10, 100, "WindowsTerminal.exe", 1.0, "A"),
+            RawWindow(11, 101, "WindowsTerminal.exe", 2.0, "B"),
+        ]
+    )
+    terminal_id = target["terminal_id"]
+    with store.transaction():
+        store.db.executemany(
+            "INSERT INTO tasks(task_id,terminal_id,agent,instruction,status,reserved,"
+            "created_at,updated_at) VALUES (?,?,'codex','test','COMPLETED',0,'2026','2026')",
+            [("first", terminal_id), ("second", terminal_id)]
+            + [(str(i), other["terminal_id"]) for i in range(2000)],
+        )
+        store.db.execute("INSERT INTO history(task_id,status) SELECT task_id,status FROM tasks")
+        store.db.execute(
+            "INSERT INTO outbox(task_id,delivered_at) SELECT task_id,'2026' FROM tasks"
+        )
+        store.db.execute("INSERT INTO outbox(task_id) VALUES ('second')")
+
+        store.db.execute(
+            "INSERT INTO terminal_launches(request_id,directory,display_name,marker,status,"
+            "terminal_id,created_at) SELECT task_id,'dir','test',task_id,'opened',terminal_id,"
+            "created_at FROM tasks"
+        )
+
+    # Bound SQLite VM work, not wall time. Even one full scan would exceed this budget.
+    store.db.set_progress_handler(lambda: 1, 5000)
+    try:
+        assert store.get_terminal(terminal_id)["present"]
+        assert [t["task_id"] for t in store.list_tasks(limit=2)] == ["1999", "1998"]
+        scoped = store.list_tasks(terminal_id=terminal_id, limit=2)
+        assert [t["task_id"] for t in scoped] == ["second", "first"]
+        assert [h["status"] for h in store.history("first")] == ["COMPLETED"]
+        assert [n["task_id"] for n in store.pending_notifications(0)] == ["second"]
+        assert store.notification_stats() == {"pending": 1, "retrying": 0}
+    finally:
+        store.db.set_progress_handler(None, 0)
+
+
+def test_project_pagination_preserves_insertion_order_for_same_millisecond(store):
+    store.db.executemany(
+        "INSERT INTO projects(project_id,name,directory,directory_key,created_at,updated_at) "
+        "VALUES (?,?,?,?,'2026-01-01T00:00:00.000','2026-01-01T00:00:00.000')",
+        [("project-z", "First", "D:/first", "first"), ("project-a", "Second", "D:/next", "next")],
+    )
+    assert [p["name"] for p in store.list_projects()] == ["First", "Second"]

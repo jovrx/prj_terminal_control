@@ -380,11 +380,8 @@ class HookStore:
 
     def project_status(self, project_id):
         project = self.store.get_project(project_id)
-        terminals = [
-            t
-            for t in self.store.list_terminals(include_closed=True)
-            if t["project_id"] == project_id
-        ]
+        terminals = self.store.list_terminals(include_closed=True, project_id=project_id)
+        latest = self.store.latest_project_tasks_by_terminal(project_id)
         counts = dict.fromkeys(
             [
                 "ready",
@@ -401,11 +398,7 @@ class HookStore:
         )
         for terminal in terminals:
             state = "unknown"
-            tasks = self.store._rows(
-                "SELECT * FROM tasks WHERE terminal_id=? ORDER BY created_at DESC LIMIT 1",
-                (terminal["terminal_id"],),
-            )
-            task = tasks[0] if tasks else None
+            task = latest.get(terminal["terminal_id"])
             if not terminal["present"]:
                 state = "offline"
             elif task and task["status"] in {"WAITING_RECOVERY", "RECOVERING"}:

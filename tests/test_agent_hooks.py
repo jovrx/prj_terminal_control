@@ -779,3 +779,34 @@ def test_managed_launch_injects_project_binding_but_snapshot_contains_no_secret(
     )
     manager.refresh()
     assert store.get_launch("launch-hooked")["status"] == "opened"
+
+
+def test_project_status_reads_latest_tasks_in_bulk(hooked):
+    store, backend, _, manager, project, task, _ = hooked
+    windows = [RawWindow(i, i, "WindowsTerminal.exe", 1.0, "B") for i in range(201, 210)]
+    store.sync_windows([backend.window, *windows])
+    for terminal in store.list_terminals():
+        if terminal["hwnd"] in range(201, 209):
+            store.assign_project(terminal["terminal_id"], project["project_id"])
+    store.sync_windows([backend.window, *windows[1:]])
+    # Leave one unassigned, one offline, and two historical tasks tied on creation time.
+    other = next(t for t in store.list_terminals() if t["hwnd"] == 202)
+    store.db.executemany(
+        "INSERT INTO tasks(task_id,terminal_id,agent,instruction,status,reserved,created_at,"
+        "updated_at) VALUES (?,?,'codex','test',?,0,'2026','2026')",
+        [("older", other["terminal_id"], "FAILED"), ("newer", other["terminal_id"], "COMPLETED")],
+    )
+    statements = []
+    store.db.set_trace_callback(statements.append)
+    try:
+        result = manager.hooks.project_status(project["project_id"])
+    finally:
+        store.db.set_trace_callback(None)
+    by_hwnd = {t["hwnd"]: t for t in result["terminals"]}
+    assert 209 not in by_hwnd
+    assert by_hwnd[201]["execution_state"] == "offline"
+    assert by_hwnd[202]["execution_state"] == "completed"
+    assert by_hwnd[202]["current_task_id"] is None
+    assert by_hwnd[backend.window.hwnd]["current_task_id"] == task["task_id"]
+    assert result["counts"]["running"] == 1
+    assert len([sql for sql in statements if " tasks " in sql.lower()]) <= 2

@@ -93,6 +93,9 @@ class Store:
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_task_per_terminal
                 ON tasks(terminal_id) WHERE reserved=1;
+            -- Reverse scans include the implicit rowid tie-breaker for list_tasks.
+            CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at);
+            CREATE INDEX IF NOT EXISTS tasks_terminal_created ON tasks(terminal_id, created_at);
             CREATE TABLE IF NOT EXISTS task_monitoring (
                 task_id TEXT PRIMARY KEY REFERENCES tasks, payload TEXT NOT NULL
             );
@@ -100,6 +103,7 @@ class Store:
                 id INTEGER PRIMARY KEY, task_id TEXT REFERENCES tasks,
                 status TEXT, at TEXT, reason TEXT
             );
+            CREATE INDEX IF NOT EXISTS history_task ON history(task_id);
             CREATE TABLE IF NOT EXISTS events (
                 event_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
                 task_id TEXT NOT NULL REFERENCES tasks, received_at TEXT NOT NULL
@@ -136,6 +140,7 @@ class Store:
                 attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
                 delivered_at TEXT, last_error TEXT NOT NULL DEFAULT ''
             );
+            CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE delivered_at IS NULL;
             CREATE TABLE IF NOT EXISTS runtime_settings (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL
             );
@@ -237,6 +242,11 @@ class Store:
                 self.db.execute(
                     "ALTER TABLE terminal_launches_nullable RENAME TO terminal_launches"
                 )
+        # Create after the legacy terminal_launches table rebuild above.
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS launches_opened_terminal "
+            "ON terminal_launches(terminal_id, project_id) WHERE status='opened'"
+        )
         if "window_token" not in {
             row[1] for row in self.db.execute("PRAGMA table_info(terminals)")
         }:
@@ -460,14 +470,21 @@ class Store:
             self._associate_launches(ids, timestamp)
         return [self.get_terminal(terminal_id) for terminal_id in ids]
 
-    def list_terminals(self, include_closed=False):
+    def list_terminals(self, include_closed=False, *, project_id=None):
+        conditions, parameters = [], []
+        if not include_closed:
+            conditions.append("t.present=1")
+        if project_id is not None:
+            conditions.append("t.project_id=?")
+            parameters.append(project_id)
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
         rows = self._rows(
             "SELECT t.*,p.name AS title_project_name,k.task_id AS current_task_id,"
             f"{_CREATION_TIME_TITLE} "
             "FROM terminals t LEFT JOIN projects p ON p.project_id=t.project_id "
             "LEFT JOIN tasks k ON k.terminal_id=t.terminal_id AND k.reserved=1 "
-            + ("" if include_closed else "WHERE t.present=1 ")
-            + "ORDER BY t.first_seen"
+            f"{where} ORDER BY t.first_seen",
+            parameters,
         )
         return [self._with_terminal_display_name(row) for row in rows]
 
@@ -526,7 +543,7 @@ class Store:
             )
 
     def list_projects(self):
-        return self._rows("SELECT * FROM projects ORDER BY sort_order, created_at, project_id")
+        return self._rows("SELECT * FROM projects ORDER BY sort_order, created_at, rowid")
 
     def fleet_projects_by_activity(self):
         return self._rows("""
@@ -1474,6 +1491,16 @@ class Store:
             + where + " ORDER BY k.created_at DESC,k.rowid DESC LIMIT ?",
             (*parameters, limit),
         )
+
+    def latest_project_tasks_by_terminal(self, project_id):
+        rows = self._rows(
+            "SELECT k.terminal_id,k.task_id,k.status,k.reserved FROM terminals t "
+            "JOIN tasks k ON k.rowid=(SELECT rowid FROM tasks WHERE terminal_id=t.terminal_id "
+            "ORDER BY created_at DESC,rowid DESC LIMIT 1) "
+            "WHERE t.project_id=? AND t.present=1",
+            (project_id,),
+        )
+        return {row["terminal_id"]: row for row in rows}
 
     def active_tasks(self):
         placeholders = ",".join("?" for _ in STOPPED)
