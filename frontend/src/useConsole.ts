@@ -9,6 +9,7 @@ import type {
   TaskPoolItem,
   Terminal,
   TerminalLaunch,
+  TeamIdentity,
 } from './types'
 
 class ApiError extends Error {
@@ -22,6 +23,7 @@ class ApiError extends Error {
 const TOKEN_KEY = 'terminal-agent-token'
 
 export function useConsole() {
+  const member = ref<TeamIdentity | null>(null)
   const authenticated = ref(false),
     online = ref(false),
     loading = ref(false)
@@ -49,6 +51,7 @@ export function useConsole() {
     sessionStorage.removeItem(TOKEN_KEY)
     sessionStorage.removeItem('terminal-agent-launch-requests')
     sessionStorage.removeItem('terminal-agent-launch-requests-agents')
+    member.value = null
     authenticated.value = false
     online.value = false
     terminals.value = []
@@ -108,6 +111,18 @@ export function useConsole() {
     refreshingEpoch = epoch
     const appearanceRevision = themeRevision()
     try {
+      if (token.value.startsWith('tlm_')) {
+        const profile = await request<TeamIdentity | { role: 'admin' }>('/api/team/me')
+        if (epoch !== generation) return
+        if (profile.role !== 'admin') {
+          member.value = profile
+          authenticated.value = true
+          online.value = true
+          connectionError.value = ''
+          sessionStorage.setItem(TOKEN_KEY, token.value)
+          return
+        }
+      }
       const [windows, records, status, config, groups, starts, pool] = await Promise.all([
         request<Terminal[]>('/api/terminals'),
         request<Task[]>('/api/tasks?limit=1000'),
@@ -157,7 +172,9 @@ export function useConsole() {
     try {
       await refresh()
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 401))
+      if (error instanceof ApiError && error.status === 403)
+        loginError.value = '该令牌不能用于控制台登录'
+      else if (!(error instanceof ApiError && error.status === 401))
         loginError.value = '无法连接服务，请确认本地服务正在运行'
     } finally {
       loading.value = false
@@ -174,6 +191,7 @@ export function useConsole() {
     if (timer) clearInterval(timer)
   })
   return {
+    member,
     authenticated,
     online,
     loading,

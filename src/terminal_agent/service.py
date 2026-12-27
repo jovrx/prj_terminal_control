@@ -810,6 +810,14 @@ class Manager:
         if runtime.sent is None and not self.store.task_target_matches(task, terminal):
             change(Status.NEEDS_MANUAL_CHECK, "终端项目已变化或工作区无法确认，已阻止输入。")
             return
+        if runtime.sent is None and task["source"] == "team":
+            from .team import can_send
+
+            if (not can_send(self.store, task) or not observation
+                    or observation.agent != task["agent"]
+                    or observation.state != ScreenState.READY):
+                change(Status.NEEDS_MANUAL_CHECK, "团队授权或终端状态已变化，已阻止输入。")
+                return
         if self.recovery.handle(task, runtime, observation):
             return
         # Once input is sent, the deadline is a reminder; keep observing the same task.

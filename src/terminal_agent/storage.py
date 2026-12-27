@@ -328,7 +328,9 @@ class Store:
         from .acceptance import initialize as initialize_acceptance
         from .autonomous import initialize as initialize_autonomous
         from .roles import initialize as initialize_roles
+        from .team import initialize as initialize_team
 
+        initialize_team(self)
         initialize_roles(self)
         initialize_autonomous(self)
         initialize_acceptance(self)

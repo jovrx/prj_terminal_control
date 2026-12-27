@@ -15,7 +15,7 @@ const value = ref('')
         <img class="brand-logo" src="/assets/termlooper-logo.svg" alt="TermLooper Logo" />
       </div>
       <h1>连接本地工作台</h1>
-      <p class="muted">输入访问令牌，管理这台电脑上的终端与任务。</p>
+      <p class="muted">输入管理员或项目成员令牌，进入对应工作空间。</p>
       <form @submit.prevent="emit('login', value)">
         <label for="access-token">访问令牌</label>
         <ElInput

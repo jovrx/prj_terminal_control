@@ -21,6 +21,7 @@ import {
   Settings2,
   ShieldCheck,
   TerminalSquare,
+  Users,
   WifiOff,
   X,
 } from 'lucide-vue-next'
@@ -39,6 +40,7 @@ import { attention, canSend, formatTime, message, statusNames, stopped } from '.
 import type { Task, TaskStatus, Terminal } from './types'
 import { useConsole } from './useConsole'
 import CreateTaskDialog from './components/CreateTaskDialog.vue'
+import TeamPanel from './components/TeamPanel.vue'
 import WorkbenchPanel from './components/WorkbenchPanel.vue'
 import FirstRun from './components/FirstRun.vue'
 import LoginView from './components/LoginView.vue'
@@ -56,6 +58,7 @@ import HookHistory from './components/HookHistory.vue'
 import FleetPanel from './components/FleetPanel.vue'
 
 const {
+  member,
   authenticated,
   online,
   loading,
@@ -83,6 +86,7 @@ type View =
   | 'autonomous'
   | 'hooks'
   | 'channels'
+  | 'team'
   | 'settings'
 const navigation = [
   { key: 'overview' as View, label: '工作台总览', short: '总览', icon: LayoutDashboard },
@@ -93,6 +97,7 @@ const navigation = [
   { key: 'task-pool' as View, label: '任务池', short: '任务池', icon: Layers },
   { key: 'autonomous' as View, label: '自动开发', short: '自动', icon: Activity },
   { key: 'channels' as View, label: '渠道', short: '渠道', icon: Plug },
+  { key: 'team' as View, label: '团队协作', short: '团队', icon: Users },
   { key: 'settings' as View, label: '设置', short: '设置', icon: Settings2 },
 ]
 const availableNavigation = computed(() =>
@@ -111,6 +116,7 @@ const titles = {
   'task-pool': '任务池',
   autonomous: '自动开发',
   channels: '渠道',
+  team: '团队协作',
   settings: '设置',
 }
 const subtitles = {
@@ -121,6 +127,7 @@ const subtitles = {
   'task-pool': '维护可重复使用的一次性任务模板。',
   autonomous: '按版本顺序连续开发，完成后自动进入下一版本。',
   channels: '管理消息渠道、任务接收与状态通知。',
+  team: '管理本机项目的访问权限、交付指标和共享知识。',
   settings: '按你的工作方式，配置本地控制台。',
 }
 watch([authenticated, runtime], () => {
@@ -249,6 +256,20 @@ function retry() {
 <template>
   <ElConfigProvider :locale="zhCn">
     <LoginView v-if="!authenticated" :loading="loading" :error="loginError" @login="login" />
+    <main v-else-if="member" class="team-page">
+      <div class="team-header">
+        <div>
+          <small
+            >{{ member.name }} · {{ member.role === 'developer' ? '开发者' : '观察者' }} ·
+            {{ member.machine_id }}</small
+          >
+          <h1>{{ member.project_name }}</h1>
+        </div>
+        <ElButton @click="logout()">退出登录</ElButton>
+      </div>
+      <p v-if="connectionError" role="alert">{{ connectionError }}</p>
+      <TeamPanel :member="member" :request="request" :online="online" />
+    </main>
     <div v-else class="app-shell" :class="{ 'has-fleet-navigation': runtime?.fleet_gateway }">
       <aside class="sidebar">
         <a class="brand" href="/#overview" @click.prevent="view = 'overview'">
@@ -587,6 +608,18 @@ function retry() {
             :runtime="runtime"
             @saved="retry"
           />
+          <TeamPanel
+            v-else-if="view === 'team'"
+            :request="request"
+            :projects="
+              projects.filter(
+                (p) =>
+                  !p.machine_id || !runtime?.machine || p.machine_id === runtime.machine.machine_id,
+              )
+            "
+            :terminals="terminals"
+            :online="online"
+          />
           <SettingsPanel
             v-else-if="view === 'settings' && preferences"
             :data="preferences"
@@ -598,7 +631,7 @@ function retry() {
           />
           <footer class="page-footer">
             <span><ShieldCheck :size="13" /> 本地运行 · 保留 Agent 原有权限确认</span
-            ><span>TermLooper <span class="footer-version">v0.5.4</span></span>
+            ><span>TermLooper <span class="footer-version">v0.6.4</span></span>
           </footer>
         </main>
       </div>

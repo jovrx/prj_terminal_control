@@ -1610,11 +1610,11 @@ button svg,
     gap: 4px;
     justify-content: center;
   }
-  .has-fleet-navigation .sidebar nav {
+  .sidebar nav {
     min-width: 0;
     overflow-x: auto;
   }
-  .has-fleet-navigation .sidebar nav > button {
+  .sidebar nav > button {
     flex: 1 0 34px;
   }
   .sidebar [data-short]::after {
@@ -2622,4 +2622,18 @@ button svg,
   .task-pool-item-actions {
     flex-direction: column;
   }
+}
+
+.team-page {
+  max-width: 1040px;
+  margin: auto;
+  padding: clamp(16px, 4vw, 48px);
+  overflow-wrap: anywhere;
+}
+.team-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
 }

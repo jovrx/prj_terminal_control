@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
-from . import delivery, desktop, integration_batch, placement, roles, workbench
+from . import delivery, desktop, integration_batch, placement, roles, team, workbench
 from .appearance import Appearance, public_appearance
 from .channel_api import channel_router
 from .channel_runtime import ChannelService
@@ -224,7 +224,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             if instance_lock:
                 instance_lock.__exit__()
 
-    app = FastAPI(title="TermLooper", version="0.5.4", lifespan=lifespan)
+    app = FastAPI(title="TermLooper", version="0.6.4", lifespan=lifespan)
     app.state.manager, app.state.store = manager, store
     app.state.notifier = notifier
     app.state.feishu_fleet = fleet
@@ -262,6 +262,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     protected = [Depends(authorize)]
     backup_lock = threading.Lock()
+    app.include_router(team.router(manager, protected))
     app.include_router(roles.router(store, protected))
     app.include_router(integration_batch.router(manager, protected))
     app.include_router(channel_router(channels, protected))

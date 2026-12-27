@@ -154,7 +154,7 @@ export interface Task {
   screenshot_at: string | null
   screenshot_error: string
   error: string
-  source: 'manual' | 'task_pool' | 'autonomous' | 'roadmap'
+  source: 'manual' | 'team' | 'task_pool' | 'autonomous' | 'roadmap'
   pool_id: string | null
   pool_title: string | null
   pool_project_id: string | null
@@ -432,4 +432,14 @@ export interface Placement extends FleetTerminal {
   active: number
   cpu: number
   memory: number
+}
+
+export interface TeamIdentity {
+  name: string
+  project_id: string
+  project_name: string
+  role: 'developer' | 'observer'
+  terminal_id: string | null
+  agent: string | null
+  machine_id: string
 }

@@ -2719,3 +2719,79 @@ test('installed desktop options preserve each other and report missing Terminal'
   await expect(page.getByText(/新版本 v0.5.5/)).toBeVisible()
   expect(desktop).toMatchObject({ startup: true, updates: true })
 })
+
+test('team member login only requests scoped data and pins knowledge', async ({ page }) => {
+  const paths: string[] = []
+  let sent
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    paths.push(path)
+    if (path === '/api/team/me')
+      return route.fulfill({
+        json: {
+          name: 'Lin',
+          role: 'developer',
+          project_id: 'demo',
+          project_name: '成员项目',
+          terminal_id: 'term1',
+          agent: 'codex',
+        },
+      })
+    if (path === '/api/team/knowledge')
+      return route.fulfill({
+        json: [
+          {
+            note_id: 'note1',
+            revision: 3,
+            title: '检查约定',
+            content: 'run tests',
+            source: 'README',
+          },
+        ],
+      })
+    if (path === '/api/team/metrics')
+      return route.fulfill({ json: { completion_rate: 0.75, independent_rate: null } })
+    if (path === '/api/team/tasks' && route.request().method() === 'POST') {
+      sent = route.request().postDataJSON()
+      return route.fulfill({ json: { task_id: 'job1' } })
+    }
+    return route.fulfill({ json: [] })
+  })
+  await page.goto('/')
+  await page.getByLabel('访问令牌').fill('tlm_test')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await expect(page.getByRole('heading', { name: '成员项目' })).toBeVisible({ timeout: 4000 })
+  await expect(page.getByText('75%')).toBeVisible()
+  await page.getByRole('button', { name: '附加到任务' }).click()
+  await page.getByPlaceholder('单行任务正文').fill('run')
+  await page.getByRole('button', { name: '派发任务' }).click()
+  await expect
+    .poll(() => sent)
+    .toEqual({ instruction: 'run', knowledge: { note_id: 'note1', revision: 3 } })
+  expect(paths.filter((p) => !p.startsWith('/api/team/') && p != '/api/appearance')).toEqual([])
+  await page.setViewportSize({ width: 390, height: 800 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await page.getByRole('button', { name: '退出登录' }).click()
+  await expect(page.getByLabel('访问令牌')).toBeVisible()
+})
+
+test('team admin grants observer access and sees one-time token', async ({ page }) => {
+  const state = await backend(page)
+  state.projects.push({ project_id: 'demo', name: 'Demo', directory: 'C:/demo' })
+  let body
+  await page.route('**/api/team/**', (route) => {
+    if (route.request().method() === 'POST') {
+      body = route.request().postDataJSON()
+      return route.fulfill({ json: { token: 'tlm_once' } })
+    }
+    return route.fulfill({ json: [] })
+  })
+  await login(page)
+  await page.getByRole('button', { name: '团队协作' }).click({ timeout: 3000 })
+  await page.getByPlaceholder('成员名称').fill('Ada')
+  await page.getByRole('button', { name: '生成令牌' }).click()
+  await expect(page.getByText('tlm_once')).toBeVisible()
+  expect(body).toMatchObject({ project_id: 'demo', role: 'observer', name: 'Ada' })
+  await page.getByRole('button', { name: '已保存' }).click()
+  await expect(page.getByText('tlm_once')).toHaveCount(0)
+})

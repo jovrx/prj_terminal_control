@@ -220,6 +220,7 @@ async function release() {
       <div v-if="task.source === 'task_pool'" class="task-source-snapshot">
         来源：任务池 · {{ task.pool_title }} · 项目快照：{{ task.pool_project_name || '未分组' }}
       </div>
+      <div v-else-if="task.source === 'team'" class="task-source-snapshot">来源：团队派发</div>
       <div v-else class="task-source-snapshot">来源：手动输入</div>
       <div class="drawer-target">
         <TerminalSquare :size="17" /><span>{{ agentNames[task.agent] }}</span
