@@ -45,7 +45,7 @@ PAGE_SIZE = 6
 FLEET_TASK_STATES = {**TASK_STATES, "PENDING": "排队中", "REJECTED": "未受理"}
 TASK = re.compile(r"多机任务\s*[:：]\s*(.*)", re.S)
 STOP = re.compile(r"多机停止跟踪(?:\s+(.*))?", re.S)
-GROUP_COMMANDS = {"终端", "项目", "自动开发", "任务状态", "菜单"}
+GROUP_COMMANDS = {"终端", "项目", "自动开发", "任务状态", "菜单", "工作台"}
 GROUP_SETUP = "初始化项目群"
 GROUP_CONSOLE = "项目控制台"
 GROUP_CONSOLE_REPLACEMENT = "待更新项目控制台"
@@ -686,27 +686,39 @@ class FeishuFleetControls:
     def group_panel(self, settings, key, route, entry):
         if entry == "自动开发":
             return self.autonomous_history(settings, key)
-        if entry == "任务状态":
+        if entry in {"任务状态", "工作台"}:
             return self.recent(settings, key, route["machine_id"], route["project_id"])
         return self.terminals(settings, key, route["machine_id"], route["project_id"], direct=True)
 
     def recent(self, settings, key, machine_id, project_id):
         tasks = self.store._rows(
-            "SELECT task_id,status,terminal_name,project_name FROM fleet_tasks WHERE "
+            "SELECT task_id,status,terminal_name,project_name,machine_name,agent,"
+            "substr(result,1,140) AS preview FROM fleet_tasks WHERE "
             "source='feishu' AND app_id=? AND user_id=? AND chat_id=? "
             "AND machine_id=? AND project_id=? AND group_scoped=? ORDER BY rowid DESC LIMIT 8",
             (*key, machine_id, project_id, bool(self.group(key))),
         )
         elements = []
+        group = self.group(key)
+        if group:
+            elements.extend(self.run_rows(settings, key, group)[:3])
         for task in tasks:
             token = self.context(settings, key, kind="fleet_task_status", task_id=task["task_id"])
             elements.append(row(
                 text_block(
-                    f"{task['project_name']} · {task['terminal_name']}\n"
+                    f"{task['project_name']} · {task['machine_name']} · "
+                    f"{task['terminal_name']} · {task['agent']}\n"
                     f"{FLEET_TASK_STATES.get(task['status'], '处理中')} · {task['task_id'][:12]}"
                 ),
                 button("查看任务", token, "fleet_task_status"),
             ))
+            if group and task["status"] == "COMPLETED":
+                if task["preview"]:
+                    elements.append(text_block(task["preview"], muted=True))
+                controls = [button("查看结果", token, "fleet_task_result")]
+                if self.gateway.console_task(task["task_id"])["has_screenshot"]:
+                    controls.append(button("查看截图", token, "fleet_task_image"))
+                elements.append(row(*controls))
         if not elements:
             elements.append(text_block("此会话还没有该项目的任务。"))
         token = self.context(
@@ -1364,22 +1376,18 @@ class FeishuFleetControls:
             raise ValueError("shortcut outside card")
         return self.submit_workspace(settings, key, context, target, token, item["instruction"])
 
-    def autonomous_history(self, settings, key):
-        route = self.group(key)
+    def run_rows(self, settings, key, route):
         scope = "AND machine_id=? AND project_id=? " if route else ""
         parameters = (*key, route["machine_id"], route["project_id"]) if route else key
         runs = self.store._rows(
-            "SELECT run_id,machine_name,project_name,terminal_name FROM fleet_autonomous_runs "
+            "SELECT run_id,machine_name,project_name,terminal_name,agent,status,"
+            "(SELECT COUNT(*) FROM fleet_autonomous_steps s WHERE s.run_id=r.run_id "
+            "AND step_no>=0 AND s.status='COMPLETED') AS done,"
+            "(SELECT COUNT(*) FROM fleet_autonomous_steps s WHERE s.run_id=r.run_id "
+            "AND step_no>=0) AS total FROM fleet_autonomous_runs r "
             "WHERE app_id=? AND user_id=? AND chat_id=? " + scope +
             "ORDER BY status IN ('COMPLETED','CANCELLED'),updated_at DESC LIMIT 5", parameters,
         )
-        if not runs:
-            target = self.gateway.selection(key)
-            if target and (not route or permits(route, key[1], target)):
-                return self.autonomous_panel(settings, key, target)
-            if route:
-                return self.terminals(settings, key, route["machine_id"], route["project_id"])
-            return card("多机自动开发", [text_block("发送「多机项目」并选择执行终端。")])
         elements = []
         for run in runs:
             token = self.context(
@@ -1387,9 +1395,23 @@ class FeishuFleetControls:
             )
             label = f"{run['project_name']} · {run['machine_name']} · {run['terminal_name']}"
             elements.append(row(
-                text_block(label),
+                text_block(f"{label} · {run['agent']}\n"
+                           f"{self.cards.autonomous._status_label(run['status'])} · "
+                           f"{run['done']}/{run['total']} 版"),
                 button("查看进度", token, "fleet_autonomous_refresh"),
             ))
+        return elements
+
+    def autonomous_history(self, settings, key):
+        route = self.group(key)
+        elements = self.run_rows(settings, key, route)
+        if not elements:
+            target = self.gateway.selection(key)
+            if target and (not route or permits(route, key[1], target)):
+                return self.autonomous_panel(settings, key, target)
+            if route:
+                return self.terminals(settings, key, route["machine_id"], route["project_id"])
+            return card("多机自动开发", [text_block("发送「多机项目」并选择执行终端。")])
         return card("自动开发", elements)
 
     def autonomous_action(self, settings, key, context, operation, fields, token):

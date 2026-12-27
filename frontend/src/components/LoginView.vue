@@ -39,7 +39,8 @@ const value = ref('')
         /></ElButton>
       </form>
       <p class="token-help">
-        打开项目中的 <code>config.local.toml</code>，复制 <code>api_token</code> 的值。
+        打开 <code>config.local.toml</code>，复制 <code>api_token</code> 的值。安装版请在
+        %LOCALAPPDATA%\TermLooper 下查看 current.txt 对应的 releases 版本目录内的 profile 文件夹。
       </p>
       <p class="login-note"><LockKeyhole :size="14" />令牌仅保存在当前标签页，退出登录后即清除。</p>
     </main>

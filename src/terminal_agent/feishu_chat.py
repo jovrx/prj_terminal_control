@@ -165,13 +165,20 @@ class FeishuChat:
         if (
             self.cards
             and chat_type == "p2p"
-            and text in {"控制台", "终端", "终端列表", "terminal", "terminals", "帮助", "help"}
+            and text in {
+                "控制台", "终端", "终端列表", "terminal", "terminals", "帮助", "help",
+                "工作台", "待审批", "项目看板",
+            }
             and self.store.feishu_bound(*key)
         ):
             claim = f"feishu-console-message:{settings.app_id}:{message_id}"
             if not self.store.claim_capture_request(claim, self.cards.clock()):
                 return {"handled": True, "duplicate": True}
             try:
+                if text in {"工作台", "待审批", "项目看板"}:
+                    from .feishu_mobile import board
+
+                    return reply({"card": board(self.cards, settings, user_id, chat_id)})
                 return self.cards.open(settings, user_id, chat_id, message_id)
             except FeishuBusy:
                 self.store.release_capture_request(claim)

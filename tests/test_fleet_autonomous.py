@@ -405,3 +405,16 @@ def test_fleet_l2_pins_node_revision_without_exporting_file_names(fleet):
     assert "L2" in result.result and "orders.py" not in result.result
     (second,) = exchange(gateway, node, result)
     assert second.task_id != first.task_id
+
+
+def test_mobile_workbench_pauses_private_fleet_runs(fleet):
+    client, gateway, node, target, _ = fleet
+    runtime = client.app.state.feishu_fleet.get("default")
+    exchange(gateway, node)
+    run = gateway.autonomous.create(CHAT, target, "manual", steps=VERSIONS)
+    board = incoming(runtime, 543, "工作台")["card"]
+    assert "远程项目" in str(board) and "0/2 版" in str(board)
+    confirm = click(runtime.cards, runtime.settings, board, "暂停全部计划")["card"]["data"]
+    outcome = click(runtime.cards, runtime.settings, confirm, "确认暂停")
+    assert outcome["toast"]["type"] == "success"
+    assert gateway.autonomous.detail(run["run_id"], CHAT)["status"] == "PAUSED"

@@ -39,6 +39,8 @@ import { attention, canSend, formatTime, message, statusNames, stopped } from '.
 import type { Task, TaskStatus, Terminal } from './types'
 import { useConsole } from './useConsole'
 import CreateTaskDialog from './components/CreateTaskDialog.vue'
+import WorkbenchPanel from './components/WorkbenchPanel.vue'
+import FirstRun from './components/FirstRun.vue'
 import LoginView from './components/LoginView.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import ChannelsPanel from './components/ChannelsPanel.vue'
@@ -144,6 +146,8 @@ const createOpen = ref(false),
 const discovering = ref(false),
   pageSize = 12
 watch(view, () => {
+  if (view.value !== 'fleet') fleetDetail.value = undefined
+  if (view.value !== 'autonomous') initialPlanProject.value = ''
   query.value = ''
   filter.value = 'all'
   taskProject.value = 'all'
@@ -221,6 +225,22 @@ async function discover() {
   } finally {
     discovering.value = false
   }
+}
+const initialPlanProject = ref('')
+const fleetDetail = ref<{ id?: string; node?: string }>()
+function openFleet(id?: string, node?: string) {
+  fleetDetail.value = { id, node }
+  view.value = 'fleet'
+}
+function openPlan(id: string) {
+  initialPlanProject.value = id
+  view.value = 'autonomous'
+}
+function openProject(id: string, merge?: string) {
+  const params = new URLSearchParams({ mergeProject: id })
+  if (merge) params.set('merge', merge)
+  window.history.replaceState(null, '', `?${params}`)
+  view.value = 'terminals'
 }
 function retry() {
   void refresh().catch(() => {})
@@ -322,6 +342,20 @@ function retry() {
             </div>
             <ElButton size="small" @click="retry">重新连接</ElButton>
           </div>
+          <FirstRun
+            v-if="preferences?.desktop"
+            v-show="view === 'overview'"
+            :data="preferences"
+            :online="online"
+            :projects="projects"
+            :terminals="terminals"
+            :launches="launches"
+            :request="request"
+            @refresh="retry"
+            @channels="view = 'channels'"
+            @settings="view = 'settings'"
+            @inspect="inspect"
+          />
           <template v-if="view === 'overview'">
             <section class="metrics-grid" aria-label="工作台统计">
               <article class="metric-card">
@@ -349,6 +383,19 @@ function retry() {
                 查看任务 <ArrowUpRight :size="14" />
               </button>
             </div>
+            <WorkbenchPanel
+              :request="request"
+              :projects="projects"
+              :available="available"
+              :active="activeTasks"
+              :attention="attentionTasks"
+              :online="online"
+              @inspect="inspect"
+              @project="openProject"
+              @plan="openPlan"
+              @fleet="openFleet"
+              @terminals="view = 'terminals'"
+            />
             <section class="panel terminal-section">
               <div class="section-heading">
                 <h2>
@@ -502,9 +549,15 @@ function retry() {
                 />
               </div></section
           ></template>
-          <FleetPanel v-else-if="view === 'fleet' && runtime?.fleet_gateway" :request="request" />
+          <FleetPanel
+            :initial-task="fleetDetail?.id"
+            :initial-node="fleetDetail?.node"
+            v-else-if="view === 'fleet' && runtime?.fleet_gateway"
+            :request="request"
+          />
           <AutonomousDevelopmentPanel
             v-else-if="view === 'autonomous'"
+            :initial-project="initialPlanProject"
             :projects="projects"
             :terminals="terminals"
             :online="online"
@@ -545,7 +598,7 @@ function retry() {
           />
           <footer class="page-footer">
             <span><ShieldCheck :size="13" /> 本地运行 · 保留 Agent 原有权限确认</span
-            ><span>TermLooper <span class="footer-version">v0.1.0</span></span>
+            ><span>TermLooper <span class="footer-version">v0.5.4</span></span>
           </footer>
         </main>
       </div>

@@ -140,7 +140,8 @@ async function backend(
       appearance = route.request().postDataJSON()
       return route.fulfill({ json: appearance })
     }
-    if (path.endsWith('/roadmap/draft')) return route.fulfill({ body: 'null', contentType: 'application/json' })
+    if (path.endsWith('/roadmap/draft'))
+      return route.fulfill({ body: 'null', contentType: 'application/json' })
     if (path === '/api/agents') return route.fulfill({ json: preferences.agents })
     if (path === '/api/agent-hooks/history') return route.fulfill({ json: [] })
     if (path === '/api/agent-hooks/registrations') return route.fulfill({ json: [] })
@@ -303,6 +304,8 @@ async function backend(
           notifications: { pending: 0, retrying: 0 },
         },
       })
+    if (path === '/api/workbench')
+      return route.fulfill({ json: { runs: [], merges: [], machines: [], remote: [] } })
     if (path === '/api/settings') {
       if (route.request().method() === 'PATCH') {
         const change = route.request().postDataJSON()
@@ -314,6 +317,7 @@ async function backend(
       return route.fulfill({
         json: {
           ...preferences,
+          desktop: { terminal: true, installed: false },
           appearance,
           feishu,
           service: { ...preferences.service, minimum_confidence: options.minimumConfidence ?? 0.9 },
@@ -1165,8 +1169,18 @@ test('gateway console dispatches to the chosen machine and opens shared task res
     return route.fulfill({ json: task })
   })
 
+  await page.route('**/api/workbench', (route) =>
+    route.fulfill({ json: { runs: [], merges: [], machines: [], remote: [nodeTask] } }),
+  )
   await login(page)
-  await page.getByRole('button', { name: '多机管理' }).click()
+  await page
+    .getByRole('region', { name: '项目与待办' })
+    .getByRole('button', { name: /开发机 B/ })
+    .click()
+  await expect(
+    page.getByRole('dialog', { name: '多机任务详情' }).getByText(nodeTask.instruction),
+  ).toBeVisible()
+  await page.keyboard.press('Escape')
   await page.getByRole('button', { name: /开发机 C/ }).click()
   await expect(page.getByText('等待节点首次接入')).toBeVisible()
   await expect(page.getByRole('button', { name: '提交任务' })).toBeDisabled()
@@ -2319,7 +2333,11 @@ test('autonomous plan schedules roadmap and allows pause while waiting', async (
   const steps = [{ title: 'V1', instruction: '测试', step_no: 0, status: 'PENDING' }]
   await page.route(`${path}/roadmap`, (route) => route.fulfill({ json: { exists: true, steps } }))
   await page.route(`${path}/autonomous-runs`, (route) =>
-    route.fulfill({ json: [{ run_id: 'night-run', agent: 'codex', status: 'WAITING_MANUAL', waiting_task: 1, steps }] }),
+    route.fulfill({
+      json: [
+        { run_id: 'night-run', agent: 'codex', status: 'WAITING_MANUAL', waiting_task: 1, steps },
+      ],
+    }),
   )
   let submitted: { scheduled_at: string; max_run_minutes: number } | undefined
   await page.route(`${path}/autonomous-runs/from-roadmap`, (route) => {
@@ -2335,7 +2353,9 @@ test('autonomous plan schedules roadmap and allows pause while waiting', async (
   await page.getByLabel('派发时长').fill('480')
   await page.getByRole('button', { name: '定时导入计划' }).click()
   await expect.poll(() => submitted?.max_run_minutes).toBe(480)
-  expect(submitted?.scheduled_at).toBe(await page.evaluate(() => new Date('2099-01-01T22:00').toISOString()))
+  expect(submitted?.scheduled_at).toBe(
+    await page.evaluate(() => new Date('2099-01-01T22:00').toISOString()),
+  )
 })
 
 test('roadmap draft waits for editing and explicit confirmation', async ({ page }) => {
@@ -2612,4 +2632,90 @@ test('integration preview waits for separate explicit approval', async ({ page }
   await page.getByRole('button', { name: '更新主分支' }).click()
   await expect(dialog).toContainText('已合入')
   expect(confirmed).toBe(true)
+})
+
+test('first run binds the test task to the opened project and agent', async ({ page }) => {
+  const api = await backend(page)
+  await login(page)
+  const guide = page.getByRole('region', { name: '首次使用引导' })
+  await expect(guide).toContainText('Windows Terminal 已就绪')
+  await guide.getByRole('button', { name: '添加开发项目' }).click()
+  const dialog = page.getByRole('dialog', { name: '新建项目' })
+  await dialog.getByLabel('项目名称').fill('引导项目')
+  await dialog.getByLabel('项目目录').fill('D:\\work\\example')
+  await dialog.getByRole('button', { name: '保存项目' }).click()
+  await guide.getByRole('button', { name: '启动 Codex' }).click()
+  await expect.poll(() => api.launches.length).toBe(1)
+  expect(api.launches[0].agent).toBe('codex')
+  const send = guide.getByRole('button', { name: '发送测试任务' })
+  await expect(send).toBeDisabled()
+  api.changeAgent('claude')
+  api.completeLaunch()
+  await expect(guide).toContainText('终端 1', { timeout: 12000 })
+  await expect(send).toBeDisabled()
+  api.changeAgent('codex')
+  await expect(send).toBeEnabled({ timeout: 12000 })
+  await send.click()
+  await expect.poll(() => api.tasks.length).toBe(1)
+  expect(api.tasks[0].terminal_id).toBe('terminal-codex')
+  await expect(guide.getByRole('button', { name: '查看测试结果' })).toBeVisible()
+})
+
+test('workbench links a paused run and a ready merge to their project', async ({ page }) => {
+  const api = await backend(page)
+  api.projects.push(
+    { project_id: 'p1', name: '甲', directory: 'D:/one' },
+    { project_id: 'p2', name: '乙', directory: 'D:/two' },
+  )
+  await page.route('**/api/workbench', (route) =>
+    route.fulfill({
+      json: {
+        runs: [
+          { run_id: 'r', project_id: 'p2', agent: 'codex', status: 'PAUSED', done: 1, total: 3 },
+        ],
+        merges: [{ id: 'm', project_id: 'p2', status: 'ready', title: '合入功能' }],
+        machines: [],
+        remote: [],
+      },
+    }),
+  )
+  await login(page)
+  const board = page.getByRole('region', { name: '项目与待办' })
+  await expect(board).toContainText('1 / 3')
+  await board.getByRole('button', { name: /计划暂停/ }).click()
+  await expect(page.locator('.el-select').first()).toContainText('乙')
+  await page.getByRole('button', { name: '工作台总览' }).click()
+  await board.getByRole('button', { name: /可验收/ }).click()
+  await expect(page).toHaveURL(/mergeProject=p2&merge=m#terminals/)
+})
+
+test('installed desktop options preserve each other and report missing Terminal', async ({
+  page,
+}) => {
+  await backend(page)
+  const desktop = {
+    installed: true,
+    terminal: false,
+    startup: false,
+    updates: false,
+    version: '0.5.4',
+    update: 'v0.5.5',
+  }
+  await page.route('**/api/settings', (route) =>
+    route.fulfill({ json: { ...preferences, desktop } }),
+  )
+  await page.route('**/api/settings/desktop', (route) => {
+    expect(route.request().method()).toBe('PATCH')
+    Object.assign(desktop, route.request().postDataJSON())
+    return route.fulfill({ json: desktop })
+  })
+  await login(page)
+  await expect(page.getByRole('region', { name: '首次使用引导' })).toContainText('启用 wt.exe')
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const switches = page.locator('.desktop-preferences .el-switch')
+  await switches.first().click()
+  await expect(switches.first()).toHaveClass(/is-checked/)
+  await switches.last().click()
+  await expect(page.getByText(/新版本 v0.5.5/)).toBeVisible()
+  expect(desktop).toMatchObject({ startup: true, updates: true })
 })

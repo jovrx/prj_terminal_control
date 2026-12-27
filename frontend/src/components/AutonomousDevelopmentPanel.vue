@@ -11,7 +11,7 @@ import type { AgentRole, AutonomousRun, Project, RequestApi, RoadmapPlan, Roadma
 
 const role = ref<AgentRole | null>(null)
 const roleRef = computed(() => role.value ? { role_id: role.value.role_id, revision: role.value.revision } : undefined)
-const props = defineProps<{ projects: Project[]; terminals: Terminal[]; online: boolean; request: RequestApi }>()
+const props = defineProps<{ initialProject?: string; projects: Project[]; terminals: Terminal[]; online: boolean; request: RequestApi }>()
 const runs = ref<AutonomousRun[]>([])
 const dependsOn = ref<string[]>([])
 const gate = ref('pass')
@@ -65,6 +65,7 @@ watch(projectId, () => {
   terminalId.value = availableTerminals.value[0]?.terminal_id || ''
   void Promise.all([loadRuns(), loadRoadmap()])
 })
+if (props.initialProject) projectId.value = props.initialProject
 watch(availableTerminals, (value) => { if (!value.some((terminal) => terminal.terminal_id === terminalId.value)) terminalId.value = value[0]?.terminal_id || '' })
 async function loadRuns(silent = false) {
   const id = projectId.value

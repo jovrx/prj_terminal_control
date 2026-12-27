@@ -290,6 +290,9 @@ def test_web_console_dispatches_to_selected_machine_and_keeps_results(tmp_path):
         assert client.get("/api/status", headers=headers).json()["fleet_gateway"]
         gateway.exchange("dev-b", node.snapshot([]), task_controls=True)
         inventory = client.get("/api/fleet/machines", headers=headers).json()
+        summary = client.get("/api/workbench", headers=headers).json()
+        assert summary["machines"][0]["idle"] == ["codex"]
+        assert not summary["machines"][1]["online"]
         a, b, c = inventory
         assert a["local"] and b["online"] and not c["online"] and c["last_seen"] is None
         assert a["projects"][0]["name"] == b["projects"][0]["name"]

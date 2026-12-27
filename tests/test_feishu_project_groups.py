@@ -1252,3 +1252,18 @@ def test_remote_private_terminal_control_negotiation_and_release(groups, monkeyp
         assert "占用已解除" in str(delivered[-1])
         exchange(node.execute(batch.tasks[0]))
         assert gateway.console_task(job.task_id)["status"] == "CANCELLED"
+
+
+def test_group_workbench_limits_summary_to_current_group(groups):
+    _, runtime, gateway, _, _, _, _ = groups
+    panel = open_group(runtime, GROUP_A, 123)
+    press(runtime, GROUP_A, panel, "发送任务", form="检查本机")
+    with gateway.store.transaction():
+        gateway.store.db.execute("UPDATE fleet_tasks SET status='COMPLETED',result='本群结果'")
+    fleet = runtime.cards.chat.fleet
+    for group, visible in [(GROUP_A, True), (GROUP_B, False)]:
+        key = (CHAT[0], CHAT[1], group)
+        board = fleet.group_panel(runtime.settings, key, fleet.group(key), "工作台")
+        assert ("本群结果" in str(board)) == visible
+        if visible:
+            assert press(runtime, group, board, "查看结果")["toast"]["type"] == "success"

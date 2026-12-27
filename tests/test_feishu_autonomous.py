@@ -215,3 +215,60 @@ def test_feishu_manual_window(autonomous_context):
     assert not store.list_tasks() and "待定时启动" in str(result)
     run = store._rows("SELECT * FROM autonomous_runs")[0]
     assert run["dispatch_until"] - run["scheduled_at"] == 480 * 60
+
+
+def test_mobile_board_only_pauses_owned_plans_once(autonomous_context):
+    store, tid, settings, cards, outgoing, _, manager, _ = autonomous_context
+    cards.autonomous._create_run(
+        settings, "ou_owner", "oc_private", tid, [{"title": "v1", "instruction": "private goal"}]
+    )
+    run_id = manager.autonomous.list()[0]["run_id"]
+    cards.chat.handle(settings, "ou_owner", "oc_private", "p2p", "e1", "om_board", "工作台")
+    board = outgoing[-1][-1]["card"]
+    assert "自动开发项目" in str(board) and "private goal" not in str(board)
+    confirm = click(cards, settings, board, "暂停全部计划")["card"]["data"]
+    assert manager.autonomous.detail(run_id)["status"] == "RUNNING"
+    assert click(cards, settings, confirm, "确认暂停", user="ou_other")["toast"]["type"] == "error"
+    assert click(cards, settings, confirm, "确认暂停")["toast"]["type"] == "success"
+    assert manager.autonomous.detail(run_id)["status"] == "PAUSED"
+    manager.autonomous.resume(run_id)
+    assert click(cards, settings, confirm, "确认暂停")["toast"]["type"] == "error"
+    assert manager.autonomous.detail(run_id)["status"] == "RUNNING"
+    with store.transaction():
+        store.db.execute("UPDATE feishu_autonomous_routes SET user_id='ou_other'")
+    assert click(cards, settings, board, "暂停全部计划")["toast"]["type"] == "error"
+
+
+def test_mobile_approval_and_template_do_not_send_input(autonomous_context):
+    store, tid, settings, cards, outgoing, _, _, _ = autonomous_context
+    cards.autonomous._create_run(
+        settings, "ou_owner", "oc_private", tid, [{"title": "v1", "instruction": "private goal"}]
+    )
+    with store.transaction():
+        store.db.execute("UPDATE tasks SET status='WAITING_APPROVAL'")
+    cards.chat.handle(settings, "ou_owner", "oc_private", "p2p", "e2", "om_board2", "待审批")
+    board = outgoing[-1][-1]["card"]
+    assert "待审批 1" in str(board)
+    assert click(cards, settings, board, "定位终端")["toast"]["type"] == "success"
+    template = click(cards, settings, board, "需求模板")["card"]["data"]
+    assert "验收标准" in str(template)
+    assert len(store.list_tasks()) == 1
+
+
+def test_private_pause_confirmation_expires_and_respects_project_binding(autonomous_context):
+    store, tid, settings, cards, outgoing, _, manager, root = autonomous_context
+    now = cards.clock()
+    cards.clock = lambda: now
+    cards.autonomous._create_run(
+        settings, "ou_owner", "oc_private", tid, [{"title": "v1", "instruction": "private goal"}]
+    )
+    cards.chat.handle(settings, "ou_owner", "oc_private", "p2p", "e3", "om_board3", "项目看板")
+    board = outgoing[-1][-1]["card"]
+    confirm = click(cards, settings, board, "暂停全部计划")["card"]["data"]
+    now += 121
+    assert click(cards, settings, confirm, "确认暂停")["toast"]["type"] == "error"
+    other = store.create_project("其他项目", str(root.parent), str(root.parent))
+    store.set_feishu_project(settings.app_id, other["project_id"], expected=None)
+    assert click(cards, settings, board, "定位终端")["toast"]["type"] == "error"
+    assert click(cards, settings, board, "暂停全部计划")["toast"]["type"] == "error"
+    assert manager.autonomous.list()[0]["status"] == "RUNNING"

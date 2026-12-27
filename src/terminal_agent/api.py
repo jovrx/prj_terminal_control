@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
-from . import delivery, integration_batch, placement, roles
+from . import delivery, desktop, integration_batch, placement, roles, workbench
 from .appearance import Appearance, public_appearance
 from .channel_api import channel_router
 from .channel_runtime import ChannelService
@@ -224,7 +224,7 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
             if instance_lock:
                 instance_lock.__exit__()
 
-    app = FastAPI(title="TermLooper", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="TermLooper", version="0.5.4", lifespan=lifespan)
     app.state.manager, app.state.store = manager, store
     app.state.notifier = notifier
     app.state.feishu_fleet = fleet
@@ -274,7 +274,13 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
 
     @app.get("/api/settings", dependencies=protected)
     def get_settings():
-        return public_settings(settings) | {"appearance": public_appearance(store)}
+        return public_settings(settings) | {
+            "appearance": public_appearance(store), "desktop": desktop.status(),
+        }
+
+    @app.patch("/api/settings/desktop", dependencies=protected)
+    def desktop_options(options: desktop.DesktopOptions):
+        return desktop.configure(options)
 
     @app.get("/api/appearance")
     def get_appearance():
@@ -433,6 +439,10 @@ def create_app(settings: Settings, *, store=None, manager=None, background=True)
     @app.get("/api/terminals", dependencies=protected)
     def terminals(include_closed: bool = False):
         return store.list_terminals(include_closed)
+
+    @app.get("/api/workbench", dependencies=protected)
+    def workbench_summary():
+        return workbench.snapshot(store, gateway)
 
     @app.get("/api/projects", dependencies=protected)
     def projects():

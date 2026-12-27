@@ -19,7 +19,7 @@ import type { AgentRole, Placement, FleetMachine, FleetTask, FleetTaskDetail, Re
 import StatusBadge from './StatusBadge.vue'
 import TaskTimeline from './TaskTimeline.vue'
 
-const props = defineProps<{ request: RequestApi }>()
+const props = defineProps<{ request: RequestApi; initialTask?:string;initialNode?:string }>()
 const machines = ref<FleetMachine[]>([])
 const machineId = ref('')
 const projectId = ref('')
@@ -333,6 +333,11 @@ async function showScreenshot() {
 }
 
 onMounted(() => {
+  if(props.initialTask){
+    selectedTaskId.value=props.initialTask
+    selectedNodeId.value=props.initialNode || ''
+    void loadDetail()
+  }
   void refresh()
   timer = setInterval(() => {
     void refresh()

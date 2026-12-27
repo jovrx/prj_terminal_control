@@ -216,7 +216,8 @@ export interface RoadmapPlan {
   task_id: string
   version_count: number
   timeout_seconds: number | null
-  status: 'PLANNING' | 'RUNNING' | 'PAUSED' | 'WAITING_MANUAL' | 'FAILED' | 'COMPLETED' | 'CANCELLED'
+  status:
+    'PLANNING' | 'RUNNING' | 'PAUSED' | 'WAITING_MANUAL' | 'FAILED' | 'COMPLETED' | 'CANCELLED'
   run_id: string | null
   last_error: string
   created_at: string
@@ -356,6 +357,14 @@ export type ShortcutCatalogs = Record<
 >
 
 export interface Preferences {
+  desktop?: {
+    terminal: boolean
+    installed: boolean
+    version?: string
+    startup?: boolean
+    updates?: boolean
+    update?: string
+  }
   appearance?: { theme: string }
   agents?: InstalledAgent[]
   feishu_bots?: FeishuBot[]

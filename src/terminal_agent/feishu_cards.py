@@ -40,7 +40,7 @@ PERSISTENT_CARD_KINDS = {
 }
 CONFIRMATION_CARD_KINDS = {
     "release", "fleet_release", "clear_confirmation", "unbind_confirmation",
-    "group_unbind_confirmation",
+    "group_unbind_confirmation", "mobile_confirmation",
     "close_terminal_confirmation", "recover_close_confirmation", "fleet_stop_confirmation",
 }
 QUEUED_CARD_KINDS = {
@@ -626,7 +626,8 @@ class FeishuCards:
             elements.append(row(button("返回固定终端", token, "console")))
         elements.extend(
             [
-                row(button("新建终端", token, "new_terminal", type="primary_filled")),
+                row(button("新建终端", token, "new_terminal", type="primary_filled"),
+                    button("研发工作台", token, "mobile_board")),
                 row(button("并行开发", token, "new_parallel")),
                 row(
                     button("最近任务", token, "tasks"),
@@ -1177,6 +1178,10 @@ class FeishuCards:
                     settings, context, operation, value, action.get("form_value") or {}, token,
                     event_id=header.get("event_id"),
                 )
+            if isinstance(operation, str) and operation.startswith("mobile_"):
+                from .feishu_mobile import handle
+
+                return handle(self, settings, context, token, operation, value)
             if isinstance(operation, str) and operation.startswith("autonomous_"):
                 return self.autonomous.handle(
                     settings,
@@ -1716,6 +1721,7 @@ class FeishuCards:
             "project_bind",
             "project_unbind",
             "terminal_parallel",
+            "terminal_workbench",
         }:
             return {"ignored": True}
         try:
@@ -1730,6 +1736,10 @@ class FeishuCards:
                 content = self._project_listing(settings, user_id, chat_id)
             elif event_key in {"terminal_unbind", "project_unbind"}:
                 content = self._unbind_confirmation(settings, user_id, chat_id)
+            elif event_key == "terminal_workbench":
+                from .feishu_mobile import board
+
+                content = board(self, settings, user_id, chat_id)
             elif event_key == "terminal_tasks":
                 content = self._recent(settings, user_id, chat_id)
             elif event_key == "terminal_parallel":

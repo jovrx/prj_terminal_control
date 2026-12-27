@@ -24,6 +24,24 @@ const props = defineProps<{
   terminals: Terminal[]
 }>()
 const emit = defineEmits<{ saved: [] }>()
+const desktopBusy = ref(false)
+async function desktopOption(key: 'startup' | 'updates', value: boolean) {
+  const state = props.data.desktop
+  if (!state?.installed || desktopBusy.value) return
+  desktopBusy.value = true
+  error.value = ''
+  try {
+    await props.request('/api/settings/desktop', {
+      method: 'PATCH',
+      body: JSON.stringify({ startup: state.startup, updates: state.updates, [key]: value }),
+    })
+    emit('saved')
+  } catch (e) {
+    error.value = message(e)
+  } finally {
+    desktopBusy.value = false
+  }
+}
 const form = reactive({ ...props.data.editable })
 const detected = ref<InstalledAgent[] | null>(null)
 const agents = computed(() => detected.value ?? props.data.agents ?? [])
@@ -104,6 +122,39 @@ async function save() {
           <h3>运行设置</h3>
           <p>保存后立即生效，并在下次启动时保留。</p>
         </div>
+      </div>
+      <div v-if="data.desktop?.installed" class="desktop-preferences">
+        <strong>Windows 安装版 · {{ data.desktop.version }}</strong>
+        <ElSwitch
+          :model-value="data.desktop.startup"
+          :disabled="!online || desktopBusy"
+          active-text="登录 Windows 后启动托盘"
+          @change="desktopOption('startup', !!$event)"
+        />
+        <ElSwitch
+          :model-value="data.desktop.updates"
+          :disabled="!online || desktopBusy"
+          active-text="启动时检查 GitHub Releases（不自动安装）"
+          @change="desktopOption('updates', !!$event)"
+        />
+        <span v-if="data.desktop.updates"
+          >{{
+            !data.desktop.update
+              ? '检查中…'
+              : data.desktop.update === 'current'
+                ? '没有新版本'
+                : data.desktop.update === 'unavailable'
+                  ? '更新检查不可用'
+                  : `新版本 ${data.desktop.update}`
+          }}
+          ·
+          <a
+            href="https://github.com/jovrx/prj_terminal_control/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+            >版本页面</a
+          ></span
+        >
       </div>
       <div v-if="hasActiveTasks" class="inline-notice">
         存在活动任务，请等待完成或取消跟踪后再修改设置。
@@ -307,3 +358,12 @@ async function save() {
     </div>
   </div>
 </template>
+
+<style scoped>
+.desktop-preferences {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 20px;
+  font-size: 13px;
+}
+</style>

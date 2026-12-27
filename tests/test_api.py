@@ -685,3 +685,34 @@ def test_role_frozen_for_all_plan_steps(client, tmp_path):
     run = session.get(path, headers=AUTH).json()[0]
     assert all(step["instruction"] == role["prefix"] + "添加分页" for step in run["steps"])
     assert "接口工程师" in store.get_task(run["steps"][0]["task_id"])["instruction"]
+
+
+def test_desktop_settings_protected_and_not_enabled_on_source(client):
+    session, _, _ = client
+    endpoint = "/api/settings/desktop"
+    options = {"startup": True, "updates": False}
+    assert session.patch(endpoint, json=options).status_code == 401
+    assert session.patch(endpoint, json=options, headers=AUTH).status_code == 409
+    state = session.get("/api/settings", headers=AUTH).json()["desktop"]
+    assert not state["installed"] and isinstance(state["terminal"], bool)
+
+
+def test_workbench_reports_plan_progress_without_prompt(client, tmp_path):
+    session, store, manager = client
+    project = store.create_project("Workbench", str(tmp_path), str(tmp_path))
+    terminal = store.list_terminals()[0]["terminal_id"]
+    store.assign_project(terminal, project["project_id"])
+    run = manager.autonomous.create(
+        project["project_id"],
+        terminal,
+        "codex",
+        [{"title": "Step", "instruction": "private prompt"}],
+    )
+    manager.autonomous.pause(run["run_id"])
+    assert session.get("/api/workbench").status_code == 401
+    response = session.get("/api/workbench", headers=AUTH)
+    assert "private prompt" not in response.text
+    state = response.json()
+    assert state["runs"][0]["status"] == "PAUSED"
+    assert state["runs"][0]["total"] == 1 and not state["runs"][0]["done"]
+    assert state["merges"] == []
